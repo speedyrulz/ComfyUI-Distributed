@@ -56,6 +56,10 @@ def _options(spec):
     return None
 
 
+def _normalize(value):
+    return value.replace("\\", "/") if isinstance(value, str) else value
+
+
 def missing_choices(info, choices):
     """Entries of ``choices`` whose value the worker does not offer for that dropdown."""
     inputs = (info or {}).get("input") if isinstance(info, dict) else None
@@ -68,8 +72,11 @@ def missing_choices(info, choices):
     missing = []
     for node_id, name, value in choices:
         options = _options(specs.get(name))
-        if options and value not in options:  # empty options: nothing to compare against
-            missing.append((node_id, name, value))
+        # Dispatch converts path separators for the worker's platform, so a Linux
+        # master's "sub/model.safetensors" is the same file as a Windows worker's
+        # "sub\\model.safetensors"; compare without regard to the separator.
+        if options and _normalize(value) not in {_normalize(option) for option in options}:
+            missing.append((node_id, name, value))  # empty options: nothing to compare against
     return missing
 
 

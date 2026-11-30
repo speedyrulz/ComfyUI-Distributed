@@ -129,6 +129,13 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         requested = {cls for _, cls in session.requests}
         self.assertEqual(requested, {"CheckpointLoaderSimple"})  # LoadImage/KSampler have nothing to compare
 
+    async def test_path_separators_do_not_make_a_model_look_missing(self):
+        prompt = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sub/flux.safetensors"}}}
+        windows = checkpoint_info("sub\\flux.safetensors")
+        self.serve(w1={"CheckpointLoaderSimple": windows}, w2={"CheckpointLoaderSimple": windows})
+        usable, skipped = await self.run_preflight(prompt=prompt)
+        self.assertEqual(([w["id"] for w in usable], skipped), (["w1", "w2"], {}))
+
     async def test_new_style_combo_spec_is_understood(self):
         info = {"input": {"required": {"ckpt_name": ["COMBO", {"options": ["a.safetensors"]}]}}}
         self.serve(w1={"CheckpointLoaderSimple": info}, w2={"CheckpointLoaderSimple": info})
