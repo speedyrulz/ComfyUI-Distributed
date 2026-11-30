@@ -793,3 +793,41 @@ def test_finished_collector_forgets_its_workers_so_nothing_is_cancelled(transpor
 
     asyncio.run(scenario())
     assert len(worker_runs.get_tracker()) == 0
+
+
+def test_worker_speed_is_measured_from_arrival_not_from_when_the_collector_reads_it(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+    tracker = worker_runs.get_tracker()
+    tracker.register([JOB_ID], [({"id": WORKER_ID}, "p1")])
+    tracker._started[JOB_ID] = time.monotonic() - 1.0  # dispatched one second ago
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.rand(4, 4, 4, 3), fmt="legacy_png")  # arrives now: 4 images in ~1 s
+            await asyncio.sleep(1.0)  # the master is busy with its own work and only collects later
+            await ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+    # Judged by arrival (~4 images/s), not by the late collection (~2 images/s).
+    assert worker_speed.rate(WORKER_ID) > 3.0
+    assert len(tracker) == 0
+    worker_speed.clear()
+
+
+def test_unknown_dispatch_time_records_no_speed(transport, monkeypatch):
+    import importlib
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.rand(2, 4, 4, 3), fmt="legacy_png")
+            await ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+    assert worker_speed.rate(WORKER_ID) is None

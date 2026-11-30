@@ -377,7 +377,11 @@ async def _enqueue_worker_items(multi_job_id, items):
         async with prompt_server.distributed_jobs_lock:
             pending = prompt_server.distributed_pending_jobs.get(multi_job_id)
             if pending is not None:
+                received_at = time.monotonic()
                 for item in items:
+                    # When the result actually reached the master (the Collector may read it much
+                    # later, after its own work), for measuring how fast each worker is.
+                    item.setdefault("received_at", received_at)
                     await pending.put(item)
                 size = pending.qsize()
                 if any(item.get("is_last") for item in items):

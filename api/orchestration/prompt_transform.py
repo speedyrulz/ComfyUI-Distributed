@@ -527,6 +527,23 @@ def _override_seed_nodes(prompt_copy, prompt_index, is_master, participant_id, w
             inputs["worker_id"] = f"worker_{worker_index_map.get(participant_id, 0)}"
 
 
+def _override_batch_size_nodes(prompt_copy, prompt_index, participant_id, enabled_worker_ids, delegate_master):
+    """Give each DistributedBatchSize node this participant's share of its total."""
+    node_ids = prompt_index.nodes_for_class("DistributedBatchSize")
+    if not node_ids:
+        return
+    from ...utils import worker_speed
+    participants = ([] if delegate_master else ["master"]) + [str(wid) for wid in enabled_worker_ids]
+    for node_id in node_ids:
+        node = prompt_copy.get(node_id)
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        total = inputs.get("total") if isinstance(inputs, dict) else None
+        if isinstance(total, bool) or not isinstance(total, int) or participant_id not in participants:
+            continue  # a linked total (or a participant outside the split) keeps the plain pass-through
+        shares = worker_speed.split(total, participants, inputs.get("weighting", "speed"))
+        inputs["participant_share"] = shares[participant_id]
+
+
 def _override_collector_nodes(
     prompt_copy,
     prompt_index,
@@ -700,6 +717,7 @@ def apply_participant_overrides(
 
     _override_seed_nodes(prompt_copy, prompt_index, is_master, participant_id, worker_index_map)
     _override_value_nodes(prompt_copy, prompt_index, is_master, participant_id, worker_index_map)
+    _override_batch_size_nodes(prompt_copy, prompt_index, participant_id, enabled_worker_ids, delegate_master)
     _override_collector_nodes(
         prompt_copy,
         prompt_index,

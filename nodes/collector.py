@@ -84,12 +84,30 @@ def merge_audio_pieces(pieces):
 
 
 def _forget_worker_runs(job_id):
-    """The Collector finished: the workers' prompts for this job are done."""
+    """The Collector finished: the workers' prompts for this job are done.
+
+    Returns when the run was dispatched (monotonic seconds), or None if unknown.
+    """
     try:
         from ..api.orchestration.worker_runs import get_tracker
     except ImportError:  # api package unavailable (stripped-down harness)
+        return None
+    return get_tracker().forget(job_id)
+
+
+def _record_worker_speeds(started, done_at, worker_images):
+    """Feed each regular worker's images-per-second into the speed model used by Distributed Batch Size."""
+    if started is None:
         return
-    get_tracker().forget(job_id)
+    try:
+        from ..utils import worker_speed
+    except ImportError:
+        return
+    for worker_id, finished in done_at.items():
+        if worker_id.startswith("serverless:"):
+            continue
+        images = sum(int(tensor.shape[0]) for tensor in (worker_images.get(worker_id) or {}).values())
+        worker_speed.record(worker_id, images, finished - started)
 
 
 async def _cancel_worker_runs(job_id):
@@ -997,6 +1015,7 @@ class DistributedCollectorNode:
         # Collect images until all workers report they're done
         collected_count = 0
         workers_done = set()
+        done_at = {}  # worker id -> when its final result reached the master
         
         # Use unified worker timeout from config/UI with simple sliced waits
         base_timeout = float(get_worker_timeout_seconds())
@@ -1073,6 +1092,8 @@ class DistributedCollectorNode:
                 worker_audio[result_worker_id] = result_audio
                 debug_log(f"Master - Got audio from worker {result_worker_id}")
             if is_last:
+                if result_worker_id in expected_workers:
+                    done_at.setdefault(result_worker_id, result.get("received_at") or time.monotonic())
                 mark_worker_done(result_worker_id)
 
         try:
@@ -1177,7 +1198,7 @@ class DistributedCollectorNode:
             async with prompt_server.distributed_jobs_lock:
                 prompt_server.distributed_pending_jobs.pop(multi_job_id, None)
 
-            _forget_worker_runs(multi_job_id)
+            _record_worker_speeds(_forget_worker_runs(multi_job_id), done_at, worker_images)
 
             combined_audio = self._combine_audio(master_audio, worker_audio, self.EMPTY_AUDIO, enabled_workers)
             serverless_results = set(worker_images) & serverless_workers

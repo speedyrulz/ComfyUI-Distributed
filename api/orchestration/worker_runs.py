@@ -11,6 +11,7 @@ deleted from the worker's queue, a running one is interrupted only after the
 worker's own ``/queue`` confirms it is the running prompt.
 """
 import asyncio
+import time
 
 from ...utils.logging import debug_log, log
 
@@ -20,20 +21,25 @@ CANCEL_TIMEOUT_SECONDS = 5.0
 class WorkerRunTracker:
     def __init__(self):
         self._runs = {}  # collector job id -> [(worker, worker prompt id)]
+        self._started = {}  # collector job id -> when it was dispatched (monotonic)
 
     def register(self, job_ids, runs):
         """Remember ``runs`` (``[(worker, prompt_id)]``) under each Collector job id."""
         runs = [(worker, str(prompt_id)) for worker, prompt_id in runs if prompt_id]
         if not runs:
             return
+        started = time.monotonic()
         for job_id in job_ids:
             self._runs[str(job_id)] = list(runs)
+            self._started[str(job_id)] = started
 
     def forget(self, job_id):
-        """The Collector finished: its workers are done too."""
+        """The Collector finished: its workers are done too. Returns when the run was dispatched, if known."""
         self._runs.pop(str(job_id), None)
+        return self._started.pop(str(job_id), None)
 
     def take(self, job_id):
+        self._started.pop(str(job_id), None)
         return self._runs.pop(str(job_id), [])
 
     def __len__(self):
