@@ -698,3 +698,51 @@ def test_busy_worker_probe_extends_the_wait_and_unknown_workers_do_not(transport
         return [await has_work("busy", config), await has_work("down", config), await has_work("gone", config)]
 
     assert asyncio.run(scenario()) == [True, False, False]
+
+
+def test_worker_error_report_fails_the_collector_immediately(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            monkeypatch.setattr(transport.collector, "get_worker_timeout_seconds", lambda: 30)
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json={
+                    "job_id": JOB_ID, "worker_id": WORKER_ID, "is_last": True,
+                    "worker_error": {"node_id": "12", "node_type": "KSampler", "message": "CUDA out of memory"}}) as response:
+                assert response.status == 200
+            with pytest.raises(RuntimeError, match=r"Worker worker-1 failed: CUDA out of memory \(KSampler #12\)"):
+                await asyncio.wait_for(collect, timeout=5)
+            # Nowhere near the 30 s worker timeout it would otherwise wait out.
+            assert time.monotonic() - started < 3
+            assert JOB_ID not in transport.server.distributed_pending_jobs
+
+    asyncio.run(scenario())
+
+
+def test_error_report_from_an_unexpected_worker_is_ignored(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json={
+                    "job_id": JOB_ID, "worker_id": "stranger", "is_last": True,
+                    "worker_error": {"message": "nope"}}) as response:
+                assert response.status == 200
+            combined, _ = await asyncio.wait_for(collect, timeout=5)  # the timeout path, not a failure
+            assert combined.shape[0] == 1
+
+    asyncio.run(scenario())
+
+
+def test_malformed_error_report_is_rejected(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            for body in ({"job_id": JOB_ID, "worker_error": {"message": "x"}},
+                         {"job_id": JOB_ID, "worker_id": WORKER_ID, "worker_error": "text"}):
+                async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json=body) as response:
+                    assert response.status == 400
+
+    asyncio.run(scenario())

@@ -1018,6 +1018,11 @@ class DistributedCollectorNode:
                 raise RuntimeError(f"Serverless participant {participant} failed: {message}")
 
             result_worker_id = str(result["worker_id"])
+            if "worker_error" in result:
+                if result_worker_id in expected_workers and result_worker_id not in workers_done:
+                    raise RuntimeError(f"Worker {result_worker_id} failed: {result['worker_error']}")
+                debug_log(f"Master - Ignoring error report from unexpected or finished worker {result_worker_id}")
+                return
             if "media" in result:
                 if result_worker_id not in serverless_workers:
                     raise RuntimeError(f"Unexpected serverless media participant {result_worker_id}")
