@@ -796,14 +796,21 @@ async def orchestrate_distributed_execution(
     except Exception:
         if wait_for_free_participant:
             _discard_waiting_run(target_kwargs["prompt_id"])
-        if serverless_jobs:
-            async with prompt_server.distributed_jobs_lock:
-                for job_id in job_id_map.values():
-                    prompt_server.distributed_pending_jobs.pop(job_id, None)
+        # No master prompt means no Collector will ever drain these queues, but
+        # workers dispatched above still deliver into them: release them for
+        # direct workers too, not only serverless slots.
+        async with prompt_server.distributed_jobs_lock:
+            for job_id in job_id_map.values():
+                prompt_server.distributed_pending_jobs.pop(job_id, None)
         raise
     prompt_id = queue_result["prompt_id"]
     if wait_for_free_participant:
         _waiting_run_queued(prompt_id)
+    elif not image_list_mode and not master_runs_alone:
+        # Load-balanced runs manage their own queues; everything else is
+        # released by the sweeper if this prompt leaves the queue uncollected.
+        from .orchestration.collector_queue_sweeper import register_collector_run
+        register_collector_run(prompt_id, job_id_map.values())
     if manager is not None:
         try:
             await manager.start(execution_trace_id, prompt_id, serverless_jobs)
