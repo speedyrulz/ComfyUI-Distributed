@@ -83,6 +83,24 @@ def merge_audio_pieces(pieces):
         raise ValueError(f"Cannot combine audio with mismatched batch shapes ({shapes}): {exc}") from exc
 
 
+def _forget_worker_runs(job_id):
+    """The Collector finished: the workers' prompts for this job are done."""
+    try:
+        from ..api.orchestration.worker_runs import get_tracker
+    except ImportError:  # api package unavailable (stripped-down harness)
+        return
+    get_tracker().forget(job_id)
+
+
+async def _cancel_worker_runs(job_id):
+    """Stop the worker prompts dispatched for a job that will never be collected."""
+    try:
+        from ..api.orchestration.worker_runs import cancel_job_workers
+    except ImportError:
+        return
+    await cancel_job_workers(job_id)
+
+
 def _encode_legacy_png_frame(image_batch, batch_idx):
     """One frame as base64 uncompressed PNG for the legacy JSON transfer (runs in an executor)."""
     img = tensor_to_pil(image_batch[batch_idx:batch_idx + 1], 0)
@@ -1159,6 +1177,8 @@ class DistributedCollectorNode:
             async with prompt_server.distributed_jobs_lock:
                 prompt_server.distributed_pending_jobs.pop(multi_job_id, None)
 
+            _forget_worker_runs(multi_job_id)
+
             combined_audio = self._combine_audio(master_audio, worker_audio, self.EMPTY_AUDIO, enabled_workers)
             serverless_results = set(worker_images) & serverless_workers
             try:
@@ -1191,6 +1211,11 @@ class DistributedCollectorNode:
             # a collector that is already unwinding.
             async with prompt_server.distributed_jobs_lock:
                 prompt_server.distributed_pending_jobs.pop(multi_job_id, None)
+            # The run failed or was interrupted: stop the workers still rendering it.
+            try:
+                await asyncio.wait_for(_cancel_worker_runs(multi_job_id), timeout=10)
+            except Exception as cancel_error:
+                debug_log(f"Collector - Worker cancellation failed: {cancel_error}")
             if serverless_workers:
                 try:
                     manager = get_serverless_manager()

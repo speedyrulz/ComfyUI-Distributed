@@ -222,6 +222,45 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lb_queue.records, [])
         self.assertEqual(self.lb_queue.queued, [])
 
+    async def test_dispatched_worker_prompt_ids_are_tracked_for_cancellation(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        self.q.dispatch_worker_prompt.return_value = "worker-prompt-1"
+        self.q.get_tracker().take("probe")  # tracker is process-wide; start clean
+        await self._run()
+        self.assertTrue(self.q.dispatch_worker_prompt.await_args.kwargs["return_prompt_id"])
+        job_id = next(iter(self.ps.distributed_pending_jobs))
+        runs = self.q.get_tracker().take(job_id)
+        self.assertEqual([(w["id"], p) for w, p in runs], [("w1", "worker-prompt-1")])
+
+    async def test_master_queue_failure_cancels_the_workers_already_dispatched(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        self.q.dispatch_worker_prompt.return_value = "worker-prompt-1"
+        self.q.queue_prompt_payload.side_effect = RuntimeError("queue refused")
+        self.q.cancel_runs = AsyncMock(return_value=[])
+        with self.assertRaises(RuntimeError):
+            await self._run()
+        self.assertEqual([(w["id"], p) for w, p in self.q.cancel_runs.await_args.args[0]],
+                         [("w1", "worker-prompt-1")])
+
+    async def test_a_failed_dispatch_cancels_the_workers_that_accepted_the_run(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        second = {"id": "w2", "name": "Two", "type": "local", "port": 8190, "enabled": True}
+        self.q.load_config = lambda: {"workers": [self.worker, second], "settings": self.settings}
+
+        async def dispatch(worker, *args, **kwargs):
+            if worker["id"] == "w2":
+                raise RuntimeError("worker 2 rejected the prompt")
+            return "worker-prompt-1"
+
+        self.q.dispatch_worker_prompt.side_effect = dispatch
+        self.q.cancel_runs = AsyncMock(return_value=[])
+        with self.assertRaisesRegex(RuntimeError, "rejected"):
+            await self._run()
+        self.q.cancel_runs.assert_awaited()
+        self.assertEqual([(w["id"], p) for w, p in self.q.cancel_runs.await_args_list[0].args[0]],
+                         [("w1", "worker-prompt-1")])
+        self.q.queue_prompt_payload.assert_not_awaited()
+
     async def test_master_validation_failure_happens_before_any_worker_is_dispatched(self):
         self.prompt["2"]["inputs"]["load_balance"] = False
         self.q.prepare_prompt_payload.side_effect = ValueError("missing model on master")

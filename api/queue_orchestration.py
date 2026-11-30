@@ -39,6 +39,7 @@ from .orchestration.prompt_transform import (
     _resolve_direct_workers_for_image_list,
 )
 from .orchestration.collector_queues import register_queue_owner, release_queues
+from .orchestration.worker_runs import cancel_runs, get_tracker
 from ..image_list.runtime import validate_image_list_regions, _has_selected_serverless_workers
 from ..image_list.execution_plan import prepare_image_list_execution
 
@@ -795,9 +796,13 @@ async def orchestrate_distributed_execution(
             dispatched_worker=hold_delegate_for_worker,
         )
 
+    # Remember each worker's prompt id so a cancel can reach it. A run handed
+    # to a single worker by the load-balance dispatcher is tracked there instead.
+    track_worker_runs = held_prompt_id is None
+    dispatched_runs = []
     if regular_payloads:
         try:
-            await asyncio.gather(
+            results = await asyncio.gather(
                 *[
                     dispatch_worker_prompt(
                         worker,
@@ -806,10 +811,20 @@ async def orchestrate_distributed_execution(
                         client_id,
                         use_websocket=use_websocket,
                         trace_execution_id=execution_trace_id,
+                        **({"return_prompt_id": True} if track_worker_runs else {}),
                     )
                     for worker, wprompt in regular_payloads
-                ]
+                ],
+                return_exceptions=True,
             )
+            failures = [result for result in results if isinstance(result, BaseException)]
+            if track_worker_runs:
+                dispatched_runs = [(worker, prompt) for (worker, _), prompt in zip(regular_payloads, results)
+                                   if isinstance(prompt, str) and prompt]
+            if failures:
+                # Workers that already accepted the run would otherwise keep rendering it.
+                await cancel_runs(dispatched_runs)
+                raise failures[0]
         except Exception as exc:
             if held_prompt_id is not None:
                 from .orchestration import dispatch as _dispatch
@@ -864,8 +879,12 @@ async def orchestrate_distributed_execution(
         if serverless_jobs or collector_queues_created:
             # Nothing will collect these: the master prompt was not queued.
             await release_queues(prompt_server, job_id_map.values())
+        # Likewise the workers that already have the run: stop them.
+        await cancel_runs(dispatched_runs)
         raise
     prompt_id = queue_result["prompt_id"]
+    if dispatched_runs and collector_queues_created:
+        get_tracker().register(job_id_map.values(), dispatched_runs)
     if wait_for_free_participant:
         _waiting_run_queued(prompt_id)
     elif collector_queues_created:

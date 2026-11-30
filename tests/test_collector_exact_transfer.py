@@ -746,3 +746,50 @@ def test_malformed_error_report_is_rejected(transport, monkeypatch):
                     assert response.status == 400
 
     asyncio.run(scenario())
+
+
+def test_failed_collector_cancels_the_other_workers_prompts(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    cancelled = []
+
+    async def fake_cancel(worker, prompt_id):
+        cancelled.append((worker["id"], prompt_id))
+        return "interrupted"
+
+    monkeypatch.setattr(worker_runs, "cancel_worker_prompt", fake_cancel)
+    worker_runs.get_tracker().register([JOB_ID], [({"id": "w-slow"}, "p-slow"), ({"id": WORKER_ID}, "p-bad")])
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            monkeypatch.setattr(transport.collector, "get_worker_timeout_seconds", lambda: 30)
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json={
+                    "job_id": JOB_ID, "worker_id": WORKER_ID, "is_last": True,
+                    "worker_error": {"message": "CUDA out of memory"}}) as response:
+                assert response.status == 200
+            with pytest.raises(RuntimeError, match="failed"):
+                await asyncio.wait_for(collect, timeout=5)
+
+    asyncio.run(scenario())
+    assert sorted(cancelled) == [("w-slow", "p-slow"), (WORKER_ID, "p-bad")]
+    assert len(worker_runs.get_tracker()) == 0
+
+
+def test_finished_collector_forgets_its_workers_so_nothing_is_cancelled(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    worker_runs.get_tracker().register([JOB_ID], [({"id": WORKER_ID}, "p-done")])
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            await send(ctx, torch.rand(1, 4, 4, 3), fmt="legacy_png")
+            await asyncio.wait_for(collect, timeout=5)
+
+    asyncio.run(scenario())
+    assert len(worker_runs.get_tracker()) == 0
