@@ -72,8 +72,19 @@ def convert_paths_for_platform(obj, target_separator):
     return _convert(obj)
 
 
+def _is_absolute_media_path(reference):
+    """True for a normalized (forward-slash) absolute path: /x, //host/x or C:/x."""
+    return reference.startswith("/") or bool(re.match(r"^[A-Za-z]:/", reference))
+
+
 def _find_media_references(prompt_obj):
-    """Find media file references in image/video/audio/file inputs used by worker prompts."""
+    """Find media file references in image/video/audio/file inputs used by worker prompts.
+
+    Absolute paths are left out: ComfyUI's upload endpoint cannot place a file
+    at an absolute path, and the worker's check_file only answers for its own
+    input/output/temp folders. Such a path is passed to the worker unchanged,
+    so it works when the worker has the file at the same path.
+    """
     media_refs = set()
     for node in prompt_obj.values():
         if not isinstance(node, dict):
@@ -81,7 +92,7 @@ def _find_media_references(prompt_obj):
         inputs = node.get("inputs", {})
         for key in ("image", "video", "audio", "file"):
             cleaned = _normalize_media_reference(inputs.get(key))
-            if cleaned:
+            if cleaned and not _is_absolute_media_path(cleaned):
                 media_refs.add(cleaned)
     return sorted(media_refs)
 
@@ -161,10 +172,6 @@ def _load_media_file_sync(filename):
     full_path, file_hash, mime_type = _media_file_info_sync(filename)
     return _read_file_bytes_sync(full_path), file_hash, mime_type
 
-
-def _upload_timeout_seconds(size):
-    """Allow large media (video) to upload over slow links: 60 s + 1 s per 256 KiB, capped."""
-    return min(1800, 60 + int(size) // (256 * 1024))
 
 
 async def fetch_worker_path_separator(worker, trace_execution_id=None):
@@ -266,11 +273,13 @@ async def _upload_media_to_worker(worker, filename, file_bytes, file_hash, mime_
     form.add_field("overwrite", "true")
 
     upload_url = build_worker_url(worker, "/upload/image")
+    # A fixed 30 s budget made large videos fail on every run over slower
+    # links (tunnels). Allow at least ~1 MB/s on top of the base budget.
+    upload_timeout = 30 + len(file_bytes) / 1_000_000
     async with session.post(
         upload_url,
         data=form,
-        # A flat 30 s cut off any video larger than ~30 MB/s * 30 s.
-        timeout=aiohttp.ClientTimeout(total=_upload_timeout_seconds(len(file_bytes))),
+        timeout=aiohttp.ClientTimeout(total=upload_timeout),
     ) as resp:
         resp.raise_for_status()
         try:

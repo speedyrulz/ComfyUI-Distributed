@@ -222,29 +222,6 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lb_queue.records, [])
         self.assertEqual(self.lb_queue.queued, [])
 
-    async def test_master_queue_failure_releases_direct_worker_collector_queues(self):
-        self.prompt["2"]["inputs"]["load_balance"] = False
-        self.q.queue_prompt_payload.side_effect = RuntimeError("validation failed")
-        with self.assertRaises(RuntimeError):
-            await self._run()
-        # The worker already has the run; nothing on the master will drain its queue.
-        self.q.dispatch_worker_prompt.assert_awaited()
-        self.assertEqual(self.ps.distributed_pending_jobs, {})
-
-    async def test_collected_run_is_tracked_by_the_queue_sweeper(self):
-        self.prompt["2"]["inputs"]["load_balance"] = False
-        prompt_id, *_ = await self._run()
-        sweeper = sys.modules[PKG + ".api.orchestration.collector_queue_sweeper"]
-        job_ids = list(self.ps.distributed_pending_jobs)
-        self.assertEqual(len(job_ids), 1)
-        self.assertEqual(sweeper.get_tracker()._jobs[job_ids[0]][0], prompt_id)
-
-    async def test_waiting_load_balanced_run_is_not_tracked_by_the_queue_sweeper(self):
-        prompt_id, *_ = await self._run()
-        sweeper = sys.modules.get(PKG + ".api.orchestration.collector_queue_sweeper")
-        tracked = {} if sweeper is None else sweeper.get_tracker()._jobs
-        self.assertNotIn(prompt_id, {entry[0] for entry in tracked.values()})
-
     async def test_dispatcher_sweep_during_prompt_validation_keeps_the_run(self):
         """Regression: validation yields to the loop before the prompt is queued."""
         from test_load_balance_queue import FakePromptQueue

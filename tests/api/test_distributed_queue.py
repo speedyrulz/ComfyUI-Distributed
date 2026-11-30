@@ -3,7 +3,6 @@ import sys
 import types
 import unittest
 import asyncio
-import os
 import base64
 import io
 import json
@@ -283,46 +282,6 @@ class DistributedQueueEndpointTests(unittest.IsolatedAsyncioTestCase):
         response = await job_routes.distributed_queue_endpoint(request)
         self.assertEqual(response.status, 400)
         self.assertIn("enabled_worker_ids", response.payload.get("message", "").lower())
-
-
-class LoadImagePathRestrictionTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        import tempfile
-        self.tmp = tempfile.TemporaryDirectory(prefix="load-image-roots-")
-        root = Path(self.tmp.name)
-        self.dirs = {kind: root / kind for kind in ("input", "output", "temp", "private")}
-        for directory in self.dirs.values():
-            directory.mkdir()
-        from PIL import Image
-        for kind in ("input", "private"):
-            Image.new("RGB", (2, 2), (1, 2, 3)).save(self.dirs[kind] / "pic.png")
-        (self.dirs["private"] / "secret.mp4").write_bytes(b"not for workers")
-
-        def annotated(name):
-            return os.path.join(str(self.dirs["input"]), name)
-
-        folder_paths = types.SimpleNamespace(
-            get_annotated_filepath=annotated,
-            get_input_directory=lambda: str(self.dirs["input"]),
-            get_output_directory=lambda: str(self.dirs["output"]),
-            get_temp_directory=lambda: str(self.dirs["temp"]),
-        )
-        self.patch = patch.dict(sys.modules, {"folder_paths": folder_paths})
-        self.patch.start()
-
-    def tearDown(self):
-        self.patch.stop()
-        self.tmp.cleanup()
-
-    async def test_input_file_still_loads(self):
-        response = await job_routes.load_image_endpoint(_FakeRequest({"image_path": "pic.png"}))
-        self.assertEqual(response.status, 200)
-
-    async def test_absolute_and_parent_paths_outside_media_roots_are_refused(self):
-        for path in (str(self.dirs["private"] / "secret.mp4"), "../private/secret.mp4", "../private/pic.png"):
-            with self.subTest(path=path):
-                response = await job_routes.load_image_endpoint(_FakeRequest({"image_path": path}))
-                self.assertEqual(response.status, 403)
 
 
 class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):
@@ -618,6 +577,85 @@ class JobCompleteCompressedPayloadTests(unittest.IsolatedAsyncioTestCase):
         items = await self._drain()
         self.assertEqual(len(items), 1)
         self.assertEqual((items[0]["image_index"], items[0]["tensor"]), (3, "tensor-data"))
+
+
+class MediaPathContainmentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import os
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = self._tmp.name
+        self.input_dir = os.path.join(root, "input")
+        for name in ("input", "output", "temp"):
+            os.makedirs(os.path.join(root, name))
+        self.folder_paths = types.ModuleType("folder_paths")
+        self.folder_paths.get_input_directory = lambda: os.path.join(root, "input")
+        self.folder_paths.get_output_directory = lambda: os.path.join(root, "output")
+        self.folder_paths.get_temp_directory = lambda: os.path.join(root, "temp")
+        # Older ComfyUI: get_annotated_filepath only joins the name onto input/.
+        self.folder_paths.get_annotated_filepath = lambda name: os.path.join(self.input_dir, name)
+        patcher = patch.dict(sys.modules, {"folder_paths": self.folder_paths})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def _check_file(self, filename):
+        request = _FakeRequest({"filename": filename, "hash": "0" * 32})
+        return await job_routes.check_file_endpoint(request)
+
+    async def test_traversal_is_refused_with_403_when_comfyui_only_joins_paths(self):
+        response = await self._check_file("../../outside.png")
+        self.assertEqual(response.status, 403)
+
+    async def test_comfyui_own_path_check_is_reported_as_403_not_500(self):
+        # ComfyUI 0.45+ raises ValueError("Invalid file path: ...") itself.
+        def refuse(name):
+            raise ValueError(f"Invalid file path: {name!r}")
+
+        self.folder_paths.get_annotated_filepath = refuse
+        with self.assertRaises(PermissionError):
+            job_routes._resolve_media_path("/etc/passwd")
+        response = await self._check_file("/etc/passwd")
+        self.assertEqual(response.status, 403)
+        load = await job_routes.load_image_endpoint(_FakeRequest({"image_path": "/etc/passwd"}))
+        self.assertEqual(load.status, 403)
+
+    async def test_file_inside_input_is_checked(self):
+        response = await self._check_file("missing.png")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.payload, {"status": "success", "exists": False})
+
+    def _symlink_or_skip(self, target, link):
+        import os
+
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+
+    def test_symlink_in_input_pointing_outside_roots_is_refused(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as outside:
+            secret = os.path.join(outside, "secret.txt")
+            with open(secret, "w") as handle:
+                handle.write("secret")
+            self._symlink_or_skip(secret, os.path.join(self.input_dir, "link.png"))
+            with self.assertRaises(PermissionError):
+                job_routes._resolve_media_path("link.png")
+
+    def test_symlink_in_input_pointing_inside_roots_still_resolves(self):
+        import os
+
+        target = os.path.join(self._tmp.name, "output", "real.png")
+        with open(target, "wb") as handle:
+            handle.write(b"png")
+        self._symlink_or_skip(target, os.path.join(self.input_dir, "link.png"))
+        resolved = job_routes._resolve_media_path("link.png")
+        self.assertEqual(resolved, os.path.realpath(target))
+        self.assertTrue(os.path.exists(resolved))
 
 
 if __name__ == "__main__":

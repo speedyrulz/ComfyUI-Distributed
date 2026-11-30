@@ -185,6 +185,15 @@ class FindMediaReferencesTests(unittest.TestCase):
         refs = ms._find_media_references(prompt)
         self.assertEqual(refs, [])
 
+    def test_skips_absolute_paths_that_cannot_be_uploaded(self):
+        prompt = {
+            "1": {"class_type": "VHS_LoadVideoPath", "inputs": {"video": "D:\\clips\\a.mp4"}},
+            "2": {"class_type": "VHS_LoadVideoPath", "inputs": {"video": "/mnt/clips/b.mp4"}},
+            "3": {"class_type": "LoadImage", "inputs": {"image": "\\\\nas\\share\\c.png"}},
+            "4": {"class_type": "LoadImage", "inputs": {"image": "sub/d.png [output]"}},
+        }
+        self.assertEqual(ms._find_media_references(prompt), ["sub/d.png [output]"])
+
     def test_ignores_node_link_values(self):
         """Inputs that are [node_id, slot] lists should be ignored."""
         prompt = {"1": {"class_type": "Anything", "inputs": {"image": ["2", 0]}}}
@@ -422,8 +431,3 @@ class MediaSyncSpeedTests(unittest.IsolatedAsyncioTestCase):
         # A real modification (new mtime) is re-hashed.
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
         self.assertNotEqual(ms._md5_file_cached(path), first)
-
-    def test_upload_timeout_scales_with_file_size(self):
-        self.assertEqual(ms._upload_timeout_seconds(0), 60)
-        self.assertGreater(ms._upload_timeout_seconds(500 * 1024 * 1024), 600)
-        self.assertEqual(ms._upload_timeout_seconds(10 ** 12), 1800)

@@ -43,6 +43,7 @@ def _load_process_module(module_filename: str):
     sys.modules[f"{package_name}.utils.logging"] = logging_module
 
     process_module = types.ModuleType(f"{package_name}.utils.process")
+    process_module.get_process_start_id = lambda _pid: None
     process_module.get_python_executable = lambda: "/usr/bin/test-python"
     process_module.is_process_alive = lambda _pid: False
     process_module.terminate_process = lambda *_args, **_kwargs: None
@@ -51,6 +52,7 @@ def _load_process_module(module_filename: str):
     config_module = types.ModuleType(f"{package_name}.utils.config")
     config_module.load_config = lambda: {"workers": [], "settings": {"stop_workers_on_master_exit": False}}
     config_module.save_config = lambda _config: None
+    config_module.config_update = lambda mutate: (mutate(config_module.load_config()), True)[1]
     sys.modules[f"{package_name}.utils.config"] = config_module
     constants_module = types.ModuleType(f"{package_name}.utils.constants")
     constants_module.PROCESS_TERMINATION_TIMEOUT = 1
