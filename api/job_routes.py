@@ -41,21 +41,35 @@ prompt_server = server.PromptServer.instance
 #   frame) and sends one raw tensor part per frame; values are not quantized.
 
 
+def _resolve_media_root_path(name):
+    """Resolve a media reference, refusing anything outside input/output/temp.
+
+    get_annotated_filepath joins onto the input directory without
+    sanitizing, so an absolute or ../ path would reach any file on disk.
+    """
+    import folder_paths
+
+    full_path = os.path.abspath(folder_paths.get_annotated_filepath(name))
+    for root in (folder_paths.get_input_directory(), folder_paths.get_output_directory(),
+                 folder_paths.get_temp_directory()):
+        root = os.path.abspath(root)
+        try:
+            if os.path.commonpath([root, full_path]) == root:
+                return full_path
+        except ValueError:  # different drives on Windows
+            continue
+    raise PermissionError(name)
+
+
 def _decode_image_sync(image_path):
     """Decode image/video file and compute hash in a threadpool worker."""
     import base64
-    import hashlib
-    import folder_paths
 
-    full_path = folder_paths.get_annotated_filepath(image_path)
+    full_path = _resolve_media_root_path(image_path)
     if not os.path.exists(full_path):
         raise FileNotFoundError(image_path)
 
-    hash_md5 = hashlib.md5()
-    with open(full_path, 'rb') as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash_md5.update(chunk)
-    file_hash = hash_md5.hexdigest()
+    file_hash = _md5_file_cached(full_path)
 
     video_extensions = {'.mp4', '.avi', '.mov', '.mkv', '.webm'}
     file_ext = os.path.splitext(full_path)[1].lower()
@@ -87,9 +101,38 @@ def _decode_image_sync(image_path):
     }
 
 
+_HASH_CHUNK_BYTES = 1024 * 1024
+_HASH_CACHE_LIMIT = 512
+_hash_cache = {}  # full_path -> ((size, mtime_ns), md5)
+
+
+def _md5_file_cached(full_path):
+    """md5 of a file, recomputed only when its size or mtime changes.
+
+    The master checks every referenced media file on every run; re-hashing a
+    large video each time (in 4 KiB reads) could outlast the check timeout
+    and force a needless re-upload.
+    """
+    import hashlib
+
+    stat = os.stat(full_path)
+    key = (stat.st_size, stat.st_mtime_ns)
+    cached = _hash_cache.get(full_path)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    digest = hashlib.md5()
+    with open(full_path, 'rb') as f:
+        for chunk in iter(lambda: f.read(_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    value = digest.hexdigest()
+    if len(_hash_cache) >= _HASH_CACHE_LIMIT:
+        _hash_cache.pop(next(iter(_hash_cache)), None)
+    _hash_cache[full_path] = (key, value)
+    return value
+
+
 def _check_file_sync(filename, expected_hash):
     """Check file presence and hash in a threadpool worker."""
-    import hashlib
     import folder_paths
 
     full_path = folder_paths.get_annotated_filepath(filename)
@@ -99,11 +142,7 @@ def _check_file_sync(filename, expected_hash):
             "exists": False,
         }
 
-    hash_md5 = hashlib.md5()
-    with open(full_path, 'rb') as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash_md5.update(chunk)
-    file_hash = hash_md5.hexdigest()
+    file_hash = _md5_file_cached(full_path)
 
     return {
         "status": "success",
@@ -150,6 +189,13 @@ def _decode_audio_payload(audio_payload):
     from ..utils.audio_payload import decode_audio_payload
 
     return decode_audio_payload(audio_payload)
+
+
+def _decode_legacy_completion_sync(image_payload, audio_payload):
+    """Decode one legacy JSON completion (threadpool)."""
+    tensor = _decode_canonical_png_tensor(image_payload) if image_payload is not None else None
+    decoded_audio = _decode_audio_payload(audio_payload) if audio_payload is not None else None
+    return tensor, decoded_audio
 
 
 @server.PromptServer.instance.routes.post("/distributed/prepare_job")
@@ -266,6 +312,8 @@ async def load_image_endpoint(request):
         return web.json_response(payload)
     except FileNotFoundError:
         return await handle_api_error(request, f"File not found: {image_path}", 404)
+    except PermissionError:
+        return await handle_api_error(request, "image_path must be inside ComfyUI's input, output or temp directory", 403)
     except Exception as e:
         return await handle_api_error(request, e, 500)
 
@@ -429,7 +477,10 @@ async def _job_complete_compressed(request):
     loop = asyncio.get_running_loop()
     try:
         tensors = await loop.run_in_executor(None, _decode_compressed_chunk_sync, envelope, parts)
-        decoded_audio = _decode_audio_payload(envelope.get("audio")) if envelope.get("audio") is not None else None
+        if envelope.get("audio") is not None:
+            decoded_audio = await loop.run_in_executor(None, _decode_audio_payload, envelope["audio"])
+        else:
+            decoded_audio = None
     except ValueError as exc:
         return await handle_api_error(request, exc, 400)
 
@@ -508,8 +559,16 @@ async def job_complete_endpoint(request):
             return await handle_api_error(request, errors, 400)
 
         try:
-            tensor = _decode_canonical_png_tensor(image_payload) if image_provided else None
-            decoded_audio = _decode_audio_payload(audio_payload) if audio_provided else None
+            # base64 + PNG decode of a full frame takes long enough to stall
+            # every other request (including other workers' uploads) if it
+            # runs on the server loop, as the multipart path already avoids.
+            loop = asyncio.get_running_loop()
+            tensor, decoded_audio = await loop.run_in_executor(
+                None,
+                _decode_legacy_completion_sync,
+                image_payload if image_provided else None,
+                audio_payload if audio_provided else None,
+            )
         except ValueError as exc:
             return await handle_api_error(request, exc, 400)
         multi_job_id = job_id.strip()

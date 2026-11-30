@@ -3,6 +3,7 @@ import sys
 import types
 import unittest
 import asyncio
+import os
 import base64
 import io
 import json
@@ -284,6 +285,46 @@ class DistributedQueueEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("enabled_worker_ids", response.payload.get("message", "").lower())
 
 
+class LoadImagePathRestrictionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory(prefix="load-image-roots-")
+        root = Path(self.tmp.name)
+        self.dirs = {kind: root / kind for kind in ("input", "output", "temp", "private")}
+        for directory in self.dirs.values():
+            directory.mkdir()
+        from PIL import Image
+        for kind in ("input", "private"):
+            Image.new("RGB", (2, 2), (1, 2, 3)).save(self.dirs[kind] / "pic.png")
+        (self.dirs["private"] / "secret.mp4").write_bytes(b"not for workers")
+
+        def annotated(name):
+            return os.path.join(str(self.dirs["input"]), name)
+
+        folder_paths = types.SimpleNamespace(
+            get_annotated_filepath=annotated,
+            get_input_directory=lambda: str(self.dirs["input"]),
+            get_output_directory=lambda: str(self.dirs["output"]),
+            get_temp_directory=lambda: str(self.dirs["temp"]),
+        )
+        self.patch = patch.dict(sys.modules, {"folder_paths": folder_paths})
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    async def test_input_file_still_loads(self):
+        response = await job_routes.load_image_endpoint(_FakeRequest({"image_path": "pic.png"}))
+        self.assertEqual(response.status, 200)
+
+    async def test_absolute_and_parent_paths_outside_media_roots_are_refused(self):
+        for path in (str(self.dirs["private"] / "secret.mp4"), "../private/secret.mp4", "../private/pic.png"):
+            with self.subTest(path=path):
+                response = await job_routes.load_image_endpoint(_FakeRequest({"image_path": path}))
+                self.assertEqual(response.status, 403)
+
+
 class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):
     def _encoded_audio_payload(self):
         waveform = np.arange(8, dtype=np.float32).reshape(1, 2, 4)
@@ -319,6 +360,34 @@ class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(queued["audio"])
         self.assertEqual(queued["audio"]["sample_rate"], 44100)
         self.assertEqual(tuple(queued["audio"]["waveform"].shape), (1, 2, 4))
+
+    async def test_job_complete_decodes_legacy_png_off_the_server_loop(self):
+        import threading
+        queue = asyncio.Queue()
+        job_routes.prompt_server.distributed_jobs_lock = asyncio.Lock()
+        job_routes.prompt_server.distributed_pending_jobs = {"job-thread": queue}
+        request = _FakeRequest(
+            {
+                "job_id": "job-thread",
+                "worker_id": "worker-1",
+                "batch_idx": 0,
+                "image": "data:image/png;base64,AAAA",
+                "is_last": True,
+            }
+        )
+        decode_threads = []
+
+        def fake_decode(_payload):
+            decode_threads.append(threading.get_ident())
+            return "tensor-data"
+
+        with patch.object(job_routes, "_decode_canonical_png_tensor", side_effect=fake_decode):
+            response = await job_routes.job_complete_endpoint(request)
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(len(decode_threads), 1)
+        self.assertNotEqual(decode_threads[0], threading.get_ident())
+        self.assertEqual((await queue.get())["tensor"], "tensor-data")
 
     async def test_job_complete_accepts_audio_without_image(self):
         queue = asyncio.Queue()
