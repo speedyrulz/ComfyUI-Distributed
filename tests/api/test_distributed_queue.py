@@ -3,6 +3,7 @@ import sys
 import types
 import unittest
 import asyncio
+import os
 import base64
 import io
 import json
@@ -282,6 +283,46 @@ class DistributedQueueEndpointTests(unittest.IsolatedAsyncioTestCase):
         response = await job_routes.distributed_queue_endpoint(request)
         self.assertEqual(response.status, 400)
         self.assertIn("enabled_worker_ids", response.payload.get("message", "").lower())
+
+
+class LoadImagePathRestrictionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory(prefix="load-image-roots-")
+        root = Path(self.tmp.name)
+        self.dirs = {kind: root / kind for kind in ("input", "output", "temp", "private")}
+        for directory in self.dirs.values():
+            directory.mkdir()
+        from PIL import Image
+        for kind in ("input", "private"):
+            Image.new("RGB", (2, 2), (1, 2, 3)).save(self.dirs[kind] / "pic.png")
+        (self.dirs["private"] / "secret.mp4").write_bytes(b"not for workers")
+
+        def annotated(name):
+            return os.path.join(str(self.dirs["input"]), name)
+
+        folder_paths = types.SimpleNamespace(
+            get_annotated_filepath=annotated,
+            get_input_directory=lambda: str(self.dirs["input"]),
+            get_output_directory=lambda: str(self.dirs["output"]),
+            get_temp_directory=lambda: str(self.dirs["temp"]),
+        )
+        self.patch = patch.dict(sys.modules, {"folder_paths": folder_paths})
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    async def test_input_file_still_loads(self):
+        response = await job_routes.load_image_endpoint(_FakeRequest({"image_path": "pic.png"}))
+        self.assertEqual(response.status, 200)
+
+    async def test_absolute_and_parent_paths_outside_media_roots_are_refused(self):
+        for path in (str(self.dirs["private"] / "secret.mp4"), "../private/secret.mp4", "../private/pic.png"):
+            with self.subTest(path=path):
+                response = await job_routes.load_image_endpoint(_FakeRequest({"image_path": path}))
+                self.assertEqual(response.status, 403)
 
 
 class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):

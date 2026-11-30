@@ -41,12 +41,31 @@ prompt_server = server.PromptServer.instance
 #   frame) and sends one raw tensor part per frame; values are not quantized.
 
 
+def _resolve_media_root_path(name):
+    """Resolve a media reference, refusing anything outside input/output/temp.
+
+    get_annotated_filepath joins onto the input directory without
+    sanitizing, so an absolute or ../ path would reach any file on disk.
+    """
+    import folder_paths
+
+    full_path = os.path.abspath(folder_paths.get_annotated_filepath(name))
+    for root in (folder_paths.get_input_directory(), folder_paths.get_output_directory(),
+                 folder_paths.get_temp_directory()):
+        root = os.path.abspath(root)
+        try:
+            if os.path.commonpath([root, full_path]) == root:
+                return full_path
+        except ValueError:  # different drives on Windows
+            continue
+    raise PermissionError(name)
+
+
 def _decode_image_sync(image_path):
     """Decode image/video file and compute hash in a threadpool worker."""
     import base64
-    import folder_paths
 
-    full_path = folder_paths.get_annotated_filepath(image_path)
+    full_path = _resolve_media_root_path(image_path)
     if not os.path.exists(full_path):
         raise FileNotFoundError(image_path)
 
@@ -293,6 +312,8 @@ async def load_image_endpoint(request):
         return web.json_response(payload)
     except FileNotFoundError:
         return await handle_api_error(request, f"File not found: {image_path}", 404)
+    except PermissionError:
+        return await handle_api_error(request, "image_path must be inside ComfyUI's input, output or temp directory", 403)
     except Exception as e:
         return await handle_api_error(request, e, 500)
 
