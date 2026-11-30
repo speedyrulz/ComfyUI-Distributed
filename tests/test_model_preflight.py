@@ -1,0 +1,164 @@
+"""Workers missing a model the workflow names are found before anything is dispatched."""
+import asyncio
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PKG = "dist_model_preflight_testpkg"
+
+
+class Response:
+    def __init__(self, payload, status=200):
+        self._payload, self.status = payload, status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    async def json(self):
+        return self._payload
+
+
+class FakeSession:
+    """``info[worker][class_type]`` is that worker's /object_info entry (absent: HTTP 404)."""
+
+    def __init__(self, info):
+        self.info, self.requests = info, []
+
+    def get(self, url, **_):
+        worker, _, tail = url.removeprefix("http://").partition("/object_info/")
+        self.requests.append((worker, tail))
+        entry = self.info.get(worker, {}).get(tail)
+        if entry is None:
+            return Response({}, status=404)
+        return Response({tail: entry})
+
+
+def load(holder):
+    for name in list(sys.modules):
+        if name == PKG or name.startswith(PKG + "."):
+            del sys.modules[name]
+    for name, path in ((PKG, ROOT), (PKG + ".utils", ROOT / "utils"), (PKG + ".api", ROOT / "api"),
+                       (PKG + ".api.orchestration", ROOT / "api" / "orchestration")):
+        package = types.ModuleType(name)
+        package.__path__ = [str(path)]
+        sys.modules[name] = package
+    logs = []
+    logging = types.ModuleType(PKG + ".utils.logging")
+    logging.debug_log = lambda *a, **k: None
+    logging.log = logs.append
+    sys.modules[logging.__name__] = logging
+    network = types.ModuleType(PKG + ".utils.network")
+    network.build_worker_url = lambda worker, endpoint="": f"http://{worker['id']}{endpoint}"
+
+    async def get_client_session():
+        return holder["session"]
+
+    network.get_client_session = get_client_session
+    sys.modules[network.__name__] = network
+    spec = importlib.util.spec_from_file_location(PKG + ".api.orchestration.model_preflight",
+                                                  ROOT / "api/orchestration/model_preflight.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    module.logs = logs
+    return module
+
+
+def checkpoint_info(*names):
+    return {"input": {"required": {"ckpt_name": [list(names)], "seed": ["INT", {}]}}}
+
+
+PROMPT = {
+    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "flux.safetensors"}},
+    "2": {"class_type": "LoadImage", "inputs": {"image": "uploaded.png"}},       # media sync's job
+    "3": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": 5}},   # links and numbers ignored
+}
+
+
+class PreflightTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.holder = {}
+        self.pf = load(self.holder)
+        self.pf._cache.clear()
+        self.workers = [{"id": "w1"}, {"id": "w2"}]
+
+    def serve(self, **per_worker):
+        self.holder["session"] = FakeSession(per_worker)
+        return self.holder["session"]
+
+    async def run_preflight(self, policy="skip", prompt=PROMPT):
+        return await self.pf.preflight_workers(self.workers, lambda worker: prompt, policy)
+
+    async def test_worker_missing_a_checkpoint_is_skipped_and_the_other_kept(self):
+        self.serve(w1={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors", "sdxl.safetensors")},
+                   w2={"CheckpointLoaderSimple": checkpoint_info("sdxl.safetensors")})
+        usable, skipped = await self.run_preflight()
+        self.assertEqual([w["id"] for w in usable], ["w1"])
+        self.assertEqual(list(skipped), ["w2"])
+        self.assertIn("'flux.safetensors' is not an available ckpt_name", skipped["w2"][0])
+        self.assertTrue(any("Skipping worker w2" in line for line in self.pf.logs))
+
+    async def test_fail_policy_refuses_the_run_naming_worker_and_model(self):
+        self.serve(w1={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors")},
+                   w2={"CheckpointLoaderSimple": checkpoint_info("other.safetensors")})
+        with self.assertRaisesRegex(ValueError, r"worker w2: CheckpointLoaderSimple #1: 'flux.safetensors'"):
+            await self.run_preflight("fail")
+
+    async def test_off_policy_makes_no_requests(self):
+        session = self.serve()
+        usable, skipped = await self.run_preflight("off")
+        self.assertEqual((usable, skipped, session.requests), (self.workers, {}, []))
+
+    async def test_unknown_is_never_treated_as_missing(self):
+        # w1 does not know the node class at all (404); w2 reports no options for the input.
+        self.serve(w2={"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [[]]}}}})
+        usable, skipped = await self.run_preflight()
+        self.assertEqual(([w["id"] for w in usable], skipped), (["w1", "w2"], {}))
+
+    async def test_media_inputs_links_and_numbers_are_not_checked(self):
+        session = self.serve(w1={"LoadImage": {"input": {"required": {"image": [["a.png"]]}}},
+                                 "KSampler": {"input": {"required": {"seed": ["INT", {}]}}}},
+                             w2={})
+        await self.run_preflight()
+        requested = {cls for _, cls in session.requests}
+        self.assertEqual(requested, {"CheckpointLoaderSimple"})  # LoadImage/KSampler have nothing to compare
+
+    async def test_new_style_combo_spec_is_understood(self):
+        info = {"input": {"required": {"ckpt_name": ["COMBO", {"options": ["a.safetensors"]}]}}}
+        self.serve(w1={"CheckpointLoaderSimple": info}, w2={"CheckpointLoaderSimple": info})
+        usable, skipped = await self.run_preflight()
+        self.assertEqual(usable, [])
+        self.assertEqual(sorted(skipped), ["w1", "w2"])
+
+    async def test_object_info_is_cached_briefly_per_worker_and_class(self):
+        session = self.serve(w1={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors")},
+                             w2={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors")})
+        await self.run_preflight()
+        await self.run_preflight()
+        self.assertEqual(len(session.requests), 2)  # one per worker, second run served from cache
+
+    async def test_serverless_pools_and_prompt_build_errors_are_not_checked(self):
+        self.serve()
+        self.workers = [{"id": "pool", "type": "serverless"}, {"id": "w1"}]
+
+        def build(worker):
+            raise RuntimeError("cannot build")
+
+        usable, skipped = await self.pf.preflight_workers(self.workers, build, "skip")
+        self.assertEqual(([w["id"] for w in usable], skipped), (["pool", "w1"], {}))
+
+    def test_policy_defaults_to_skip_and_rejects_garbage(self):
+        self.assertEqual(self.pf.resolve_policy({}), "skip")
+        self.assertEqual(self.pf.resolve_policy({"model_preflight": "fail"}), "fail")
+        self.assertEqual(self.pf.resolve_policy({"model_preflight": "bogus"}), "skip")
+        self.assertEqual(self.pf.resolve_policy(None), "skip")
+
+
+if __name__ == "__main__":
+    unittest.main()

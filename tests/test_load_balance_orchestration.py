@@ -261,6 +261,41 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
                          [("w1", "worker-prompt-1")])
         self.q.queue_prompt_payload.assert_not_awaited()
 
+    async def test_worker_skipped_by_the_model_preflight_is_neither_dispatched_nor_awaited(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        self.q.preflight_workers = AsyncMock(return_value=([], {"w1": ["CheckpointLoaderSimple #1: 'x' is not an available ckpt_name"]}))
+        await self._run()
+        self.q.dispatch_worker_prompt.assert_not_awaited()
+        master_prompt = self.q.queue_prompt_payload.call_args.args[0]
+        self.assertEqual(master_prompt["2"]["inputs"]["enabled_worker_ids"], "[]")  # the Collector waits for nobody
+
+    async def test_all_workers_skipped_in_orchestrator_mode_lets_the_master_run_it(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        self.settings["master_delegate_only"] = True
+        self.q.preflight_workers = AsyncMock(return_value=([], {"w1": ["missing"]}))
+        await self._run()
+        master_prompt = self.q.queue_prompt_payload.call_args.args[0]
+        self.assertFalse(master_prompt["2"]["inputs"]["delegate_only"])
+
+    async def test_fail_policy_stops_the_run_before_anything_is_dispatched_or_created(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        self.settings["model_preflight"] = "fail"
+        self.q.preflight_workers = AsyncMock(side_effect=ValueError("Workers are missing models"))
+        with self.assertRaisesRegex(ValueError, "missing models"):
+            await self._run()
+        self.assertEqual(self.q.preflight_workers.await_args.args[2], "fail")
+        self.q.dispatch_worker_prompt.assert_not_awaited()
+        self.q.queue_prompt_payload.assert_not_awaited()
+        self.assertEqual(self.ps.distributed_pending_jobs, {})
+
+    async def test_preflight_off_is_not_consulted(self):
+        self.prompt["2"]["inputs"]["load_balance"] = False
+        self.settings["model_preflight"] = "off"
+        self.q.preflight_workers = AsyncMock()
+        await self._run()
+        self.q.preflight_workers.assert_not_awaited()
+        self.q.dispatch_worker_prompt.assert_awaited()
+
     async def test_master_validation_failure_happens_before_any_worker_is_dispatched(self):
         self.prompt["2"]["inputs"]["load_balance"] = False
         self.q.prepare_prompt_payload.side_effect = ValueError("missing model on master")

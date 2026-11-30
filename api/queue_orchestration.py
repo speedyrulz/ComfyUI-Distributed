@@ -40,6 +40,7 @@ from .orchestration.prompt_transform import (
 )
 from .orchestration.collector_queues import register_queue_owner, release_queues
 from .orchestration.worker_runs import cancel_runs, get_tracker
+from .orchestration.model_preflight import preflight_workers, resolve_policy
 from ..image_list.runtime import validate_image_list_regions, _has_selected_serverless_workers
 from ..image_list.execution_plan import prepare_image_list_execution
 
@@ -567,6 +568,26 @@ async def orchestrate_distributed_execution(
             await preflight_image_list_workers(direct_workers, require_idle=False, **preflight_kwargs)
     else:
         delegate_master = selected_delegate_master
+
+    if not image_list_mode and active_workers:
+        # A worker missing a model this workflow names would reject its prompt
+        # after the others were already dispatched; find out first.
+        model_policy = resolve_policy(config.get("settings"))
+        if model_policy != "off":
+            check_workers = [worker["id"] for worker in active_workers]
+            check_job_ids = generate_job_id_map(prompt_index, "model-preflight")
+
+            def build_preflight_prompt(worker):
+                return apply_participant_overrides(
+                    prune_prompt_for_worker(prompt_index.copy_prompt()), worker["id"], check_workers,
+                    check_job_ids, "", delegate_master, prompt_index,
+                )
+
+            active_workers, models_missing = await preflight_workers(
+                active_workers, build_preflight_prompt, model_policy)
+            if models_missing and not active_workers and delegate_master:
+                # Every worker was skipped: let the master run the workflow itself.
+                delegate_master = False
 
     wait_for_free_participant = False
     deferred_candidates = []
