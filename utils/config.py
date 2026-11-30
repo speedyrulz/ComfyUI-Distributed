@@ -118,6 +118,7 @@ def get_default_config():
             "master_delegate_only": False,
             "websocket_orchestration": True,
             "model_preflight": "skip",
+            "speculative_tile_reruns": True,
             "worker_probe_concurrency": 8,
             "worker_prep_concurrency": 4,
             "media_sync_concurrency": 2,
