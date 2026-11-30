@@ -47,6 +47,8 @@ CONFIG_SCHEMA = {
     "stop_workers_on_master_exit": (bool, None),
     "master_delegate_only": (bool, None),
     "websocket_orchestration": (bool, None),
+    "model_preflight": (str, lambda value: value in ("skip", "fail", "off")),
+    "speculative_tile_reruns": (bool, None),
     "has_auto_populated_workers": (bool, None),
 }
 
@@ -75,6 +77,8 @@ _SETTINGS_FIELDS = {
     "stop_workers_on_master_exit",
     "master_delegate_only",
     "websocket_orchestration",
+    "model_preflight",
+    "speculative_tile_reruns",
     "has_auto_populated_workers",
 }
 

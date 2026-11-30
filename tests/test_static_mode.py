@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -82,6 +83,7 @@ def _load_static_mode_module():
 
     config_module = types.ModuleType(f"{package_name}.utils.config")
     config_module.get_worker_timeout_seconds = lambda: 60
+    config_module.load_config = lambda: {"settings": {}}
     sys.modules[f"{package_name}.utils.config"] = config_module
 
     constants_module = types.ModuleType(f"{package_name}.utils.constants")
@@ -116,6 +118,13 @@ def _load_static_mode_module():
 
     job_models_module.TileJobState = _TileJobState
     sys.modules[f"{package_name}.upscale.job_models"] = job_models_module
+
+    speculative_spec = importlib.util.spec_from_file_location(
+        f"{package_name}.upscale.speculative", Path(__file__).resolve().parents[1] / "upscale" / "speculative.py")
+    speculative_module = importlib.util.module_from_spec(speculative_spec)
+    sys.modules[speculative_spec.name] = speculative_module
+    speculative_spec.loader.exec_module(speculative_module)
+    sys.modules[f"{package_name}.upscale"].speculative = speculative_module
 
     spec = importlib.util.spec_from_file_location(f"{package_name}.upscale.modes.static", module_path)
     module = importlib.util.module_from_spec(spec)
@@ -461,6 +470,51 @@ class StaticModeMasterCleanupTests(unittest.TestCase):
         self.assertEqual(master.collect_calls, 0)
         self.assertEqual(tuple(result[0].shape), (1, 4, 4, 3))
         self.assertEqual(self.cleaned, ["job-1"])
+
+
+class StaticMasterSpeculationTests(unittest.IsolatedAsyncioTestCase):
+    """The master's collection wait copies a slow worker tile instead of idling."""
+
+    def _job(self, durations):
+        job = static_mode.TileJobState()
+        job.mode, job.batched_static, job.num_tiles_per_image, job.batch_size = "static", True, 2, 1
+        job.pending_tasks, job.completed_tasks = asyncio.Queue(), {}
+        job.worker_status = {"w1": 0.0}
+        job.assigned_at = {1: {"w1": time.monotonic() - 100}}
+        job.durations, job.speculated = list(durations), set()
+        return job
+
+    async def _collect(self, job, speculate_as):
+        from unittest.mock import AsyncMock, patch
+        server = types.SimpleNamespace(distributed_tile_jobs_lock=asyncio.Lock(),
+                                       distributed_pending_tile_jobs={"job": job})
+        master = _FakeStaticWorker()
+        master._check_and_requeue_timed_out_workers = AsyncMock(return_value=0)
+        master._get_all_completed_tasks = AsyncMock(return_value=dict(job.completed_tasks))
+        with patch.object(static_mode, "ensure_tile_jobs_initialized", lambda: server), \
+             patch.object(static_mode, "_drain_results_queue", AsyncMock(return_value=0)), \
+             patch.object(static_mode, "_get_completed_count", AsyncMock(return_value=0)):
+            await asyncio.wait_for(master._async_collect_and_monitor_static("job", 2, 2, speculate_as=speculate_as), 5)
+        return master
+
+    async def test_slow_worker_tile_is_claimed_for_the_master(self):
+        job = self._job([2.0])
+        master = await self._collect(job, "master")
+        self.assertEqual(master._speculative_claim, 1)
+        self.assertIn("master", job.assigned_at[1])
+
+    async def test_nothing_is_claimed_when_speculation_is_off_or_no_tile_is_slow(self):
+        # Off: the wait would otherwise run until the worker is gone; make that happen.
+        job = self._job([2.0])
+        job.worker_status.clear()
+        job.pending_tasks.put_nowait(0)
+        master = await self._collect(job, None)
+        self.assertIsNone(master._speculative_claim)
+        job = self._job([])  # no finished tile yet: nothing counts as slow
+        job.worker_status.clear()
+        job.pending_tasks.put_nowait(0)
+        master = await self._collect(job, "master")
+        self.assertIsNone(master._speculative_claim)
 
 
 if __name__ == "__main__":

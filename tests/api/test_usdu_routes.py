@@ -3,6 +3,7 @@ import importlib.util
 import io
 import sys
 import types
+import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -122,6 +123,9 @@ def _load_usdu_routes_module():
         batch_size: int = 0
         num_tiles_per_image: int = 0
         batched_static: bool = False
+        assigned_at: dict = field(default_factory=dict)
+        durations: list = field(default_factory=list)
+        speculated: set = field(default_factory=set)
 
     @dataclass
     class ImageJobState(BaseJobState):
@@ -135,6 +139,9 @@ def _load_usdu_routes_module():
         batch_size: int = 0
         num_tiles_per_image: int = 0
         batched_static: bool = False
+        assigned_at: dict = field(default_factory=dict)
+        durations: list = field(default_factory=list)
+        speculated: set = field(default_factory=set)
 
         @property
         def pending_tasks(self):
@@ -152,6 +159,17 @@ def _load_usdu_routes_module():
     parsers_module = types.ModuleType(f"{package_name}.upscale.payload_parsers")
     parsers_module._parse_tiles_from_form = lambda _data: []
     sys.modules[f"{package_name}.upscale.payload_parsers"] = parsers_module
+
+    config_module = types.ModuleType(f"{package_name}.utils.config")
+    config_module.load_config = lambda: {"settings": dict(settings_holder)}
+    sys.modules[f"{package_name}.utils.config"] = config_module
+
+    speculative_spec = importlib.util.spec_from_file_location(
+        f"{package_name}.upscale.speculative", Path(__file__).resolve().parents[2] / "upscale" / "speculative.py")
+    speculative_module = importlib.util.module_from_spec(speculative_spec)
+    sys.modules[speculative_spec.name] = speculative_module
+    speculative_spec.loader.exec_module(speculative_module)
+    sys.modules[f"{package_name}.upscale"].speculative = speculative_module
 
     spec = importlib.util.spec_from_file_location(f"{package_name}.api.usdu_routes", module_path)
     module = importlib.util.module_from_spec(spec)
@@ -171,6 +189,7 @@ def _load_usdu_routes_module():
     return module
 
 
+settings_holder = {}
 usdu_routes = _load_usdu_routes_module()
 
 
@@ -257,6 +276,53 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         # the queue could never succeed; it only blocked every other tile route.
         self.assertLess(loop.time() - started, 0.05)
         self.assertFalse(prompt_server.distributed_tile_jobs_lock.locked())
+
+    async def _slow_tile_job(self, job_id="job-spec"):
+        prompt_server = usdu_routes._prompt_server_holder["value"]
+        job_data = usdu_routes._TileJobState(job_id)
+        job_data.batched_static, job_data.num_tiles_per_image, job_data.batch_size = True, 2, 1
+        # Tile 1 was handed to a worker long ago; an earlier tile finished in 2 s.
+        job_data.assigned_at[1] = {"slow-worker": time.monotonic() - 100}
+        job_data.durations.append(2.0)
+        prompt_server.distributed_pending_tile_jobs[job_id] = job_data
+        settings_holder.clear()
+        return job_data
+
+    async def test_idle_worker_gets_a_copy_of_the_slowest_tile_once(self):
+        job_data = await self._slow_tile_job()
+        request = _FakeRequest(json_payload={"worker_id": "fast-worker", "multi_job_id": "job-spec"})
+        response = await usdu_routes.request_image_endpoint(request)
+        self.assertEqual(response.payload["tile_idx"], 1)
+        self.assertTrue(response.payload["speculative"])
+        self.assertTrue(response.payload["batched_static"])
+        # A copy is not an assignment: its failure must never requeue the original.
+        self.assertNotIn("fast-worker", job_data.assigned_to_workers)
+        again = await usdu_routes.request_image_endpoint(
+            _FakeRequest(json_payload={"worker_id": "third-worker", "multi_job_id": "job-spec"}))
+        self.assertIsNone(again.payload["tile_idx"])
+
+    async def test_the_holder_of_a_slow_tile_is_not_handed_its_own_tile(self):
+        await self._slow_tile_job()
+        response = await usdu_routes.request_image_endpoint(
+            _FakeRequest(json_payload={"worker_id": "slow-worker", "multi_job_id": "job-spec"}))
+        self.assertIsNone(response.payload["tile_idx"])
+
+    async def test_speculative_copies_can_be_switched_off(self):
+        await self._slow_tile_job()
+        settings_holder["speculative_tile_reruns"] = False
+        response = await usdu_routes.request_image_endpoint(
+            _FakeRequest(json_payload={"worker_id": "fast-worker", "multi_job_id": "job-spec"}))
+        self.assertIsNone(response.payload["tile_idx"])
+        settings_holder.clear()
+
+    async def test_normal_assignments_are_timestamped_for_later_judging(self):
+        prompt_server = usdu_routes._prompt_server_holder["value"]
+        job_data = usdu_routes._TileJobState("job-time")
+        await job_data.pending_tasks.put(4)
+        prompt_server.distributed_pending_tile_jobs["job-time"] = job_data
+        await usdu_routes.request_image_endpoint(
+            _FakeRequest(json_payload={"worker_id": "worker-a", "multi_job_id": "job-time"}))
+        self.assertIn("worker-a", job_data.assigned_at[4])
 
     async def test_submit_tiles_completion_signal_enqueues_last_marker(self):
         prompt_server = usdu_routes._prompt_server_holder["value"]

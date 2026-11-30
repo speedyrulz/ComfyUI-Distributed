@@ -8,7 +8,9 @@ import server
 
 from ..upscale.job_models import BaseJobState, ImageJobState, TileJobState
 from ..upscale.job_store import MAX_PAYLOAD_SIZE, ensure_tile_jobs_initialized
+from ..upscale import speculative
 from ..upscale.payload_parsers import _parse_tiles_from_form
+from ..utils.config import load_config
 from ..utils.logging import debug_log
 from ..utils.network import handle_api_error
 
@@ -207,6 +209,7 @@ async def request_image_endpoint(request):
                     task_idx = pending_queue.get_nowait()
                     job_data.assigned_to_workers.setdefault(worker_id, []).append(task_idx)
                     job_data.worker_status[worker_id] = time.time()
+                    speculative.record_assignment(job_data, task_idx, worker_id, time.monotonic())
                     remaining = pending_queue.qsize()
 
                     if mode == 'dynamic':
@@ -219,6 +222,19 @@ async def request_image_endpoint(request):
                         "batched_static": job_data.batched_static,
                     })
                 except asyncio.QueueEmpty:
+                    # Nothing left to hand out. Rather than idle while the slowest
+                    # worker finishes, copy the task that has been out longest.
+                    copy_idx = None
+                    if speculative.enabled(load_config().get("settings")):
+                        copy_idx = speculative.claim_speculative_task(job_data, worker_id, time.monotonic())
+                    if copy_idx is not None:
+                        job_data.worker_status[worker_id] = time.time()
+                        debug_log(f"UltimateSDUpscale API - Assigned speculative copy of task {copy_idx} to worker {worker_id}")
+                        if mode == 'dynamic':
+                            return web.json_response({"image_idx": copy_idx, "estimated_remaining": 0,
+                                                      "speculative": True})
+                        return web.json_response({"tile_idx": copy_idx, "estimated_remaining": 0,
+                                                  "batched_static": job_data.batched_static, "speculative": True})
                     if mode == 'dynamic':
                         return web.json_response({"image_idx": None})
                     return web.json_response({"tile_idx": None})

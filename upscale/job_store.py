@@ -6,6 +6,7 @@ from typing import List, Optional
 import server
 
 from ..utils.logging import debug_log
+from . import speculative
 from .job_models import BaseJobState, ImageJobState, TileJobState
 
 # Configure maximum payload size (50MB default, configurable via environment variable)
@@ -134,17 +135,21 @@ async def _drain_results_queue(multi_job_id):
             worker_id = result['worker_id']
             is_last = result.get('is_last', False)
 
+            now = time.monotonic()
             if 'image_idx' in result and 'image' in result:
                 task_id = result['image_idx']
                 if task_id not in completed_tasks:
                     completed_tasks[task_id] = result['image']
                     collected += 1
+                    speculative.record_duration(job_data, task_id, worker_id, now)
             elif 'tiles' in result:
                 for tile_data in result['tiles']:
                     task_id = tile_data.get('global_idx', tile_data['tile_idx'])
                     if task_id not in completed_tasks:
                         completed_tasks[task_id] = tile_data
                         collected += 1
+                        # Static jobs assign whole tile ids; one duration per tile id is enough.
+                        speculative.record_duration(job_data, tile_data['tile_idx'], worker_id, now)
             if is_last:
                 if worker_id in job_data.worker_status:
                     del job_data.worker_status[worker_id]
