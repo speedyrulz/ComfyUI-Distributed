@@ -7,8 +7,10 @@ import server
 from ..image_list.runtime import (
     IMAGE_TRANSFER_FORMATS,
     ITEM_IMAGE_FORMATS,
+    MAX_DECODED_IMAGE_BYTES,
     MAX_REQUEST_BYTES,
     PROTOCOL_VERSION,
+    authorize_master_result,
     decode_result,
     delete_worker_item,
     set_master_result,
@@ -44,6 +46,7 @@ async def image_list_capabilities_endpoint(_request):
         "transport": "typed-float-tensor-json-v1",
         "image_transfer_formats": list(IMAGE_TRANSFER_FORMATS),
         "item_image_formats": list(ITEM_IMAGE_FORMATS),
+        "item_decoded_bytes": MAX_DECODED_IMAGE_BYTES,
     })
 
 
@@ -87,6 +90,8 @@ async def image_list_result_endpoint(request):
             raise ValueError("token must be a non-empty string")
         if isinstance(item_index, bool) or not isinstance(item_index, int) or item_index < 0:
             raise ValueError("item_index must be a non-negative integer")
+        # Only an assigned, unanswered item may reach the image decoder.
+        authorize_master_result(context_id, item_index, token)
         result = decode_result(data.get("result"))
         set_master_result(context_id, item_index, token, result)
         return web.json_response({"status": "accepted", "item_index": item_index})
