@@ -67,7 +67,9 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         if (isCloudflareHost && activeWorkers.length > 0) {
             // Try to verify if the cloudflare tunnel is actually up
             try {
-                const testUrl = `${window.location.protocol}//${masterHost}/prompt`;
+                // Cloudflare answers plain http with a redirect that has no CORS
+                // headers, which fails the fetch when the UI itself is on http.
+                const testUrl = `https://${masterHost}/prompt`;
                 const response = await fetch(testUrl, {
                     method: 'GET',
                     mode: 'cors',

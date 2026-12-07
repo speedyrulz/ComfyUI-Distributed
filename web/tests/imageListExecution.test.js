@@ -88,6 +88,17 @@ describe('image-list queue interception', () => {
         expect(ext.ui.showCloudflareWarning).toHaveBeenCalledWith(ext, 'abc.trycloudflare.com');
         expect(ext.api.queueDistributed).not.toHaveBeenCalled();
     });
+    it('checks the cloudflare master over https when the UI is on http', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('window', { location: { protocol: 'http:' } });
+        const fetch = vi.fn().mockResolvedValue({ ok: true });
+        vi.stubGlobal('fetch', fetch);
+        const ext = extension([{ id: 'one', type: 'local' }]);
+        ext.config.master = { host: 'abc.trycloudflare.com' };
+        setupInterceptor(ext);
+        expect(await api.queuePrompt(0, prompt)).toEqual({ prompt_id: 'distributed' });
+        expect(fetch).toHaveBeenCalledWith('https://abc.trycloudflare.com/prompt', expect.anything());
+    });
     it('preserves ordinary prompt handling', async () => {
         const ext = extension([]);
         setupInterceptor(ext);
