@@ -21,7 +21,10 @@ function extension(workers, online = true) {
         ui: { showToast: vi.fn() },
     };
 }
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+});
 describe('image-list queue interception', () => {
     it('routes image-list graphs through backend orchestration', async () => {
         vi.useFakeTimers();
@@ -36,7 +39,7 @@ describe('image-list queue interception', () => {
         const ext = extension([{ id: 'one', type: 'local' }], false);
         ext.config.settings.master_delegate_only = true;
         setupInterceptor(ext);
-        expect(await api.queuePrompt(0, prompt)).toBeNull();
+        await expect(api.queuePrompt(0, prompt)).rejects.toThrow('requires an active direct worker');
         expect(ext.originalQueuePrompt).not.toHaveBeenCalled();
         expect(ext.api.queueDistributed).not.toHaveBeenCalled();
     });
@@ -70,9 +73,20 @@ describe('image-list queue interception', () => {
         const ext = extension([]);
         ext.api.queueDistributed.mockRejectedValue(new Error('invalid region'));
         setupInterceptor(ext);
-        expect(await api.queuePrompt(0, prompt)).toBeNull();
+        await expect(api.queuePrompt(0, prompt)).rejects.toThrow('Distributed run failed: invalid region');
         expect(ext.api.queueDistributed).toHaveBeenCalled();
         expect(ext.originalQueuePrompt).not.toHaveBeenCalled();
+    });
+    it('stops the run with an error when the cloudflare master is unreachable', async () => {
+        vi.stubGlobal('window', { location: { protocol: 'https:' } });
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+        const ext = extension([{ id: 'one', type: 'local' }]);
+        ext.config.master = { host: 'abc.trycloudflare.com' };
+        ext.ui.showCloudflareWarning = vi.fn();
+        setupInterceptor(ext);
+        await expect(api.queuePrompt(0, prompt)).rejects.toThrow('abc.trycloudflare.com is not reachable');
+        expect(ext.ui.showCloudflareWarning).toHaveBeenCalledWith(ext, 'abc.trycloudflare.com');
+        expect(ext.api.queueDistributed).not.toHaveBeenCalled();
     });
     it('preserves ordinary prompt handling', async () => {
         const ext = extension([]);
