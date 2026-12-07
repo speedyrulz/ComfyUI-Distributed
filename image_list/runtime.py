@@ -43,6 +43,9 @@ VALUES_INPUT = "values"
 END_RESULT_INPUTS = ("images", "masks", "texts") + VALUE_NAMES
 MAX_PAYLOAD_BYTES = 50 * 1024 * 1024
 MAX_REQUEST_BYTES = MAX_PAYLOAD_BYTES * 2 + 1024 * 1024
+# Codec decode budget (output tensor plus scratch) for compressed IMAGE payloads,
+# whose encoded bytes stay within MAX_PAYLOAD_BYTES. Fits 3840x2160 RGB as PNG.
+MAX_DECODED_IMAGE_BYTES = 256 * 1024 * 1024
 MAX_ITEMS = 4096
 SUBMISSION_TIMEOUT_SECONDS = 190.0
 SUBMISSION_CANCEL_GRACE_SECONDS = 1.0
@@ -341,7 +344,13 @@ def encode_value(value: Any, kind: str) -> dict[str, Any] | None:
                 value = value[..., 0]
             if value.ndim != 3 or value.shape[0] != 1:
                 raise ValueError("MASK item must have shape [1,H,W] or [1,H,W,1]")
-        if value.numel() * value.element_size() > MAX_PAYLOAD_BYTES:
+        size = value.numel() * value.element_size()
+        if size > MAX_PAYLOAD_BYTES:
+            if kind == "IMAGE":
+                raise ValueError(
+                    f"IMAGE item {value.shape[2]}x{value.shape[1]} is {size} bytes, over the "
+                    f"{MAX_PAYLOAD_BYTES}-byte transport limit. Exact float32 transfer carries about "
+                    "4.3 MP RGB; 8-bit Start images and End transfer_format=png carry about 9.5 MP.")
             raise ValueError(f"{kind} item exceeds the {MAX_PAYLOAD_BYTES}-byte transport limit")
         cpu = value.detach().to("cpu").contiguous()
         raw = cpu.view(torch.uint8).numpy().tobytes()
@@ -440,30 +449,36 @@ def is_uint8_exact(image: Any) -> bool:
     return bool(torch.equal(round_trip.contiguous().view(torch.int32), cpu.contiguous().view(torch.int32)))
 
 
-def _encode_input_image(image: Any, image_format: str | None) -> dict[str, Any] | None:
-    """Encode a Start image: lossless PNG when the worker accepts it and the pixels allow, else float32."""
+def _encode_input_image(image: Any, image_format: str | None,
+                        decoded_bytes: int = MAX_PAYLOAD_BYTES) -> dict[str, Any] | None:
+    """Encode a Start image: lossless PNG when the worker accepts it and the pixels allow, else float32.
+
+    decoded_bytes is the worker's PNG decode budget; the PNG itself must fit MAX_PAYLOAD_BYTES.
+    """
     if (image_format == "png" and image is not None and image.ndim == 4 and image.shape[0] == 1
             and image.shape[-1] in (3, 4)
             and _image_codec().can_encode_image(
-                list(image.shape), image.element_size(), "png", MAX_PAYLOAD_BYTES)
+                list(image.shape), image.element_size(), "png", decoded_bytes)
             and is_uint8_exact(image)):
         descriptor, raw = _image_codec().encode_image(
             image.detach().to("cpu").contiguous(), transfer_format="png",
-            transfer_quality=DEFAULT_QUALITY, max_bytes=MAX_PAYLOAD_BYTES,
+            transfer_quality=DEFAULT_QUALITY, max_bytes=decoded_bytes,
         )
-        return {"type": "IMAGE", "encoding": "image-transfer-v1", "descriptor": descriptor,
-                "data": base64.b64encode(raw).decode("ascii")}
+        if len(raw) <= MAX_PAYLOAD_BYTES:
+            return {"type": "IMAGE", "encoding": "image-transfer-v1", "descriptor": descriptor,
+                    "data": base64.b64encode(raw).decode("ascii")}
     return encode_value(image, "IMAGE")
 
 
-def encode_item(item: dict[str, Any], image_format: str | None = None) -> dict[str, Any]:
+def encode_item(item: dict[str, Any], image_format: str | None = None,
+                decoded_bytes: int = MAX_PAYLOAD_BYTES) -> dict[str, Any]:
     values = item.get("values") or {}
     encoded_values = {}
     for name, value in values.items():
         if name not in VALUE_NAMES:
             raise ValueError(f"Unknown Start value slot {name!r}")
         encoded_values[name] = encode_value(value, value_kind(value, name))
-    return {"image": _encode_input_image(item["image"], image_format),
+    return {"image": _encode_input_image(item["image"], image_format, decoded_bytes),
             "mask": encode_value(item.get("mask"), "MASK"),
             "values": encoded_values,
             "index": int(item["index"])}
@@ -920,7 +935,8 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
         raise
 
 
-def set_master_result(context_id: str, item_index: int, token: str, result: dict[str, Any]) -> None:
+def authorize_master_result(context_id: str, item_index: int, token: str) -> ImageListJob:
+    """Check a posted result's context, token and index; the route runs this before decoding."""
     with _LOCK:
         state = _MASTER_JOBS.get(context_id)
         if state is None:
@@ -930,6 +946,12 @@ def set_master_result(context_id: str, item_index: int, token: str, result: dict
             raise ValueError("Image-list result token does not match an assigned item")
         if item_index in state.received_indexes:
             raise ValueError(f"Duplicate image-list result for item {item_index}")
+        return state
+
+
+def set_master_result(context_id: str, item_index: int, token: str, result: dict[str, Any]) -> None:
+    with _LOCK:
+        state = authorize_master_result(context_id, item_index, token)
         _checked_overrides(result, end_override_names(state.original_prompt[state.end_id].get("inputs", {})))
         state.received_indexes.add(item_index)
         state.results[item_index] = result
@@ -952,11 +974,13 @@ def register_assignment(context_id: str, item_index: int, worker_id: str, token:
         state.expected_workers[item_index] = worker_id
 
 
-async def _worker_item_image_format(session: Any, worker: dict[str, Any]) -> str | None:
-    """The compressed Start-image format this worker accepts, or None for raw float32.
+async def _worker_item_image_capability(session: Any, worker: dict[str, Any]) -> tuple[str | None, int]:
+    """The compressed Start-image format this worker accepts (None for raw float32),
+    and the decode budget it allows for it.
 
-    Workers that predate the capability simply do not advertise it, and any
-    failure to ask means float32, which every worker accepts.
+    Workers that predate a capability simply do not advertise it, and any
+    failure to ask means float32, which every worker accepts. Workers that do
+    not advertise item_decoded_bytes keep the original 50 MiB budget.
     """
     import aiohttp
     if __package__ == "image_list":
@@ -967,16 +991,23 @@ async def _worker_item_image_format(session: Any, worker: dict[str, Any]) -> str
         url = build_worker_url(worker, "/distributed/image-list/capabilities")
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=3)) as response:
             if response.status != 200:
-                return None
+                return None, MAX_PAYLOAD_BYTES
             capability = await response.json()
     except Exception:
-        return None
-    formats = capability.get("item_image_formats") if isinstance(capability, dict) else None
+        return None, MAX_PAYLOAD_BYTES
+    if not isinstance(capability, dict):
+        return None, MAX_PAYLOAD_BYTES
+    decoded_bytes = capability.get("item_decoded_bytes")
+    if type(decoded_bytes) is int and decoded_bytes > 0:
+        decoded_bytes = min(decoded_bytes, MAX_DECODED_IMAGE_BYTES)
+    else:
+        decoded_bytes = MAX_PAYLOAD_BYTES
+    formats = capability.get("item_image_formats")
     if isinstance(formats, list) and all(type(fmt) is str for fmt in formats):
         for fmt in ITEM_IMAGE_FORMATS:
             if fmt in formats:
-                return fmt
-    return None
+                return fmt, decoded_bytes
+    return None, decoded_bytes
 
 
 def _image_codec():
@@ -1009,7 +1040,7 @@ def _decode_return_image(data: Any) -> Any:
         raise ValueError("Compressed IMAGE data must be valid base64") from exc
     if len(raw) > MAX_PAYLOAD_BYTES:
         raise ValueError("Compressed IMAGE exceeds the transport limit")
-    return _image_codec().decode_image(descriptor, raw, max_bytes=MAX_PAYLOAD_BYTES)
+    return _image_codec().decode_image(descriptor, raw, max_bytes=MAX_DECODED_IMAGE_BYTES)
 
 
 def decode_result(result: Any) -> dict[str, Any]:
@@ -1084,12 +1115,18 @@ def encode_result(result: dict[str, Any], *, transfer_format=DEFAULT_FORMAT,
     else:
         value = normalized["image"]
         # Reject before moving/copying a potentially oversized device tensor.
-        if value.numel() * value.element_size() > MAX_PAYLOAD_BYTES:
-            raise ValueError("IMAGE item exceeds the image-list transport limit")
+        if not _image_codec().can_encode_image(list(value.shape), value.element_size(), fmt,
+                                               MAX_DECODED_IMAGE_BYTES):
+            raise ValueError(f"IMAGE item {value.shape[2]}x{value.shape[1]}x{value.shape[3]} exceeds the "
+                             f"{MAX_DECODED_IMAGE_BYTES}-byte image-list decode limit or the codec's "
+                             f"dimension limit for {fmt}")
         descriptor, raw = _image_codec().encode_image(
             value.detach().to("cpu").contiguous(), transfer_format=fmt,
-            transfer_quality=quality, max_bytes=MAX_PAYLOAD_BYTES,
+            transfer_quality=quality, max_bytes=MAX_DECODED_IMAGE_BYTES,
         )
+        if len(raw) > MAX_PAYLOAD_BYTES:
+            raise ValueError(f"Encoded {fmt} IMAGE is {len(raw)} bytes, over the "
+                             f"{MAX_PAYLOAD_BYTES}-byte image-list transport limit")
         image = {"type": "IMAGE", "encoding": "image-transfer-v1", "descriptor": descriptor,
                  "data": base64.b64encode(raw).decode("ascii")}
     encoded = {"image": image, "mask": encode_value(normalized["mask"], "MASK"),
@@ -1233,7 +1270,7 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
     use_websocket = bool((config.get("settings", {}) or {}).get("websocket_orchestration", False))
     prepared_worker_prompts: dict[str, dict[str, Any]] = {}
     owned_uploads: dict[str, dict[str, Any]] = {}
-    item_image_formats: dict[str, str | None] = {}
+    item_image_capabilities: dict[str, tuple[str | None, int]] = {}
     # An opaque key cannot collide with any configured direct worker ID, even
     # a worker named "master" or a separate local worker process.
     master_slot = object()
@@ -1280,11 +1317,11 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                 raise RuntimeError(f"Image-list worker {worker_id} unavailable before return dispatch")
         token = create_worker_task_token()
         register_assignment(context_id, index, worker_id, token)
-        if worker_id not in item_image_formats:
-            item_image_formats[worker_id] = await _worker_item_image_format(session, worker)
+        if worker_id not in item_image_capabilities:
+            item_image_capabilities[worker_id] = await _worker_item_image_capability(session, worker)
         # Float32 -> PNG (or base64) is CPU work: keep it off the server loop.
         encoded_item = await asyncio.get_running_loop().run_in_executor(
-            None, encode_item, state.items[index], item_image_formats[worker_id])
+            None, encode_item, state.items[index], *item_image_capabilities[worker_id])
         item_payload = {"context_id": context_id, "item": encoded_item}
         body = encode_request_payload({"token": token, **item_payload})
         handle = {"prompt_id": None, "token": token, "index": index, "worker": worker,
