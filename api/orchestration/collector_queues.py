@@ -58,8 +58,19 @@ def _live_prompt_ids(prompt_server: Any) -> set[str]:
     return _queue_prompt_ids(prompt_server)
 
 
-async def sweep_orphan_queues(prompt_server: Any) -> int:
-    """Drop queues owned by prompts that left the master queue. Return the count."""
+def _default_cancel_job():
+    try:
+        from .worker_runs import cancel_job_workers
+    except ImportError:  # loaded outside the package (stripped-down harness)
+        return None
+    return cancel_job_workers
+
+
+async def sweep_orphan_queues(prompt_server: Any, cancel_job=None) -> int:
+    """Drop queues owned by prompts that left the master queue. Return the count.
+
+    ``cancel_job(job_id)`` stops the workers still rendering a dead run's prompt.
+    """
     owners = _owners(prompt_server)
     if not owners:
         return 0
@@ -76,14 +87,24 @@ async def sweep_orphan_queues(prompt_server: Any) -> int:
         LOGGER.warning("Could not read the prompt queue to sweep Collector result queues", exc_info=True)
         return 0
     removed = 0
+    ended_jobs = []
     async with prompt_server.distributed_jobs_lock:
         for job_id, prompt_id in candidates.items():
             if prompt_id in live or owners.get(job_id) != prompt_id:
                 continue
             owners.pop(job_id, None)
+            ended_jobs.append(job_id)
             # The Collector usually removed its queue already; count real leaks.
             if prompt_server.distributed_pending_jobs.pop(job_id, None) is not None:
                 removed += 1
+    # The master prompt is gone (deleted, cleared, errored before its Collector):
+    # the workers it was dispatched to are still rendering it, so stop them.
+    cancel_job = cancel_job or _default_cancel_job()
+    for job_id in ended_jobs if cancel_job else ():
+        try:
+            await cancel_job(job_id)
+        except Exception:
+            LOGGER.debug("Could not cancel worker prompts for %s", job_id, exc_info=True)
     if removed:
         LOGGER.info("Released %d Collector result queue(s) whose master prompt ended before collecting", removed)
     return removed

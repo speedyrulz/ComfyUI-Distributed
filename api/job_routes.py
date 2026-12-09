@@ -410,7 +410,11 @@ async def _enqueue_worker_items(multi_job_id, items):
         async with prompt_server.distributed_jobs_lock:
             pending = prompt_server.distributed_pending_jobs.get(multi_job_id)
             if pending is not None:
+                received_at = time.monotonic()
                 for item in items:
+                    # When the result actually reached the master (the Collector may read it much
+                    # later, after its own work), for measuring how fast each worker is.
+                    item.setdefault("received_at", received_at)
                     await pending.put(item)
                 size = pending.qsize()
                 if any(item.get("is_last") for item in items):
@@ -561,6 +565,24 @@ async def _job_complete_compressed(request):
     return web.json_response({"status": "success", "frames": len(items)})
 
 
+async def _worker_error_completion(request, data):
+    """A worker's run failed: deliver a terminal error so the Collector fails now, not at the timeout."""
+    job_id, worker_id, error = data.get("job_id"), data.get("worker_id"), data.get("worker_error")
+    if (not isinstance(job_id, str) or not job_id.strip() or not isinstance(worker_id, str)
+            or not worker_id.strip() or not isinstance(error, dict)):
+        return await handle_api_error(request, "worker_error: expected job_id, worker_id and an error object", 400)
+    message = str(error.get("message") or "execution failed")[:500]
+    node_type, node_id = str(error.get("node_type") or ""), str(error.get("node_id") or "")
+    description = f"{message} ({node_type}{' #' + node_id if node_id else ''})" if node_type else message
+    queue_size = await _enqueue_worker_items(
+        job_id.strip(),
+        [{"worker_id": worker_id.strip(), "worker_error": description, "is_last": True}],
+    )
+    if queue_size is None:
+        return await handle_api_error(request, "job not initialized", 404)
+    return web.json_response({"status": "success"})
+
+
 @server.PromptServer.instance.routes.post("/distributed/job_complete")
 async def job_complete_endpoint(request):
     content_type = str(getattr(request, "content_type", "") or "").lower()
@@ -577,6 +599,9 @@ async def job_complete_endpoint(request):
 
     if not isinstance(data, dict):
         return await handle_api_error(request, "Expected a JSON object body", 400)
+
+    if "worker_error" in data:
+        return await _worker_error_completion(request, data)
 
     try:
         job_id = data.get("job_id")
