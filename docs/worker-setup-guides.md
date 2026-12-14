@@ -31,12 +31,12 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 📺 [Watch Tutorial](https://youtu.be/p6eE3IlAbOs?si=K7Km0_flmPHwRQwz&t=43)
 
 1. **Open** the Distributed panel.
-2. **Click** "Add New Worker" in the UI.
+2. **Click** "Add worker" in the UI.
 3. **Configure** your local worker:
    - **Name**: A descriptive name for the worker (e.g., "Studio PC 1")
    - **Port**: A unique port number for this worker (e.g., 8189, 8190...).
    - **CUDA Device**: The GPU index from `nvidia-smi` (e.g., 0, 1).
-   - **Extra Args**: Optional ComfyUI arguments for this specific worker.
+   - **Extra arguments**: Optional ComfyUI arguments for this specific worker.
 4. **Save** and  launch the local worker.
 
 ## Remote workers
@@ -54,7 +54,7 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 2. *Optionally* add additional local workers on this machine if it has multiple GPUs:
    - Access the Distributed panel in this ComfyUI instance
    - Add workers for any additional GPUs (if they haven't been added automatically)
-   - Make sure they have `--listen` set in `Extra Args`
+   - Make sure they have `--listen` set in `Extra arguments`
    - Launch them
 3. **Open** the ComfyUI port (e.g., 8188) and any additional worker ports (e.g., 8189, 8190) in the firewall.
   
@@ -109,7 +109,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 **On the Main Machine:**
 1. **Launch** ComfyUI with `--enable-cors-header` launch argument.
 2. **Open** the Distributed panel (sidebar on the left).
-3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare Tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
+3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
 > ℹ️ Cloudflare tunnels create secure connections without exposing ports directly to the internet and are required for Cloud Workers.
 4. **Click** "Add New Worker."
@@ -129,13 +129,13 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 	- For example: `./cloudflared tunnel --url http://localhost:8188`
 1. **Launch** ComfyUI with the `--listen --enable-cors-header` arguments. ⚠️ **Required!**
 2. **Add** workers in the UI panel if the cloud machine has more than one GPU.
-   - Make sure that they also have `--listen` set in `Extra Args`.
+   - Make sure that they also have `--listen` set in `Extra arguments`.
    - Then launch them.
   
 **On the Main Machine:**
 1. **Launch** ComfyUI with `--enable-cors-header` launch argument.
 2. **Open** the Distributed panel (sidebar on the left).
-3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare Tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
+3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
 4. **Click** "Add New Worker."
 5. **Choose** "Cloud".

@@ -72,7 +72,7 @@ describe("stopWorker failure replies", () => {
     it("treats 409 'Worker already stopped' as not running and marks the worker offline", async () => {
         const h = setup("Worker already stopped");
         await stopWorker(h.extension, "w1");
-        expect(h.stopBtn.textContent).toBe("Not Running");
+        expect(h.stopBtn.textContent).toBe("Not running");
         expect(h.managed.get("w1")).toBeNull();
         expect(h.statuses.get("w1")).toEqual({ online: false });
         // Nothing failed, so the button must not carry the red error style.
@@ -83,7 +83,7 @@ describe("stopWorker failure replies", () => {
     it("drops stale managed state on 404 'Worker not managed by UI' without assuming offline", async () => {
         const h = setup("Worker not managed by UI");
         await stopWorker(h.extension, "w1");
-        expect(h.stopBtn.textContent).toBe("Not Running");
+        expect(h.stopBtn.textContent).toBe("Not running");
         expect(h.managed.get("w1")).toBeNull();
         expect(h.statuses.has("w1")).toBe(false);
     });

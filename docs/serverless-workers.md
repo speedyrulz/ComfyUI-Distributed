@@ -14,7 +14,7 @@ workers do not need the full ComfyUI-Distributed extension installed.
 2. Enter its name, Runpod **endpoint ID** (not a URL; a pasted `https://api.runpod.ai/v2/<id>/…`
    URL is trimmed to the ID), and API key.
 3. Start with **Images per run = 1** and **Timeout = 1800**.
-4. Save, then choose **Test Saved Endpoint**. This checks authentication and
+4. Save, then choose **Test saved endpoint**. This checks authentication and
    endpoint health only; it does not start GPU inference or prove model/node compatibility.
 5. Enable the worker when you want queued Distributed workflows to use it.
 6. Connect the **Distributed Collector**'s `images` input and queue through

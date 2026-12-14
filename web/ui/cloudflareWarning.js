@@ -6,6 +6,7 @@ export function showCloudflareWarning(extension, masterHost) {
 
     const banner = document.createElement('div');
     banner.id = 'cloudflare-warning-banner';
+    banner.setAttribute('role', 'alert');
     banner.style.cssText = `
         position: fixed;
         top: 0;
@@ -31,12 +32,13 @@ export function showCloudflareWarning(extension, masterHost) {
     messageSpan.append(
         'Connection issue: Master address ',
         hostStrong,
-        ' is not reachable. The cloudflare tunnel may be offline.',
+        ' is not reachable. The Cloudflare tunnel may be offline.',
     );
     messageSpan.style.fontSize = '13px';
 
     const resetButton = document.createElement('button');
-    resetButton.textContent = 'Reset Master Address';
+    const RESET_LABEL = 'Reset master address';
+    resetButton.textContent = RESET_LABEL;
     resetButton.style.cssText = `
         background: #333;
         color: white;
@@ -54,6 +56,10 @@ export function showCloudflareWarning(extension, masterHost) {
     resetButton.onmouseout = () => {
         resetButton.style.background = '#333';
     };
+
+    const errorSpan = document.createElement('span');
+    errorSpan.style.fontSize = '13px';
+    errorSpan.style.fontWeight = '600';
 
     const dismissButton = document.createElement('button');
     dismissButton.textContent = 'Dismiss';
@@ -76,7 +82,8 @@ export function showCloudflareWarning(extension, masterHost) {
 
     resetButton.onclick = async () => {
         resetButton.disabled = true;
-        resetButton.textContent = 'Resetting...';
+        resetButton.textContent = 'Resetting…';
+        errorSpan.textContent = '';
 
         try {
             await extension.api.updateMaster({
@@ -103,7 +110,7 @@ export function showCloudflareWarning(extension, masterHost) {
 
             extension.app.extensionManager.toast.add({
                 severity: "success",
-                summary: "Master Host Reset",
+                summary: "Master address reset",
                 detail: `New address: ${newMasterUrl}`,
                 life: 4000,
             });
@@ -111,8 +118,16 @@ export function showCloudflareWarning(extension, masterHost) {
             banner.remove();
         } catch (error) {
             resetButton.disabled = false;
-            resetButton.textContent = 'Reset Master Host';
-            extension.log(`Failed to reset master host: ${error.message}`, "error");
+            resetButton.textContent = RESET_LABEL;
+            const reason = error?.message || String(error);
+            extension.log(`Failed to reset master address: ${reason}`, "error");
+            errorSpan.textContent = `Not reset: ${reason}`;
+            extension.app?.extensionManager?.toast?.add({
+                severity: "error",
+                summary: "Master address not reset",
+                detail: reason,
+                life: 6000,
+            });
         }
     };
 
@@ -122,17 +137,10 @@ export function showCloudflareWarning(extension, masterHost) {
 
     banner.appendChild(messageSpan);
     banner.appendChild(resetButton);
+    banner.appendChild(errorSpan);
     banner.appendChild(dismissButton);
 
+    // No auto-hide: the master stays unreachable until it is reset or the
+    // tunnel comes back, so the warning stays until it is acted on or dismissed.
     document.body.prepend(banner);
-
-    setTimeout(() => {
-        if (document.getElementById('cloudflare-warning-banner')) {
-            banner.style.transition = 'opacity 0.5s';
-            banner.style.opacity = '0';
-            setTimeout(() => {
-                banner.remove();
-            }, 500);
-        }
-    }, 30000);
 }

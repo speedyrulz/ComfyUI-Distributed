@@ -206,13 +206,13 @@ describe("Runpod serverless worker panel", () => {
         await saveWorkerSettings(extension, worker.id);
         expect(worker.media_profile).toBe("comfy-media-v1");
         expect(extension.app.extensionManager.toast.add).toHaveBeenLastCalledWith(
-            expect.objectContaining({ summary: "Save Failed", detail: expect.stringMatching(/unresolved/) }),
+            expect.objectContaining({ summary: "Settings not saved", detail: expect.stringMatching(/unresolved/) }),
         );
         elements.get("media-profile-busy").value = "auto";
         await saveWorkerSettings(extension, worker.id);
         expect(extension.api.updateWorker).toHaveBeenCalledTimes(1);
         expect(extension.app.extensionManager.toast.add).toHaveBeenLastCalledWith(
-            expect.objectContaining({ summary: "Validation Error", detail: expect.stringMatching(/media profile/) }),
+            expect.objectContaining({ summary: "Check the settings", detail: expect.stringMatching(/media profile/) }),
         );
     });
 
@@ -635,7 +635,7 @@ describe("Runpod serverless worker panel", () => {
         expect(extension.app.extensionManager.toast.add).toHaveBeenCalledWith(expect.objectContaining({
             severity: "success", detail: "Endpoint reachable",
         }));
-        expect(button.textContent).toBe("Test Saved Endpoint");
+        expect(button.textContent).toBe("Test saved endpoint");
         expect(button.disabled).toBe(false);
     });
 
@@ -662,7 +662,7 @@ describe("Runpod serverless worker panel", () => {
         globalThis.fetch = vi.fn();
         vi.useFakeTimers();
         const button = {
-            textContent: "Clear Worker VRAM", style: { cssText: "" }, disabled: false,
+            textContent: "Clear worker VRAM", style: { cssText: "" }, disabled: false,
             classList: { names: new Set(), add(...names) { names.forEach((name) => this.names.add(name)); }, remove(...names) { names.forEach((name) => this.names.delete(name)); } },
         };
         const extension = { enabledWorkers: [{ id: "s-vram", name: "Runpod", type: "serverless", enabled: true }] };
@@ -681,7 +681,7 @@ describe("Runpod serverless worker panel", () => {
         globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
         vi.useFakeTimers();
         const button = {
-            textContent: "Interrupt Workers", style: { cssText: "" }, disabled: false,
+            textContent: "Interrupt workers", style: { cssText: "" }, disabled: false,
             classList: { names: new Set(), add(...names) { names.forEach((name) => this.names.add(name)); }, remove(...names) { names.forEach((name) => this.names.delete(name)); } },
         };
         const workers = [

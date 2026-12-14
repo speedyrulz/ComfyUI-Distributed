@@ -49,13 +49,13 @@ export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
                     masterSettingsDiv.style.padding = "12px";
                     masterSettingsDiv.style.marginTop = "8px";
                     masterSettingsDiv.style.marginBottom = "8px";
-                    arrow.style.transform = "rotate(90deg)";
+                    arrow?.classList.add("settings-arrow--expanded");
                 } else {
                     masterSettingsDiv.classList.remove("expanded");
                     masterSettingsDiv.style.padding = "0 12px";
                     masterSettingsDiv.style.marginTop = "0";
                     masterSettingsDiv.style.marginBottom = "0";
-                    arrow.style.transform = "rotate(0deg)";
+                    arrow?.classList.remove("settings-arrow--expanded");
                 }
             } else {
                 toggleWorkerExpanded(extension, data.id);
@@ -93,8 +93,8 @@ export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
     if (config.expand) {
         const expandedId = config.settings?.expandedId || (isMaster ? 'master' : data?.id);
         settingsArrow = ui.createSettingsToggleHelper(expandedId, extension);
-        if (isMaster && !extension.masterSettingsExpanded) {
-            settingsArrow.style.transform = "rotate(0deg)";
+        if (isMaster) {
+            settingsArrow.classList.toggle("settings-arrow--expanded", Boolean(extension.masterSettingsExpanded));
         }
         infoRow.appendChild(settingsArrow);
     }

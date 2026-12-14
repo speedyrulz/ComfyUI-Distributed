@@ -50,7 +50,7 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         if (!hasImageList && activeWorkers.length === 0 && enabledWorkers.length > 0) {
             extension.log("No active workers found. All enabled workers are offline.");
             if (extension.ui?.showToast) {
-                extension.ui.showToast(extension.app, "error", "All Workers Offline", 
+                extension.ui.showToast(extension.app, "error", "All workers offline", 
                     `${enabledWorkers.length} worker(s) enabled but all are offline or unreachable. Check worker connections and try again.`, 5000);
             }
             // Fall back to master-only execution, keeping the caller's queue

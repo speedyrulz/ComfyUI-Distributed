@@ -61,12 +61,12 @@ export function renderSettingsSection(extension) {
     };
 
     const generalLabel = document.createElement("div");
-    generalLabel.textContent = "GENERAL";
+    generalLabel.textContent = "General";
     generalLabel.style.cssText =
         "grid-column: 1 / span 2; font-size: 11px; color: var(--dist-muted-text, #888); letter-spacing: 0.06em; padding-top: 2px;";
 
     const timeoutsLabel = document.createElement("div");
-    timeoutsLabel.textContent = "TIMEOUTS";
+    timeoutsLabel.textContent = "Timeouts";
     timeoutsLabel.style.cssText =
         "grid-column: 1 / span 2; font-size: 11px; color: var(--dist-muted-text, #888); letter-spacing: 0.06em; padding-top: 4px;";
 
@@ -74,7 +74,7 @@ export function renderSettingsSection(extension) {
     settingsDiv.appendChild(
         createCheckboxSetting(
             "setting-debug",
-            "Debug Mode",
+            "Debug mode",
             "Enable verbose logging in the browser console and ComfyUI server output.",
             extension.config?.settings?.debug || false,
             (event) => extension._updateSetting("debug", event.target.checked)
@@ -83,7 +83,7 @@ export function renderSettingsSection(extension) {
     settingsDiv.appendChild(
         createCheckboxSetting(
             "setting-auto-launch",
-            "Auto-launch Local Workers on Startup",
+            "Start local workers with the master",
             "Start local worker processes automatically when the master starts.",
             extension.config?.settings?.auto_launch_workers || false,
             (event) => extension._updateSetting("auto_launch_workers", event.target.checked)
@@ -92,7 +92,7 @@ export function renderSettingsSection(extension) {
     settingsDiv.appendChild(
         createCheckboxSetting(
             "setting-stop-on-exit",
-            "Stop Local Workers on Master Exit",
+            "Stop local workers when the master exits",
             "Stop local worker processes automatically when the master exits.",
             extension.config?.settings?.stop_workers_on_master_exit !== false,
             (event) => extension._updateSetting("stop_workers_on_master_exit", event.target.checked)
@@ -102,7 +102,7 @@ export function renderSettingsSection(extension) {
     settingsDiv.appendChild(
         createNumberSetting(
             "setting-worker-timeout",
-            "Worker Timeout",
+            "Worker timeout",
             "Maximum result-wait and heartbeat inactivity period before recovery begins. Busy workers may receive additional grace. Default: 60 seconds.",
             extension.config?.settings?.worker_timeout_seconds ?? 60,
             10,

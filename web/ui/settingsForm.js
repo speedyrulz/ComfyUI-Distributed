@@ -19,7 +19,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
 
     const typeLabel = document.createElement("label");
     typeLabel.htmlFor = `worker-type-${worker.id}`;
-    typeLabel.textContent = "Worker Type:";
+    typeLabel.textContent = "Worker type:";
     typeLabel.style.cssText = "font-size: 12px; color: var(--dist-label-text, #ccc);";
 
     const typeSelect = document.createElement("select");
@@ -52,7 +52,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     runpodText.id = `runpod-text-${worker.id}`;
     runpodText.href = "https://github.com/robertvoy/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md#cloud-workers";
     runpodText.target = "_blank";
-    runpodText.textContent = "Deploy Cloud Worker with Runpod";
+    runpodText.textContent = "Deploy a cloud worker with Runpod";
     runpodText.style.cssText = "font-size: 12px; color: #4a90e2; text-decoration: none; margin-top: 4px; display: none; cursor: pointer;";
 
     const updateWorkerType = (workerType, applyDefaults = false) => {
@@ -126,12 +126,12 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     portGroup.group.id = `port-group-${worker.id}`;
     form.appendChild(portGroup.group);
 
-    const cudaGroup = ui.createFormGroup("CUDA Device:", worker.cuda_device || 0, `cuda-${worker.id}`, "number");
+    const cudaGroup = ui.createFormGroup("CUDA device:", worker.cuda_device || 0, `cuda-${worker.id}`, "number");
     cudaGroup.group.id = `cuda-group-${worker.id}`;
     cudaGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "none" : "flex";
     form.appendChild(cudaGroup.group);
 
-    const argsGroup = ui.createFormGroup("Extra Args:", worker.extra_args || "", `args-${worker.id}`);
+    const argsGroup = ui.createFormGroup("Extra arguments:", worker.extra_args || "", `args-${worker.id}`);
     argsGroup.group.id = `args-group-${worker.id}`;
     argsGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "none" : "flex";
     form.appendChild(argsGroup.group);
@@ -219,7 +219,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     timeoutGroup.group.style.display = "none";
     form.appendChild(timeoutGroup.group);
 
-    const testServerlessButton = ui.createButton("Test Saved Endpoint", () => testServerlessWorker(extension, worker.id));
+    const testServerlessButton = ui.createButton("Test saved endpoint", () => testServerlessWorker(extension, worker.id));
     testServerlessButton.id = `test-serverless-${worker.id}`;
     testServerlessButton.title = "Test the saved Runpod endpoint without submitting inference";
     testServerlessButton.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.workerControl;

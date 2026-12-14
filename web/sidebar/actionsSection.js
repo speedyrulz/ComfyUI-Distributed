@@ -9,7 +9,7 @@ export function renderActionsSection(extension) {
     buttonRow.style.cssText = "display: flex; gap: 8px;";
 
     const clearMemButton = extension.ui.createButtonHelper(
-        "Clear Worker VRAM",
+        "Clear worker VRAM",
         (event) => extension._handleClearMemory(event.target),
         BUTTON_STYLES.clearMemory
     );
@@ -17,11 +17,11 @@ export function renderActionsSection(extension) {
     clearMemButton.style.cssText = BUTTON_STYLES.base + " flex: 1;" + BUTTON_STYLES.clearMemory;
 
     const interruptButton = extension.ui.createButtonHelper(
-        "Interrupt Workers",
+        "Interrupt workers",
         (event) => extension._handleInterruptWorkers(event.target),
         BUTTON_STYLES.interrupt
     );
-    interruptButton.title = "Cancel/interrupt execution on all enabled worker GPUs";
+    interruptButton.title = "Stop the current run on every enabled worker";
     interruptButton.style.cssText = BUTTON_STYLES.base + " flex: 1;" + BUTTON_STYLES.interrupt;
 
     buttonRow.appendChild(clearMemButton);

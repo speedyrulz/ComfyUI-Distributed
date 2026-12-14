@@ -85,7 +85,7 @@ describe("addNewWorker GPU availability guard", () => {
         expect(toastAdd).toHaveBeenCalledWith(
             expect.objectContaining({
                 severity: "warn",
-                summary: "Remote Worker Added",
+                summary: "Remote worker added",
             })
         );
     });

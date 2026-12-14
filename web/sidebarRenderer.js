@@ -98,7 +98,7 @@ export async function renderSidebarContent(extension, el) {
         toolbarStart.style.cssText = "display: flex; align-items: center;";
         const titleSpan = document.createElement("span");
         titleSpan.className = "text-xs 2xl:text-sm truncate";
-        titleSpan.textContent = "COMFYUI DISTRIBUTED";
+        titleSpan.textContent = "ComfyUI Distributed";
         titleSpan.title = "ComfyUI Distributed";
         toolbarStart.appendChild(titleSpan);
         toolbar.appendChild(toolbarStart);
