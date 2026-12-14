@@ -206,9 +206,3 @@ class ResultCollectorMixin:
             job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
             if isinstance(job_data, ImageJobState):
                 job_data.completed_images[image_idx] = image_pil
-
-    async def _async_collect_dynamic_images(self, multi_job_id, remaining_to_collect, num_workers, batch_size, master_processed_count):
-        """Collect remaining processed images from workers."""
-        return await self._async_collect_results(multi_job_id, num_workers, mode='dynamic', 
-                                               remaining_to_collect=remaining_to_collect, 
-                                               batch_size=batch_size)

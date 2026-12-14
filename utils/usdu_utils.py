@@ -27,14 +27,6 @@ def pil_to_tensor(image):
     return image
 
 
-def controlnet_hint_to_pil(tensor, batch_index=0):
-    return tensor_to_pil(tensor.movedim(1, -1), batch_index)
-
-
-def pil_to_controlnet_hint(img):
-    return pil_to_tensor(img).movedim(-1, 1)
-
-
 def crop_tensor(tensor, region):
     # Takes a tensor of shape [batch_size, height, width, channels] and crops it to the given region
     x1, y1, x2, y2 = region
@@ -265,34 +257,6 @@ def resize_and_pad_image(image, width, height, fill=False, blur=False):
     result = pad_image2(resized, horizontal_pad, horizontal_pad, vertical_pad, vertical_pad, fill, blur)
     result = result.resize((width, height), resample=Image.Resampling.LANCZOS)
     return result, (horizontal_pad, vertical_pad)
-
-
-def resize_and_pad_tensor(tensor, width, height, fill=False, blur=False):
-    '''
-    Resizes an image tensor to the given width and height and pads it to the given width and height.
-    :param tensor: A tensor of shape [B, H, W, C]
-    :param width: The width of the resized image
-    :param height: The height of the resized image
-    :param fill: Whether to fill the padding with data from the edges
-    :param blur: Whether to blur the padded edges
-    :return: A tensor of shape [B, height, width, C]
-    '''
-    # Resize the image to the closest size that maintains the aspect ratio
-    width_ratio = width / tensor.shape[3]
-    height_ratio = height / tensor.shape[2]
-    if height_ratio > width_ratio:
-        resize_ratio = width_ratio
-    else:
-        resize_ratio = height_ratio
-    resize_width = round(tensor.shape[3] * resize_ratio)
-    resize_height = round(tensor.shape[2] * resize_ratio)
-    resized = F.interpolate(tensor, size=(resize_height, resize_width), mode='nearest-exact')
-    # Pad the sides of the image to get the image to the desired size that wasn't covered by the resize
-    horizontal_pad = (width - resize_width) // 2
-    vertical_pad = (height - resize_height) // 2
-    result = pad_tensor(resized, horizontal_pad, horizontal_pad, vertical_pad, vertical_pad, fill, blur)
-    result = F.interpolate(result, size=(height, width), mode='nearest-exact')
-    return result
 
 
 def crop_controlnet(cond_dict, region, init_size, canvas_size, tile_size, w_pad, h_pad):

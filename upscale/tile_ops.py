@@ -224,9 +224,11 @@ class TileOpsMixin:
             clean_tensor = clean_tensor.cuda()
             clean_tensor = clean_tensor.detach()  # Detach again after device transfer
         
-        # Clone conditioning per tile (shares models, clones hints for cropping)
-        positive_tile = clone_conditioning(positive, clone_hints=True)
-        negative_tile = clone_conditioning(negative, clone_hints=True)
+        # Clone conditioning per tile, sharing models and ControlNet hints:
+        # crop_cond puts a new cropped hint on a ControlNet copy, and ComfyUI
+        # only reads cond_hint_original, so the original hint is never written.
+        positive_tile = clone_conditioning(positive, clone_hints=False)
+        negative_tile = clone_conditioning(negative, clone_hints=False)
         
         # Crop conditioning to tile region if provided (assumes hints at image resolution)
         if region is not None and image_size is not None:
@@ -294,9 +296,9 @@ class TileOpsMixin:
         if tile_batch.is_cuda:
             clean = clean.cuda().detach()
 
-        # Clone/crop conditioning once for the region
-        positive_tile = clone_conditioning(positive, clone_hints=True)
-        negative_tile = clone_conditioning(negative, clone_hints=True)
+        # Clone/crop conditioning once for the region (hints shared, see process_tile)
+        positive_tile = clone_conditioning(positive, clone_hints=False)
+        negative_tile = clone_conditioning(negative, clone_hints=False)
 
         init_size = image_size
         canvas_size = image_size
@@ -362,77 +364,3 @@ class TileOpsMixin:
                     cond_dict['mask'] = cond_dict['mask'][batch_idx:batch_idx+1]
         
         return positive_sliced, negative_sliced
-
-    def _process_and_blend_tile(self, tile_idx, tile_pos, upscaled_image, result_image,
-                               model, positive, negative, vae, seed, steps, cfg,
-                               sampler_name, scheduler, denoise, tile_width, tile_height,
-                               padding, mask_blur, image_width, image_height, force_uniform_tiles,
-                               tiled_decode, batch_idx: int = 0):
-        """Process a single tile and blend it into the result image."""
-        x, y = tile_pos
-        
-        # Extract and process tile
-        tile_tensor, x1, y1, ew, eh = self.extract_tile_with_padding(
-            upscaled_image, x, y, tile_width, tile_height, padding, force_uniform_tiles
-        )
-        
-        processed_tile = self.process_tile(tile_tensor, model, positive, negative, vae,
-                                         seed, steps, cfg, sampler_name, 
-                                         scheduler, denoise, tiled_decode, batch_idx=batch_idx,
-                                         region=(x1, y1, x1 + ew, y1 + eh), image_size=(image_width, image_height))
-        
-        # Convert and blend
-        processed_pil = tensor_to_pil(processed_tile, 0)
-        # Create mask for this specific tile (no cache here; only used in single-tile path)
-        tile_mask = self.create_tile_mask(image_width, image_height, x, y, tile_width, tile_height, mask_blur)
-        # Use extraction position and size for blending
-        result_image = self.blend_tile(result_image, processed_pil, 
-                                     x1, y1, (ew, eh), tile_mask, padding)
-        
-        return result_image
-
-    def _process_single_tile(self, global_idx, num_tiles_per_image, upscaled_image, all_tiles,
-                                  model, positive, negative, vae, seed, steps, cfg, sampler_name,
-                                  scheduler, denoise, tiled_decode, tile_width, tile_height, padding,
-                                  width, height, force_uniform_tiles, sliced_conditioning_cache):
-        """Process a single tile."""
-        # Calculate which image and tile this corresponds to
-        batch_idx = global_idx // num_tiles_per_image
-        tile_idx = global_idx % num_tiles_per_image
-        
-        # Skip if batch_idx is out of range
-        if batch_idx >= upscaled_image.shape[0]:
-            debug_log(f"Warning: Calculated batch_idx {batch_idx} exceeds batch size {upscaled_image.shape[0]}")
-            return None
-        
-        # Get or create sliced conditioning for this batch index
-        if batch_idx not in sliced_conditioning_cache:
-            positive_sliced, negative_sliced = self._slice_conditioning(positive, negative, batch_idx)
-            sliced_conditioning_cache[batch_idx] = (positive_sliced, negative_sliced)
-        else:
-            positive_sliced, negative_sliced = sliced_conditioning_cache[batch_idx]
-        
-        x, y = all_tiles[tile_idx]
-        
-        # Extract tile from the specific image in the batch
-        tile_tensor, x1, y1, ew, eh = self.extract_tile_with_padding(
-            upscaled_image[batch_idx:batch_idx+1], x, y, tile_width, tile_height, padding, force_uniform_tiles
-        )
-        
-        # Process tile through SD with the exact seed (USDU parity)
-        image_seed = seed
-        processed_tile = self.process_tile(tile_tensor, model, positive_sliced, negative_sliced, vae,
-                                         image_seed, steps, cfg, sampler_name,
-                                         scheduler, denoise, tiled_decode, batch_idx=batch_idx,
-                                         region=(x1, y1, x1 + ew, y1 + eh), image_size=(width, height))
-        
-        return {
-            'tile': processed_tile,
-            'global_idx': global_idx,
-            'batch_idx': batch_idx,
-            'tile_idx': tile_idx,
-            'x': x1,
-            'y': y1,
-            'extracted_width': ew,
-            'extracted_height': eh
-        }
