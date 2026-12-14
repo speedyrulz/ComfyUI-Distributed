@@ -135,7 +135,11 @@ class ImageListMediaSyncDeadlineTest(unittest.TestCase):
                     return str(root / "output" / filename[:-len(" [output]")])
                 return str(root / "input" / filename)
 
-            sys.modules["folder_paths"] = types.SimpleNamespace(get_annotated_filepath=resolve)
+            sys.modules["folder_paths"] = types.SimpleNamespace(
+                get_annotated_filepath=resolve,
+                get_input_directory=lambda: str(root / "input"),
+                get_output_directory=lambda: str(root / "output"),
+                get_temp_directory=lambda: str(root / "temp"))
             try:
                 try:
                     await harness.rt.run_image_list_job(harness.create(1))

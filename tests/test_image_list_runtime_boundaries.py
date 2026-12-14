@@ -80,6 +80,10 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
         }
         for suffix, module in dependencies.items():
             sys.modules[name + suffix] = module
+        paths_spec = importlib.util.spec_from_file_location(name + '.utils.media_paths', ROOT / 'utils/media_paths.py')
+        paths_module = importlib.util.module_from_spec(paths_spec)
+        sys.modules[paths_spec.name] = paths_module
+        paths_spec.loader.exec_module(paths_module)
         self.config_module = dependencies['.utils.config']
         # Other legacy test modules replace aiohttp during collection. This
         # controlled provider fixture needs only its explicit timeout/error seam.
@@ -206,7 +210,10 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 return str(root / 'input' / filename)
 
             with patch.dict(sys.modules, {name: media, 'folder_paths': types.SimpleNamespace(
-                    get_annotated_filepath=resolve_annotated)}):
+                    get_annotated_filepath=resolve_annotated,
+                    get_input_directory=lambda: str(root / 'input'),
+                    get_output_directory=lambda: str(root / 'output'),
+                    get_temp_directory=lambda: str(root / 'temp'))}):
                 await self.rt.run_image_list_job(context)
         self.assertEqual(uploads, [('shared/ref.png [output]', b'output'),
                                    ('shared/ref.png [temp]', b'temp')])

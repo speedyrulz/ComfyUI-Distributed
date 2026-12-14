@@ -8,6 +8,7 @@ import time
 import aiohttp
 
 from ...utils.logging import debug_log, log
+from ...utils.media_paths import resolve_media_path
 from ...utils.network import build_worker_url, get_client_session
 from ...utils.trace_logger import trace_debug, trace_info
 
@@ -198,10 +199,15 @@ def _md5_file_cached(full_path):
 
 
 def _resolve_media_file(filename):
-    """Resolve a media reference to (full_path, mime type); FileNotFoundError if absent."""
-    import folder_paths
+    """Resolve a media reference to (full_path, mime type); FileNotFoundError if absent.
 
-    full_path = folder_paths.get_annotated_filepath(filename)
+    A reference outside ComfyUI's input, output and temp folders is treated as
+    absent, so a prompt cannot make the master upload arbitrary files.
+    """
+    try:
+        full_path = resolve_media_path(filename)
+    except PermissionError:
+        raise FileNotFoundError(filename) from None
     if not os.path.exists(full_path):
         raise FileNotFoundError(filename)
 

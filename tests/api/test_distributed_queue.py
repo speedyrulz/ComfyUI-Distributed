@@ -28,6 +28,17 @@ class _FakeRequest:
         return self._payload
 
 
+def _register_real_media_paths(package_name, utils_pkg):
+    """Load the real utils/media_paths.py into the synthetic test package."""
+    path = Path(__file__).resolve().parents[2] / "utils" / "media_paths.py"
+    spec = importlib.util.spec_from_file_location(f"{package_name}.utils.media_paths", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"{package_name}.utils.media_paths"] = module
+    spec.loader.exec_module(module)
+    utils_pkg.media_paths = module
+    return module
+
+
 def _register_real_transfer_codec(package_name, utils_pkg):
     """Load the real utils/transfer_codec.py into the synthetic test package."""
     codec_path = Path(__file__).resolve().parents[2] / "utils" / "transfer_codec.py"
@@ -60,6 +71,7 @@ def _load_job_routes_module():
     utils_pkg.__path__ = []
     sys.modules[f"{package_name}.utils"] = utils_pkg
     _register_real_transfer_codec(package_name, utils_pkg)
+    _register_real_media_paths(package_name, utils_pkg)
 
     # aiohttp.web stub
     created_aiohttp_stub = False
