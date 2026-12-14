@@ -332,6 +332,25 @@ class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queued["audio"]["sample_rate"], 44100)
         self.assertEqual(tuple(queued["audio"]["waveform"].shape), (1, 2, 4))
 
+    async def test_job_complete_rejects_boolean_batch_idx(self):
+        job_routes.prompt_server.distributed_jobs_lock = asyncio.Lock()
+        job_routes.prompt_server.distributed_pending_jobs = {"job-1": asyncio.Queue()}
+        request = _FakeRequest({
+            "job_id": "job-1", "worker_id": "worker-1", "batch_idx": True,
+            "image": "data:image/png;base64,AAAA", "is_last": True,
+        })
+        response = await job_routes.job_complete_endpoint(request)
+        self.assertEqual(response.status, 400)
+
+    async def test_prepare_job_does_not_create_unowned_queues(self):
+        job_routes.prompt_server.distributed_jobs_lock = asyncio.Lock()
+        job_routes.prompt_server.distributed_pending_jobs = {"known": asyncio.Queue()}
+        response = await job_routes.prepare_job_endpoint(_FakeRequest({"multi_job_id": "made-up"}))
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("made-up", job_routes.prompt_server.distributed_pending_jobs)
+        response = await job_routes.prepare_job_endpoint(_FakeRequest({"multi_job_id": "known"}))
+        self.assertEqual(response.status, 200)
+
     async def test_job_complete_decodes_legacy_png_off_the_server_loop(self):
         import threading
         queue = asyncio.Queue()
