@@ -1,4 +1,4 @@
-import { createCheckboxSetting, createNumberSetting } from "../ui/buttonHelpers.js";
+import { createCheckboxSetting, createNumberSetting, makeKeyboardActivatable } from "../ui/buttonHelpers.js";
 
 export function renderSettingsSection(extension) {
     const settingsSection = document.createElement("div");
@@ -42,8 +42,11 @@ export function renderSettingsSection(extension) {
         "display: grid; grid-template-columns: 1fr auto; row-gap: 10px; column-gap: 10px; padding-top: 10px; align-items: center;";
 
     let settingsExpanded = false;
+    makeKeyboardActivatable(settingsToggleArea);
+    settingsToggleArea.setAttribute("aria-expanded", "false");
     settingsToggleArea.onclick = () => {
         settingsExpanded = !settingsExpanded;
+        settingsToggleArea.setAttribute("aria-expanded", String(settingsExpanded));
         if (settingsExpanded) {
             settingsContent.style.maxHeight = "200px";
             settingsContent.style.opacity = "1";
@@ -107,6 +110,14 @@ export function renderSettingsSection(extension) {
             (event) => {
                 const value = parseInt(event.target.value, 10);
                 if (!Number.isFinite(value) || value <= 0) {
+                    // Show the saved value again instead of keeping one that was not saved.
+                    event.target.value = extension.config?.settings?.worker_timeout_seconds ?? 60;
+                    extension.app?.extensionManager?.toast?.add({
+                        severity: "warn",
+                        summary: "Worker timeout not changed",
+                        detail: "Enter a whole number of seconds above 0.",
+                        life: 4000,
+                    });
                     return;
                 }
                 extension._updateSetting("worker_timeout_seconds", value);
