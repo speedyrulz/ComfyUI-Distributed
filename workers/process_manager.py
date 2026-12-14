@@ -20,9 +20,6 @@ class WorkerProcessManager:
         """Directory holding the log files of UI-launched workers."""
         return worker_log_dir(self.find_comfy_root())
 
-    def _find_windows_terminal(self):
-        return self._launch_builder._find_windows_terminal()
-
     def build_launch_command(self, worker_config, comfy_root):
         return self._launch_builder.build_launch_command(worker_config, comfy_root)
 
