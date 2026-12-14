@@ -2,6 +2,7 @@ import os
 import platform
 import signal
 import subprocess
+import threading
 import time
 
 from ...utils.config import config_update, load_config
@@ -111,6 +112,9 @@ class ProcessLifecycle:
 
     def __init__(self, manager):
         self._manager = manager
+        # Serialises launches: a double click or the auto-launch timer racing a
+        # UI click must not start two processes for one worker.
+        self._launch_lock = threading.Lock()
 
     def _open_restored_process(self, proc_info):
         """Return a psutil handle for a restored worker PID only if it is still our process.
@@ -157,6 +161,20 @@ class ProcessLifecycle:
     def launch_worker(self, worker_config, show_window=False):
         """Launch a worker process with logging."""
         _ = show_window  # Kept for API compatibility.
+        worker_id = str(worker_config["id"])
+        with self._launch_lock:
+            proc_info = self._manager.processes.get(worker_id)
+            if proc_info:
+                process = proc_info.get("process")
+                if process is not None:
+                    running = process.poll() is None
+                else:
+                    running, _ = self._check_worker_process(worker_id, proc_info)
+                if running:
+                    raise ValueError("Worker is already running")
+            return self._launch_worker_unlocked(worker_config)
+
+    def _launch_worker_unlocked(self, worker_config):
         comfy_root = self._manager.find_comfy_root()
         config = load_config()
         try:
@@ -185,7 +203,9 @@ class ProcessLifecycle:
         date_stamp = time.strftime("%Y%m%d")
         worker_name = worker_config.get("name", f"Worker{worker_config['id']}")
         safe_name = "".join(char if char.isalnum() or char in ("-", "_") else "_" for char in worker_name)
-        log_file = os.path.join(log_dir, f"{safe_name}_{date_stamp}.log")
+        safe_id = "".join(char if char.isalnum() or char in ("-", "_") else "_" for char in str(worker_config["id"]))
+        # The id keeps two workers with the same (or similar) name out of one log.
+        log_file = os.path.join(log_dir, f"{safe_name}_{safe_id}_{date_stamp}.log")
 
         with open(log_file, "a", encoding="utf-8") as log_handle:
             log_handle.write(f"\n\n{'=' * 50}\n")

@@ -7,6 +7,8 @@ Route handlers and job logic now live in:
 - api.usdu_routes
 """
 
+import aiohttp
+
 from ..upscale.conditioning import clone_conditioning, clone_control_chain
 from ..upscale.job_store import (
     MAX_PAYLOAD_SIZE,
@@ -31,7 +33,8 @@ async def _send_heartbeat_to_master(multi_job_id, master_url, worker_id):
         data = {'multi_job_id': multi_job_id, 'worker_id': str(worker_id)}
         session = await get_client_session()
         url = f"{master_url}/distributed/heartbeat"
-        async with session.post(url, json=data) as response:
+        timeout = aiohttp.ClientTimeout(total=4)
+        async with session.post(url, json=data, timeout=timeout) as response:
             response.raise_for_status()
     except Exception as e:
         debug_log(f"Heartbeat failed: {e}")

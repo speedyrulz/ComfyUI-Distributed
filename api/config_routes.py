@@ -344,10 +344,12 @@ async def update_config_endpoint(request):
                             if prior_secret is not None:
                                 secret_changes.delete(store, worker_id)
 
-                settings = config.setdefault("settings", {})
-                settings.update(validated_settings)
                 for key, value in validated_root.items():
                     config[key] = value
+                # Apply top-level setting shortcuts after any whole "settings"
+                # object, so the replacement does not drop them.
+                settings = config.setdefault("settings", {})
+                settings.update(validated_settings)
                 response_config = public_config(config, store or _serverless_secret_store())
             response = web.json_response({"status": "success", "config": response_config})
             secret_changes.commit()

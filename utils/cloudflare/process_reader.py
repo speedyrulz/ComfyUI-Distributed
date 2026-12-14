@@ -52,6 +52,9 @@ class ProcessReader:
 
             self._append_log(line)
             match = PUBLIC_URL_PATTERN.search(line)
+            if match and match.group(1).lower().split("://", 1)[-1].startswith("api."):
+                # "failed to request quick Tunnel: Post https://api.trycloudflare.com/..."
+                match = None
             if match and not self._public_url:
                 self._public_url = match.group(1).rstrip("/")
                 if url_event and loop:
@@ -60,7 +63,8 @@ class ProcessReader:
                     except RuntimeError:
                         pass  # The loop is already closed (shutdown).
 
-            if "error" in line.lower() and not self._last_error:
+            lowered = f" {line.lower()} "
+            if ("error" in lowered or " err " in lowered) and not self._last_error:
                 self._last_error = line
 
         if url_event and loop:

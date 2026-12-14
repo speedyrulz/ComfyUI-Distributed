@@ -2,6 +2,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from argparse import Namespace
@@ -227,9 +228,23 @@ class LaunchCommandBuilderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "main.py").touch()
-            for extra in ["--port 8189", "--port=8189"]:
+            for extra in ["--port 8189", "--port=8189", "--por 8189", "--po=8189"]:
                 with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "configured worker port"):
                     self.build_command(root, {"id": "worker-a", "port": 8190, "extra_args": extra})
+
+    def test_extra_args_keep_windows_paths_and_shell_characters(self):
+        split = launch_builder_module._split_extra_args
+        self.assertEqual(
+            split(r'--output-directory D:\ComfyOut --temp-directory "C:\Program Files (x86)\Tmp"', windows=True),
+            ["--output-directory", r"D:\ComfyOut", "--temp-directory", r"C:\Program Files (x86)\Tmp"],
+        )
+        self.assertEqual(split(r'--input-directory="E:\In Put"', windows=True), [r"--input-directory=E:\In Put"])
+        self.assertEqual(split("--preview-method auto 'a b'", windows=False), ["--preview-method", "auto", "a b"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").touch()
+            cmd = self.build_command(root, {"id": "worker-a", "port": 8190, "extra_args": "--output-directory '/out (1)'"})
+            self.assertIn("/out (1)", cmd)
 
     def test_inherits_runtime_layout_args_for_desktop(self):
         builder = launch_builder_module.LaunchCommandBuilder()
@@ -332,6 +347,45 @@ class ProcessLaunchPortTests(unittest.TestCase):
                 lifecycle_module.ProcessLifecycle(manager).launch_worker({"id": "manual", "port": 8189})
         spawn.assert_not_called()
         self.assertEqual(manager.processes, {})
+
+    def test_concurrent_launches_of_one_worker_start_one_process(self):
+        import threading
+        lifecycle_module = _load_process_module("lifecycle.py")
+        with tempfile.TemporaryDirectory() as directory:
+            manager = types.SimpleNamespace(
+                find_comfy_root=lambda: directory,
+                build_launch_command=lambda _worker, _root: ["python", "main.py", "--port", "8190"],
+                processes={}, save_processes=lambda: None,
+            )
+            pids = iter([1000, 1001])
+            spawned, errors = [], []
+
+            def fake_popen(*_args, **_kwargs):
+                time.sleep(0.05)  # Widen the window between the check and the record.
+                pid = next(pids)
+                spawned.append(pid)
+                return types.SimpleNamespace(pid=pid, poll=lambda: None)
+
+            lifecycle = lifecycle_module.ProcessLifecycle(manager)
+
+            def launch():
+                try:
+                    lifecycle.launch_worker({"id": "manual", "port": 8190})
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+            with patch.object(lifecycle_module, "validate_worker_port"), \
+                 patch.object(lifecycle_module, "get_process_create_time", return_value=None, create=True), \
+                 patch.object(lifecycle_module.subprocess, "Popen", side_effect=fake_popen):
+                threads = [threading.Thread(target=launch) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+            self.assertEqual(spawned, [1000])
+            self.assertEqual(errors, ["Worker is already running"])
+            self.assertEqual(manager.processes["manual"]["pid"], 1000)
+            self.assertIn("_manual_", os.path.basename(manager.processes["manual"]["log_file"]))
 
     def test_available_port_reaches_existing_launch_path(self):
         lifecycle_module = _load_process_module("lifecycle.py")

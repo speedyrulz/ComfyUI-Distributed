@@ -94,10 +94,15 @@ def build_worker_url(worker, endpoint=""):
 
     if not host:
         host = getattr(server.PromptServer.instance, "address", "127.0.0.1") or "127.0.0.1"
+    if host in ("0.0.0.0", "::", "[::]"):
+        # A wildcard listen address is not something a client can connect to.
+        host = "127.0.0.1"
 
     if host.startswith(("http://", "https://")):
         base = host.rstrip("/")
     else:
+        if host.count(":") >= 2 and not host.startswith("["):
+            host = f"[{host}]"  # Bare IPv6 literal.
         is_cloud = worker.get("type") == "cloud" or host.endswith(".proxy.runpod.net") or port == 443
         scheme = "https" if is_cloud else "http"
         default_port = 443 if scheme == "https" else 80

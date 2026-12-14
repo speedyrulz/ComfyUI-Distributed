@@ -56,6 +56,23 @@ network = _load_network_module()
 
 
 class NetworkHelpersTests(unittest.TestCase):
+    def test_local_worker_url_never_uses_a_wildcard_or_bare_ipv6_listen_address(self):
+        instance = network.server.PromptServer.instance
+        original = instance.address
+        try:
+            for address, expected in [
+                ("0.0.0.0", "http://127.0.0.1:8190/prompt"),
+                ("::", "http://127.0.0.1:8190/prompt"),
+                ("::1", "http://[::1]:8190/prompt"),
+                ("fd00::5", "http://[fd00::5]:8190/prompt"),
+                ("192.168.1.4", "http://192.168.1.4:8190/prompt"),
+            ]:
+                with self.subTest(address=address):
+                    instance.address = address
+                    self.assertEqual(network.build_worker_url({"port": 8190}, "/prompt"), expected)
+        finally:
+            instance.address = original
+
     def test_normalize_host_strips_protocol_and_path(self):
         self.assertEqual(network.normalize_host("  https://example.com/a/b  "), "example.com")
 
