@@ -94,7 +94,11 @@ class WorkerPortTests(unittest.TestCase):
 
     @unittest.skipUnless(socket.has_ipv6, "IPv6 unavailable")
     def test_ipv6_only_listener_is_still_a_conflict(self):
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+        try:
+            listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        except OSError as exc:
+            self.skipTest(f"IPv6 sockets unavailable: {exc}")
+        with listener:
             listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             try:
                 listener.bind(("::1", 0))

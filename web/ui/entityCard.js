@@ -1,5 +1,6 @@
 import { updateWorkerControls, toggleWorkerExpanded, formatServerlessStatus } from "../workerLifecycle.js";
 import { isRemoteWorker } from "../workerSettings.js";
+import { makeKeyboardActivatable } from "./buttonHelpers.js";
 
 export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
     const config = cardConfigs[entityType] || {};
@@ -35,7 +36,8 @@ export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
         infoRow.style.minHeight = config.minHeight;
     }
     if (config.expand) {
-        infoRow.title = "Click to expand settings";
+        infoRow.title = "Show or hide settings";
+        makeKeyboardActivatable(infoRow);
         infoRow.onclick = () => {
             if (isMaster) {
                 const masterSettingsExpanded = !extension.masterSettingsExpanded;

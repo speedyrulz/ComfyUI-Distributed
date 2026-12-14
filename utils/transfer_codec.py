@@ -74,6 +74,20 @@ MAX_VIDEO_CHUNK_FRAMES = 240
 # below the limit so ordinary variation does not force a re-encode.
 VIDEO_CHUNK_SIZE_HEADROOM = 0.85
 
+# Limits on what one received chunk may decode to. Media arrive from the
+# network, so a small compressed upload must not expand without bound.
+MAX_FRAME_DIMENSION = 16384
+DEFAULT_MAX_DECODED_BYTES = 8 * 1024 ** 3
+
+
+def _max_decoded_bytes():
+    raw = os.environ.get("COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES")
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_DECODED_BYTES
+    except ValueError:
+        value = DEFAULT_MAX_DECODED_BYTES
+    return value if value > 0 else DEFAULT_MAX_DECODED_BYTES
+
 
 class TransferCodecError(ValueError):
     """Raised when a transfer payload cannot be encoded or decoded."""
@@ -144,7 +158,11 @@ def tensor_batch_to_uint8(images, keep_alpha=False):
         arr = arr[..., :3]
     else:
         raise TransferCodecError(f"Unsupported channel count {channels}")
-    return np.ascontiguousarray(np.clip(255.0 * arr, 0, 255).astype(np.uint8))
+    # Clip the scaled copy in place: one float temporary instead of two. Never
+    # clip ``arr`` itself, which can share memory with the caller's tensor.
+    scaled = np.multiply(arr, 255.0)
+    np.clip(scaled, 0, 255, out=scaled)
+    return np.ascontiguousarray(scaled.astype(np.uint8))
 
 
 def uint8_frame_to_tensor_array(frame):
@@ -171,12 +189,23 @@ def encode_image_frame(frame, fmt, quality):
     return buf.getvalue()
 
 
-def decode_image_frame(data):
-    """Decode one still frame to uint8 [H,W,3], or [H,W,4] when it carries alpha."""
+def decode_image_frame(data, expected_size=None):
+    """Decode one still frame to uint8 [H,W,3], or [H,W,4] when it carries alpha.
+
+    With ``expected_size`` (width, height), a frame of another size is refused
+    from its header, before any pixels are decoded.
+    """
     try:
         with Image.open(io.BytesIO(data)) as img:
+            if expected_size is not None and tuple(img.size) != tuple(expected_size):
+                raise TransferCodecError(
+                    f"decoded frame is {img.size[0]}x{img.size[1]}, "
+                    f"expected {expected_size[0]}x{expected_size[1]}"
+                )
             has_alpha = "A" in img.getbands() or "transparency" in img.info
             return np.asarray(img.convert("RGBA" if has_alpha else "RGB"), dtype=np.uint8)
+    except TransferCodecError:
+        raise
     except Exception as exc:
         raise TransferCodecError(f"Failed to decode image frame: {exc}") from exc
 
@@ -280,9 +309,19 @@ class _VideoChunkWriter:
 def decode_video(data, width, height, expected_frames=None):
     av = _import_av()
     frames = []
+    # Encoders pad to even sizes and h265 to at least 64 px; nothing larger is valid.
+    max_width, max_height = max(width + 1, 64), max(height + 1, 64)
     try:
         with av.open(io.BytesIO(data), mode="r") as container:
             for vf in container.decode(video=0):
+                if vf.width > max_width or vf.height > max_height:
+                    raise TransferCodecError(
+                        f"Video chunk frames are {vf.width}x{vf.height}, expected {width}x{height}"
+                    )
+                if expected_frames is not None and len(frames) >= expected_frames:
+                    raise TransferCodecError(
+                        f"Video chunk holds more than the expected {expected_frames} frames"
+                    )
                 arr = vf.to_ndarray(format="rgb24")
                 frames.append(np.ascontiguousarray(arr[:height, :width]))
     except TransferCodecError:
@@ -428,11 +467,23 @@ def decode_chunk(envelope, parts):
         raise TransferCodecError("envelope.channels: expected 3 or 4")
     if not parts:
         raise TransferCodecError("chunk has no media parts")
+    if width > MAX_FRAME_DIMENSION or height > MAX_FRAME_DIMENSION:
+        raise TransferCodecError(
+            f"frame size {width}x{height} is above the {MAX_FRAME_DIMENSION}px limit"
+        )
+    if fmt in VIDEO_FORMATS and count > MAX_VIDEO_CHUNK_FRAMES:
+        raise TransferCodecError(f"video chunk of {count} frames is above the {MAX_VIDEO_CHUNK_FRAMES}-frame limit")
+    decoded_bytes = width * height * (channels or 4) * count
+    if decoded_bytes > _max_decoded_bytes():
+        raise TransferCodecError(
+            f"chunk would decode to {decoded_bytes} bytes, above the {_max_decoded_bytes()}-byte limit "
+            "(COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES)"
+        )
 
     if fmt in IMAGE_FORMATS:
         if len(parts) != count:
             raise TransferCodecError(f"expected {count} image parts, got {len(parts)}")
-        frames = [decode_image_frame(p) for p in parts]
+        frames = [decode_image_frame(p, expected_size=(width, height)) for p in parts]
         if channels == 4:
             frames = [_with_opaque_alpha(f) for f in frames]
     else:

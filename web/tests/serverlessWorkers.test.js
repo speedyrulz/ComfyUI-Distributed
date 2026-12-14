@@ -19,6 +19,8 @@ function createDocumentMock() {
             dataset: {},
             style: {},
             setAttribute(name, value) { this[name] = value; },
+            listeners: {},
+            addEventListener(type, handler) { (this.listeners[type] ||= []).push(handler); },
             classList: {
                 values: new Set(),
                 add(...names) { names.forEach((name) => this.values.add(name)); },

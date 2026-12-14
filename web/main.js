@@ -15,6 +15,14 @@ import { parseHostInput, getMasterUrl as buildMasterUrl } from './urlUtils.js';
 
 const WORKERS_CHANGED_EVENT = "distributed:workers-changed";
 
+// Names shown in "setting updated" messages, matching the panel's labels.
+const SETTING_LABELS = {
+    debug: "Debug mode",
+    auto_launch_workers: "Auto-launch of local workers",
+    stop_workers_on_master_exit: "Stop local workers on master exit",
+    master_delegate_only: "Orchestrator-only master",
+};
+
 // Exported for tests; ComfyUI only uses the registerExtension side effect below.
 export class DistributedExtension {
     constructor() {
@@ -248,16 +256,19 @@ export class DistributedExtension {
         if (!this.config.settings) {
             this.config.settings = {};
         }
+        const hadPrevious = Object.prototype.hasOwnProperty.call(this.config.settings, key);
+        const previous = this.config.settings[key];
         this.config.settings[key] = value;
         
         try {
             await this.api.updateSetting(key, value);
 
-            const prettyKey = key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+            const prettyKey = SETTING_LABELS[key]
+                || key.replace(/_/g, ' ').replace(/^\w/, l => l.toUpperCase());
             let detail;
             if (key === 'worker_timeout_seconds') {
                 const secs = parseInt(value, 10);
-                detail = `Worker Timeout set to ${Number.isFinite(secs) ? secs : value}s`;
+                detail = `Worker timeout set to ${Number.isFinite(secs) ? secs : value} s`;
             } else if (typeof value === 'boolean') {
                 detail = `${prettyKey} ${value ? 'enabled' : 'disabled'}`;
             } else {
@@ -266,15 +277,24 @@ export class DistributedExtension {
 
             app.extensionManager.toast.add({
                 severity: "success",
-                summary: "Setting Updated",
+                summary: "Setting updated",
                 detail,
                 life: 2000
             });
         } catch (error) {
+            // The server kept the old value; keep the panel in step with it.
+            if (hadPrevious) {
+                this.config.settings[key] = previous;
+            } else {
+                delete this.config.settings[key];
+            }
             this.log(`Error updating setting '${key}': ${error.message}`, "error");
+            if (this.panelElement) {
+                renderSidebarContent(this, this.panelElement);
+            }
             app.extensionManager.toast.add({
                 severity: "error",
-                summary: "Setting Update Failed",
+                summary: "Setting not saved",
                 detail: error.message,
                 life: 3000
             });

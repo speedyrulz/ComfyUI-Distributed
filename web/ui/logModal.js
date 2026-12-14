@@ -8,6 +8,7 @@ function formatFileSize(bytes) {
 
 export function createLogModal() {
     let _modalEl = null;
+    let _returnFocusEl = null;
     let _keydownHandler = null;
     let _refreshTimer = null;
     let _fetching = false;
@@ -88,6 +89,13 @@ export function createLogModal() {
             _modalEl = null;
         }
 
+        // Put keyboard focus back on the button that opened the log.
+        const returnFocusEl = _returnFocusEl;
+        _returnFocusEl = null;
+        if (returnFocusEl && typeof returnFocusEl.focus === 'function' && returnFocusEl.isConnected !== false) {
+            returnFocusEl.focus();
+        }
+
         const onClose = _onClose;
         _onClose = null;
         if (onClose) {
@@ -102,6 +110,9 @@ export function createLogModal() {
         const modal = document.createElement('div');
         modal.id = 'distributed-log-modal';
         modal.className = 'log-modal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-labelledby', 'distributed-log-modal-title');
         if (themeClass) {
             modal.classList.add(themeClass);
         }
@@ -114,7 +125,8 @@ export function createLogModal() {
 
         const title = document.createElement('h3');
         title.className = 'log-modal__title';
-        title.textContent = `${workerName} - Log Viewer`;
+        title.id = 'distributed-log-modal-title';
+        title.textContent = `${workerName} log`;
 
         const headerButtons = document.createElement('div');
         headerButtons.className = 'log-modal__header-buttons';
@@ -139,6 +151,8 @@ export function createLogModal() {
         const closeBtn = document.createElement('button');
         closeBtn.className = 'distributed-button log-modal__close';
         closeBtn.textContent = '✕';
+        closeBtn.setAttribute('aria-label', 'Close log');
+        closeBtn.title = 'Close (Esc)';
 
         headerButtons.appendChild(refreshContainer);
         headerButtons.appendChild(closeBtn);
@@ -183,7 +197,9 @@ export function createLogModal() {
             }
         });
 
+        _returnFocusEl = document.activeElement;
         container.appendChild(modal);
+        closeBtn.focus?.();
         updateLogView(logData);
 
         requestAnimationFrame(() => {

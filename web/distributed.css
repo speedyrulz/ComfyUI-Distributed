@@ -425,3 +425,15 @@
     font-size: 11px;
     color: var(--dist-log-modal-status);
 }
+
+/* A visible keyboard focus ring on every control in the panel and log window. */
+.distributed-button:focus-visible,
+.dist-card:focus-visible,
+.dist-card [role="button"]:focus-visible,
+.dist-card input:focus-visible,
+.dist-card select:focus-visible,
+[role="button"][tabindex="0"]:focus-visible,
+#distributed-log-modal :focus-visible {
+    outline: 2px solid var(--p-primary-color, #4a90e2);
+    outline-offset: 2px;
+}

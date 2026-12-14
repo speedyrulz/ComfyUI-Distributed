@@ -17,7 +17,7 @@ This document describes the **public HTTP API** added to ComfyUI-Distributed to 
 ### What this adds
 
 - `POST /distributed/queue` — queues a workflow using the same distributed orchestration rules as the UI:
-  - Detects distributed nodes in the prompt (`DistributedCollector`, `UltimateSDUpscaleDistributed`).
+  - Detects distributed nodes in the prompt (`DistributedCollector`, `UltimateSDUpscaleDistributed`, `DistributedImageListStart`).
   - Resolves enabled/selected workers.
   - Probes and dispatches workers through `/distributed/worker_ws` by default.
   - If `settings.websocket_orchestration=false`, probes with `GET /prompt` and dispatches with `POST /prompt` instead.
@@ -108,12 +108,16 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
 ```json
 {
   "prompt_id": "<uuid>",
+  "number": 12,
+  "node_errors": {},
   "worker_count": 2,
   "auto_prepare_supported": true
 }
 ```
 
 - `prompt_id` — the master prompt id queued into ComfyUI.
+- `number` — the prompt's position number in ComfyUI's queue, as ComfyUI's own `/prompt` returns it.
+- `node_errors` — ComfyUI's validation errors per node; empty when the prompt is valid.
 - `worker_count` — number of workers that received a dispatched prompt (only those that passed the health check).
 
 ### Status Codes

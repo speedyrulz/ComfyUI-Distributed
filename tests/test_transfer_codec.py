@@ -272,3 +272,46 @@ def test_opaque_png_still_decodes_as_rgb():
     assert frames.shape[-1] == 3
     chunk = next(tc.encode_chunks(frames, "png", 100, 10_000_000))
     assert tc.decode_chunk(chunk, chunk.pop("parts"))[0].shape[-1] == 3
+
+
+def _png(width, height):
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_image_part_larger_than_its_envelope_is_refused_before_decoding(monkeypatch):
+    decoded = []
+    original_convert = Image.Image.convert
+    monkeypatch.setattr(Image.Image, "convert", lambda self, *a, **k: decoded.append(self.size) or original_convert(self, *a, **k))
+    envelope = {"format": "png", "count": 1, "width": 16, "height": 16}
+    with pytest.raises(tc.TransferCodecError, match="expected 16x16"):
+        tc.decode_chunk(envelope, [_png(4000, 4000)])
+    assert decoded == []
+
+
+def test_video_chunk_larger_than_its_envelope_stops_at_the_first_frame():
+    frames = tc.tensor_batch_to_uint8(_smooth_frames(count=6, height=256, width=256))
+    chunk = next(iter(tc.encode_chunks(frames, "ffv1", 90, 10**9)))
+    with pytest.raises(tc.TransferCodecError, match="expected 16x16"):
+        tc.decode_chunk({"format": "ffv1", "count": 6, "width": 16, "height": 16}, chunk["parts"])
+    with pytest.raises(tc.TransferCodecError, match="more than the expected 2 frames"):
+        tc.decode_chunk({"format": "ffv1", "count": 2, "width": 256, "height": 256}, chunk["parts"])
+
+
+def test_envelopes_that_would_decode_to_too_much_are_refused(monkeypatch):
+    with pytest.raises(tc.TransferCodecError, match="16384px limit"):
+        tc.decode_chunk({"format": "png", "count": 1, "width": 20000, "height": 8}, [b"x"])
+    with pytest.raises(tc.TransferCodecError, match="frame limit"):
+        tc.decode_chunk({"format": "h264", "count": tc.MAX_VIDEO_CHUNK_FRAMES + 1, "width": 8, "height": 8}, [b"x"])
+    monkeypatch.setenv("COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES", "1000")
+    with pytest.raises(tc.TransferCodecError, match="1000-byte limit"):
+        tc.decode_chunk({"format": "png", "count": 2, "width": 16, "height": 16}, [b"x", b"x"])
+
+
+def test_tensor_batch_to_uint8_matches_the_reference_and_leaves_input_alone():
+    batch = torch.linspace(-0.5, 1.5, 2 * 5 * 7 * 3).reshape(2, 5, 7, 3)
+    before = batch.clone()
+    expected = np.ascontiguousarray(np.clip(255.0 * batch.numpy(), 0, 255).astype(np.uint8))
+    assert np.array_equal(tc.tensor_batch_to_uint8(batch), expected)
+    assert torch.equal(batch, before)

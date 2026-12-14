@@ -114,8 +114,8 @@ Generate multiple videos in the time it takes to generate one. Each worker uses 
 4. Add **Image Batch Divider** → after Distributed Collector
 5. Set the `divide_by` to the number of GPUs you have available
 > For example: if you have a master and 2x workers, set it to 3
-7. Enable workers in the UI
-8. Run the workflow!
+6. Enable workers in the UI
+7. Run the workflow!
 
 ### Distributed Image Upscaling
 Accelerate Ultimate SD Upscaler by distributing tiles across multiple workers, with speed scaling as you add more GPUs.
@@ -179,13 +179,14 @@ Use **Distributed Value** when you want per-worker overrides (for example, diffe
 | **Distributed Seed** | Generates unique seeds for each worker |
 | **Distributed Collector** | Collects results (image/video frames and optionally audio) from workers back to the master; `load_balance` routes each run to one free participant, or to the next GPU that frees up when all are busy |
 | **Distributed Value** | Outputs per-worker override values with fallback to default |
-| **Ultimate SD Upscale Distributed** | Distributes upscale tiles across workers |
+| **Ultimate SD Upscale Distributed (No Upscale)** | Distributes upscale tiles across workers; feed it an already upscaled image |
 | **Image Batch Divider** | Splits image batches for multi-GPU output |
 | **Audio Segment Divider** | Splits an audio waveform into up to ten sequential time segments |
 | **Distributed Model Name** | Passes model paths to workers, enabling workflows to use models not present on the master in orchestrator-only mode |
 | **Distributed Empty Image** | Produces an empty IMAGE batch used when the master delegates all work |
 | **Distributed Image List Start** | Turns an image list or batch into one job per image, scheduled to the next available participant; mask and value inputs are shared across images or paired one per image |
 | **Distributed Image List End** | Closes the paired region and returns images, masks, and texts as lists in the original input order |
+| **Distributed Image List Get Value** | Picks one named value (`value_1`, …) from Image List End's values output |
 
 ---
 

@@ -1,5 +1,5 @@
 import { BUTTON_STYLES, UI_STYLES, STATUS_COLORS, UI_COLORS, TIMEOUTS } from './constants.js';
-import { createButtonHelper as createButtonHelperFn } from './ui/buttonHelpers.js';
+import { createButtonHelper as createButtonHelperFn, makeKeyboardActivatable } from './ui/buttonHelpers.js';
 import { showCloudflareWarning as showCloudflareWarningFn } from './ui/cloudflareWarning.js';
 import { createWorkerSettingsForm as createWorkerSettingsFormFn } from './ui/settingsForm.js';
 import { renderEntityCard as renderEntityCardFn } from './ui/entityCard.js';
@@ -153,6 +153,9 @@ export class DistributedUI {
         if (id) dot.id = id;
         dot.style.cssText = this.styles.statusDot + ` background-color: ${color};`;
         dot.title = title;
+        // Screen readers get the status as words, not only a colour.
+        dot.setAttribute("role", "img");
+        dot.setAttribute("aria-label", title);
         return dot;
     }
 
@@ -252,13 +255,19 @@ export class DistributedUI {
             case 'blueprint':
                 card.classList.add('dist-card--blueprint');
                 card.style.cssText = this.styles.cardBase + this.styles.cardBlueprint;
-                if (options.onClick) card.onclick = options.onClick;
+                if (options.onClick) {
+                    card.onclick = options.onClick;
+                    makeKeyboardActivatable(card, options.title);
+                }
                 if (options.title) card.title = options.title;
                 break;
             case 'add':
                 card.classList.add('dist-card--add');
                 card.style.cssText = this.styles.cardBase + this.styles.cardAdd;
-                if (options.onClick) card.onclick = options.onClick;
+                if (options.onClick) {
+                    card.onclick = options.onClick;
+                    makeKeyboardActivatable(card, options.title);
+                }
                 if (options.title) card.title = options.title;
                 break;
         }
@@ -405,6 +414,7 @@ export class DistributedUI {
         statusDot.classList.add(statusClass);
         statusDot.style.backgroundColor = "";
         statusDot.title = title;
+        statusDot.setAttribute("aria-label", title);
         statusDot.classList.toggle('status-pulsing', pulsing);
     }
 
@@ -481,6 +491,7 @@ export class DistributedUI {
             checkbox.id = `gpu-${data?.id || 'master'}`;
             checkbox.checked = config?.checked !== undefined ? config.checked : data?.enabled;
             checkbox.disabled = config?.disabled || false;
+            checkbox.setAttribute("aria-label", data?.id ? `Use ${data?.name || "worker"}` : "Use master for generation");
             checkbox.style.cssText = `cursor: ${config?.disabled ? 'default' : 'pointer'}; width: 16px; height: 16px;`;
             
             if (config?.opacity) checkbox.style.opacity = config.opacity;
@@ -518,8 +529,12 @@ export class DistributedUI {
             } else if (config?.enabled && !config?.disabled && data?.id) {
                 checkbox.style.pointerEvents = "none";
                 column.style.cursor = "pointer";
-                column.onclick = async () => {
-                    checkbox.checked = !checkbox.checked;
+                column.onclick = async (event) => {
+                    // Space on the focused checkbox has already flipped it; a
+                    // click on the column has not.
+                    if (event?.target !== checkbox) {
+                        checkbox.checked = !checkbox.checked;
+                    }
                     await extension.updateWorkerEnabled(data.id, checkbox.checked);
                 };
             }
@@ -725,12 +740,27 @@ export class DistributedUI {
             extension.config.master.name = nameInput.value.trim() || "Master";
             
             const hostValue = hostInput.value.trim();
-            
-            await extension.api.updateMaster({
-                host: hostValue,
-                name: extension.config.master.name
-            });
-            
+
+            saveBtn.disabled = true;
+            try {
+                await extension.api.updateMaster({
+                    host: hostValue,
+                    name: extension.config.master.name
+                });
+            } catch (error) {
+                extension.log("Error saving master settings: " + error.message, "error");
+                extension.app?.extensionManager?.toast?.add({
+                    severity: "error",
+                    summary: "Master settings not saved",
+                    detail: error.message,
+                    life: 5000
+                });
+                await extension.loadConfig();
+                return;
+            } finally {
+                saveBtn.disabled = false;
+            }
+
             // Reload config to refresh any updated values
             await extension.loadConfig();
             
@@ -760,7 +790,7 @@ export class DistributedUI {
                 });
             }
             
-            saveBtn.textContent = "Saved!";
+            saveBtn.textContent = "Saved";
             setTimeout(() => { saveBtn.textContent = "Save"; }, TIMEOUTS.FLASH_LONG);
         }, "background-color: #4a7c4a;");
         saveBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.success;

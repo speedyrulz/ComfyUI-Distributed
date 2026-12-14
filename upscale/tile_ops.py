@@ -1,6 +1,6 @@
 import math, torch
 from contextlib import nullcontext
-from PIL import Image, ImageFilter, ImageDraw
+from PIL import Image, ImageDraw
 from typing import List, Tuple
 import comfy.samplers, comfy.model_management
 from ..utils.logging import debug_log, log
@@ -8,6 +8,7 @@ from ..utils.image import tensor_to_pil, pil_to_tensor
 from ..utils.usdu_utils import crop_cond, get_crop_region, expand_crop
 from ..utils.crop_model_patch import crop_model_cond
 from .conditioning import clone_conditioning
+from .tile_mask import TileMask, blend_tile, create_tile_mask
 
 
 class TileOpsMixin:
@@ -320,66 +321,24 @@ class TileOpsMixin:
         return image
 
     def create_tile_mask(self, image_width: int, image_height: int,
-                        x: int, y: int, tile_width: int, tile_height: int, 
-                        mask_blur: int) -> Image.Image:
+                        x: int, y: int, tile_width: int, tile_height: int,
+                        mask_blur: int) -> TileMask:
         """Create a mask for blending tiles - matches Ultimate SD Upscale approach.
-        
-        Creates a black image with a white rectangle at the tile position,
-        then applies blur to create soft edges.
+
+        The values equal a black canvas with a blurred white rectangle at the
+        tile position, but only the window the blur can reach is stored.
         """
-        # Create a full-size mask matching the image dimensions
-        mask = Image.new('L', (image_width, image_height), 0)  # Black background
-        
-        # Draw white rectangle at tile position
-        draw = ImageDraw.Draw(mask)
-        draw.rectangle([x, y, x + tile_width, y + tile_height], fill=255)
-        
-        # Apply blur to soften edges
-        if mask_blur > 0:
-            mask = mask.filter(ImageFilter.GaussianBlur(mask_blur))
-        
-        return mask
+        return create_tile_mask(image_width, image_height, x, y, tile_width, tile_height, mask_blur)
 
     def blend_tile(self, base_image: Image.Image, tile_image: Image.Image,
-                  x: int, y: int, extracted_size: Tuple[int, int], 
-                  mask: Image.Image, padding: int) -> Image.Image:
+                  x: int, y: int, extracted_size: Tuple[int, int],
+                  mask, padding: int) -> Image.Image:
         """Blend a processed tile back into the base image using Ultimate SD Upscale's exact approach.
-        
-        This follows the exact method from ComfyUI_UltimateSDUpscale/modules/processing.py
+
+        This follows the method from ComfyUI_UltimateSDUpscale/modules/processing.py,
+        run only on the box the tile and its mask can change.
         """
-        extracted_width, extracted_height = extracted_size
-        
-        # Debug logging (uncomment if needed)
-        # debug_log(f"[Blend] Placing tile at ({x}, {y}), size: {extracted_width}x{extracted_height}")
-        
-        # Calculate the crop region that was used for extraction
-        crop_region = (x, y, x + extracted_width, y + extracted_height)
-        
-        # The mask is already full-size, no need to crop
-        
-        # Resize the processed tile back to the extracted size
-        if tile_image.size != (extracted_width, extracted_height):
-            tile_resized = tile_image.resize((extracted_width, extracted_height), Image.LANCZOS)
-        else:
-            tile_resized = tile_image
-        
-        # Follow Ultimate SD Upscale blending approach:
-        # Put the tile into position
-        image_tile_only = Image.new('RGBA', base_image.size)
-        image_tile_only.paste(tile_resized, crop_region[:2])
-        
-        # Add the mask as an alpha channel
-        # Must make a copy due to the possibility of an edge becoming black
-        temp = image_tile_only.copy()
-        temp.putalpha(mask)  # Use the full image mask
-        image_tile_only.paste(temp, image_tile_only)
-        
-        # Add back the tile to the initial image according to the mask in the alpha channel
-        result = base_image.convert('RGBA')
-        result.alpha_composite(image_tile_only)
-        
-        # Convert back to RGB
-        return result.convert('RGB')
+        return blend_tile(base_image, tile_image, x, y, extracted_size, mask)
 
     def _slice_conditioning(self, positive, negative, batch_idx):
         """Helper to slice conditioning for a specific batch index."""

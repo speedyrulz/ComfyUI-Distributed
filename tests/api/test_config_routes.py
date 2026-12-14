@@ -203,6 +203,14 @@ class BulkConfigServerOwnedStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("worker_timeout_seconds", response.payload["message"])
         self.assertEqual(cfg["settings"]["worker_timeout_seconds"], 60)
 
+    async def test_settings_object_does_not_drop_top_level_setting_shortcuts(self):
+        cfg = _server_config()
+
+        response = await self._post(cfg, {"settings": {"auto_launch_workers": True}, "debug": True})
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(cfg["settings"], {"auto_launch_workers": True, "debug": True})
+
     async def test_bool_is_not_accepted_for_integer_field(self):
         cfg = _server_config()
 
