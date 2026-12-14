@@ -44,6 +44,7 @@ def _load_tile_ops():
     stub("upscale.conditioning", clone_conditioning=lambda c, **k: c)
     real("utils.image", "utils/image.py")
     real("utils.usdu_utils", "utils/usdu_utils.py")
+    real("upscale.tile_mask", "upscale/tile_mask.py")
     real("upscale.tile_ops", "upscale/tile_ops.py")
     module = sys.modules[f"{PKG}.upscale.tile_ops"]
     for name, value in saved.items():
