@@ -623,8 +623,7 @@ async def get_local_worker_status_endpoint(request):
             host = normalize_host(worker.get("host")) or ""
             if not host or host in ["localhost", "127.0.0.1"]:
                 worker_id = worker["id"]
-                port = worker["port"]
-                
+
                 # Check if worker is enabled
                 if not worker.get("enabled", False):
                     worker_statuses[worker_id] = {
