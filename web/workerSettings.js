@@ -53,7 +53,7 @@ export function normalizeRunpodEndpointId(value) {
 function showServerlessValidationError(extension, detail) {
     extension.app.extensionManager.toast.add({
         severity: "error",
-        summary: "Validation Error",
+        summary: "Check the settings",
         detail,
         life: 3000,
     });
@@ -136,7 +136,7 @@ async function saveServerlessWorkerSettings(extension, worker, workerId, name) {
         emitWorkersChanged(extension);
         extension.app.extensionManager.toast.add({
             severity: "success",
-            summary: "Settings Saved",
+            summary: "Settings saved",
             detail: `Worker ${worker.name} settings updated`,
             life: 3000,
         });
@@ -147,7 +147,7 @@ async function saveServerlessWorkerSettings(extension, worker, workerId, name) {
     } catch (error) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Save Failed",
+            summary: "Settings not saved",
             detail: error.message,
             life: 5000,
         });
@@ -166,7 +166,7 @@ export async function testServerlessWorker(extension, workerId) {
         const result = await extension.api.testServerlessWorker(workerId);
         extension.app.extensionManager.toast.add({
             severity: result?.ok ? "success" : "error",
-            summary: result?.ok ? "Runpod Endpoint Ready" : "Runpod Endpoint Test Failed",
+            summary: result?.ok ? "Runpod endpoint ready" : "Runpod endpoint test failed",
             detail: result?.message || (result?.ok ? "Saved endpoint is reachable" : "Endpoint test failed"),
             life: 4000,
         });
@@ -174,7 +174,7 @@ export async function testServerlessWorker(extension, workerId) {
     } catch (error) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Runpod Endpoint Test Failed",
+            summary: "Runpod endpoint test failed",
             detail: error.message,
             life: 5000,
         });
@@ -226,7 +226,7 @@ export async function saveWorkerSettings(extension, workerId) {
     if (!name.trim()) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Validation Error",
+            summary: "Check the settings",
             detail: "Worker name is required",
             life: 3000,
         });
@@ -236,7 +236,7 @@ export async function saveWorkerSettings(extension, workerId) {
     if ((workerType === "remote" || workerType === "cloud") && !hostTrimmed) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Validation Error",
+            summary: "Check the settings",
             detail: "Host is required for remote workers",
             life: 3000,
         });
@@ -246,7 +246,7 @@ export async function saveWorkerSettings(extension, workerId) {
     if (!isCloud && (isNaN(port) || port < 1 || port > 65535)) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Validation Error",
+            summary: "Check the settings",
             detail: "Port must be between 1 and 65535",
             life: 3000,
         });
@@ -261,7 +261,7 @@ export async function saveWorkerSettings(extension, workerId) {
         if (port === masterPort) {
             extension.app.extensionManager.toast.add({
                 severity: "error",
-                summary: "Port Conflict",
+                summary: "Port already in use",
                 detail: `Port ${port} is already in use by the master server`,
                 life: 3000,
             });
@@ -280,7 +280,7 @@ export async function saveWorkerSettings(extension, workerId) {
         if (localPortConflict) {
             extension.app.extensionManager.toast.add({
                 severity: "error",
-                summary: "Port Conflict",
+                summary: "Port already in use",
                 detail: `Port ${port} is already in use by another local worker`,
                 life: 3000,
             });
@@ -293,7 +293,7 @@ export async function saveWorkerSettings(extension, workerId) {
         if (sameHostConflict) {
             extension.app.extensionManager.toast.add({
                 severity: "error",
-                summary: "Port Conflict",
+                summary: "Port already in use",
                 detail: `Port ${port} is already in use by another worker on ${host}`,
                 life: 3000,
             });
@@ -340,7 +340,7 @@ export async function saveWorkerSettings(extension, workerId) {
 
         extension.app.extensionManager.toast.add({
             severity: "success",
-            summary: "Settings Saved",
+            summary: "Settings saved",
             detail: nextEnabled && wasUnconfiguredRemote
                 ? `Worker ${name} configured and enabled`
                 : `Worker ${name} settings updated`,
@@ -357,7 +357,7 @@ export async function saveWorkerSettings(extension, workerId) {
     } catch (error) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Save Failed",
+            summary: "Settings not saved",
             detail: error.message,
             life: 5000,
         });
@@ -423,7 +423,7 @@ export async function deleteWorker(extension, workerId) {
 
         extension.app.extensionManager.toast.add({
             severity: "success",
-            summary: "Worker Deleted",
+            summary: "Worker deleted",
             detail: `Worker ${worker.name} has been removed`,
             life: 3000,
         });
@@ -435,7 +435,7 @@ export async function deleteWorker(extension, workerId) {
     } catch (error) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Delete Failed",
+            summary: "Worker not deleted",
             detail: error.message,
             life: 5000,
         });
@@ -524,7 +524,7 @@ export async function addNewWorker(extension) {
 
         extension.app.extensionManager.toast.add({
             severity: fallbackToRemote ? "warn" : "success",
-            summary: fallbackToRemote ? "Remote Worker Added" : "Worker Added",
+            summary: fallbackToRemote ? "Remote worker added" : "Worker added",
             detail: fallbackToRemote
                 ? `No local GPU available, so a disabled remote worker was added on port ${nextPort}. Configure host and enable it.`
                 : `New worker created on port ${nextPort}`,
@@ -539,7 +539,7 @@ export async function addNewWorker(extension) {
     } catch (error) {
         extension.app.extensionManager.toast.add({
             severity: "error",
-            summary: "Failed to Add Worker",
+            summary: "Worker not added",
             detail: error.message,
             life: 5000,
         });

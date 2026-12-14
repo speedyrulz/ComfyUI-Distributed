@@ -308,7 +308,7 @@ export class DistributedExtension {
             id: "distributed",
             icon: "pi pi-server",
             title: "Distributed",
-            tooltip: "Distributed Control Panel",
+            tooltip: "Distributed control panel",
             type: "custom",
             render: (el) => {
                 this.panelElement = el;

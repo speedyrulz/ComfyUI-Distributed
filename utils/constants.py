@@ -21,9 +21,6 @@ CLOUDFLARE_LOG_BUFFER_SIZE = 200
 CHUNK_SIZE = 8192
 LOG_TAIL_BYTES = 65536  # 64KB
 
-# File paths
-WORKER_LOG_PATTERN = "distributed_worker_*.log"
-
 # Worker management
 WORKER_STARTUP_DELAY = 2.0
 

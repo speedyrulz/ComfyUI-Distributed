@@ -15,8 +15,32 @@ from ..utils.network import handle_api_error
 
 def _decode_full_image_sync(file_field):
     """Read and decode one submitted dynamic-mode image (threadpool)."""
-    with Image.open(io.BytesIO(file_field.file.read())) as img:
-        return img.convert("RGB")
+    if not hasattr(file_field, "file"):
+        raise ValueError("full_image: expected a file part")
+    try:
+        with Image.open(io.BytesIO(file_field.file.read())) as img:
+            return img.convert("RGB")
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"full_image: not a readable image ({exc})") from None
+
+
+def _int_field(value, name):
+    """Parse a non-negative integer form field or header; ValueError names the field."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name}: expected a non-negative integer") from None
+    if number < 0:
+        raise ValueError(f"{name}: expected a non-negative integer")
+    return number
+
+
+def _payload_too_large(request):
+    """Return the Content-Length when it is over the limit; ValueError when unreadable."""
+    content_length = request.headers.get('content-length')
+    if content_length and _int_field(content_length, "Content-Length") > MAX_PAYLOAD_SIZE:
+        return content_length
+    return None
 
 
 @server.PromptServer.instance.routes.post("/distributed/heartbeat")
@@ -47,21 +71,27 @@ async def heartbeat_endpoint(request):
 async def submit_tiles_endpoint(request):
     """Endpoint for workers to submit processed tiles in static mode."""
     try:
-        content_length = request.headers.get('content-length')
-        if content_length and int(content_length) > MAX_PAYLOAD_SIZE:
-            return await handle_api_error(request, f"Payload too large: {content_length} bytes", 413)
+        try:
+            too_large = _payload_too_large(request)
+        except ValueError as e:
+            return await handle_api_error(request, str(e), 400)
+        if too_large:
+            return await handle_api_error(request, f"Payload too large: {too_large} bytes", 413)
 
         data = await request.post()
         multi_job_id = data.get('multi_job_id')
         worker_id = data.get('worker_id')
-        is_last = data.get('is_last', 'False').lower() == 'true'
+        is_last = str(data.get('is_last', 'False')).lower() == 'true'
 
         if multi_job_id is None or worker_id is None:
             return await handle_api_error(request, "Missing multi_job_id or worker_id", 400)
 
         prompt_server = ensure_tile_jobs_initialized()
 
-        batch_size = int(data.get('batch_size', 0))
+        try:
+            batch_size = _int_field(data.get('batch_size', 0), "batch_size")
+        except ValueError as e:
+            return await handle_api_error(request, str(e), 400)
 
         # Handle completion signal
         if batch_size == 0 and is_last:
@@ -116,14 +146,17 @@ async def submit_tiles_endpoint(request):
 async def submit_image_endpoint(request):
     """Endpoint for workers to submit processed images in dynamic mode."""
     try:
-        content_length = request.headers.get('content-length')
-        if content_length and int(content_length) > MAX_PAYLOAD_SIZE:
-            return await handle_api_error(request, f"Payload too large: {content_length} bytes", 413)
+        try:
+            too_large = _payload_too_large(request)
+        except ValueError as e:
+            return await handle_api_error(request, str(e), 400)
+        if too_large:
+            return await handle_api_error(request, f"Payload too large: {too_large} bytes", 413)
 
         data = await request.post()
         multi_job_id = data.get('multi_job_id')
         worker_id = data.get('worker_id')
-        is_last = data.get('is_last', 'False').lower() == 'true'
+        is_last = str(data.get('is_last', 'False')).lower() == 'true'
 
         if multi_job_id is None or worker_id is None:
             return await handle_api_error(request, "Missing multi_job_id or worker_id", 400)
@@ -132,11 +165,14 @@ async def submit_image_endpoint(request):
 
         # Handle image submission
         if 'full_image' in data and 'image_idx' in data:
-            image_idx = int(data.get('image_idx'))
-            # Full upscaled frames are large; decode them off the server loop.
-            img = await asyncio.get_running_loop().run_in_executor(
-                None, _decode_full_image_sync, data['full_image']
-            )
+            try:
+                image_idx = _int_field(data.get('image_idx'), "image_idx")
+                # Full upscaled frames are large; decode them off the server loop.
+                img = await asyncio.get_running_loop().run_in_executor(
+                    None, _decode_full_image_sync, data['full_image']
+                )
+            except ValueError as e:
+                return await handle_api_error(request, str(e), 400)
 
             debug_log(f"Received full image {image_idx} from worker {worker_id}")
 

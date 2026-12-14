@@ -460,7 +460,7 @@ export async function stopWorker(extension, workerId) {
             // Nothing is wrong when the worker is simply not running: no red error style.
             const notRunning = alreadyStopped || notManaged;
             setButtonClass(stopBtn, notRunning ? null : "btn--error");
-            stopBtn.textContent = notRunning ? "Not Running" : "Error";
+            stopBtn.textContent = notRunning ? "Not running" : "Error";
             setTimeout(() => {
                 updateWorkerControls(extension, workerId);
             }, TIMEOUTS.FLASH_MEDIUM);
@@ -535,7 +535,7 @@ export function updateWorkerControls(extension, workerId) {
         if (logBtn) {
             setButtonVisibility(logBtn, true);
             logBtn.disabled = false;
-            logBtn.textContent = "View Log";
+            logBtn.textContent = "View log";
             setButtonClass(logBtn, "btn--log");
         }
         return;
@@ -611,7 +611,7 @@ export async function viewWorkerLog(extension, workerId, isRemote = false) {
         // Restore button
         if (logBtn) {
             logBtn.disabled = false;
-            logBtn.textContent = "View Log";
+            logBtn.textContent = "View log";
             setButtonClass(logBtn, "btn--log");
         }
     } catch (error) {
@@ -629,7 +629,7 @@ export async function viewWorkerLog(extension, workerId, isRemote = false) {
             logBtn.textContent = "Error";
             setTimeout(() => {
                 logBtn.disabled = false;
-                logBtn.textContent = "View Log";
+                logBtn.textContent = "View log";
                 setButtonClass(logBtn, "btn--log");
             }, TIMEOUTS.FLASH_LONG);
         }
@@ -663,7 +663,7 @@ export async function refreshLog(extension, workerId, silent = false) {
         if (!silent) {
             extension.app.extensionManager.toast.add({
                 severity: "success",
-                summary: "Log Refreshed",
+                summary: "Log refreshed",
                 detail: "Log content updated",
                 life: 2000,
             });
@@ -673,7 +673,7 @@ export async function refreshLog(extension, workerId, silent = false) {
         if (!silent) {
             extension.app.extensionManager.toast.add({
                 severity: "error",
-                summary: "Refresh Failed",
+                summary: "Log not refreshed",
                 detail: error.message,
                 life: 3000,
             });

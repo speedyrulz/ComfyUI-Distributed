@@ -14,7 +14,7 @@ from ..upscale.worker_comms import WorkerCommsMixin
 from ..upscale.job_state import JobStateMixin
 from ..upscale.modes.single_gpu import SingleGpuModeMixin
 from ..upscale.modes.static import StaticModeMixin
-from ..upscale.modes.dynamic import DynamicModeMixin
+from ..upscale.batch_rules import check_video_batch_size
 
 def sync_wrapper(async_func):
     """Decorator to wrap async methods for synchronous execution."""
@@ -44,7 +44,6 @@ def _parse_enabled_worker_ids(enabled_worker_ids):
     return []
 
 class UltimateSDUpscaleDistributed(
-    DynamicModeMixin,
     StaticModeMixin,
     SingleGpuModeMixin,
     ResultCollectorMixin,
@@ -128,18 +127,14 @@ class UltimateSDUpscaleDistributed(
             multi_job_id="", is_worker=False, master_url="", enabled_worker_ids="[]", 
             worker_id="", tile_indices="", dynamic_threshold=8):
         """Entry point - runs SYNCHRONOUSLY like Ultimate SD Upscaler."""
-        # Strict WAN/FLOW batching: error if batch is not 4n+1 (except allow 1)
         try:
             batch_size = int(getattr(upscaled_image, 'shape', [1])[0])
         except Exception:
             batch_size = 1
-        # Enforce 4n+1 batches globally for any model when batch > 1 (master only)
-        if not is_worker and batch_size != 1 and (batch_size % 4 != 1):
-            raise ValueError(
-                f"Batch size {batch_size} is not of the form 4n+1. "
-                "This node requires batch sizes of 1 or 4n+1 (1, 5, 9, 13, ...). "
-                "Please adjust the batch size."
-            )
+        # A video VAE packs frames in groups of its temporal factor plus one
+        # first frame (WAN: 1, 5, 9, ...). Image VAEs take any batch size.
+        if not is_worker:
+            check_video_batch_size(vae, batch_size)
         if not multi_job_id:
             # No distributed processing, run single GPU version
             return self.process_single_gpu(upscaled_image, model, positive, negative, vae,
@@ -166,7 +161,7 @@ class UltimateSDUpscaleDistributed(
                       tile_width, tile_height, padding, mask_blur,
                       force_uniform_tiles, tiled_decode, multi_job_id, master_url,
                       worker_id, enabled_worker_ids, dynamic_threshold):
-        """Unified worker processing - handles both static and dynamic modes."""
+        """Worker processing: tiles are always distributed statically."""
         # Get batch size to determine mode
         batch_size = upscaled_image.shape[0]
         
@@ -185,15 +180,8 @@ class UltimateSDUpscaleDistributed(
         if num_workers > 0 and num_tiles_per_image > 1:
             mode = "static"
             
-        debug_log(f"USDU Dist Worker - Batch size {batch_size}")
-        
-        if mode == "dynamic":
-            return self.process_worker_dynamic(upscaled_image, model, positive, negative, vae,
-                                             seed, steps, cfg, sampler_name, scheduler, denoise,
-                                             tile_width, tile_height, padding, mask_blur,
-                                             force_uniform_tiles, tiled_decode, multi_job_id, master_url,
-                                             worker_id, enabled_worker_ids, dynamic_threshold)
-        
+        debug_log(f"USDU Dist Worker - Batch size {batch_size} | Mode {mode}")
+
         # Static mode - enhanced with health monitoring and retry logic
         return self._process_worker_static_sync(upscaled_image, model, positive, negative, vae,
                                                seed, steps, cfg, sampler_name, scheduler, denoise,
@@ -241,13 +229,6 @@ class UltimateSDUpscaleDistributed(
             return self.process_single_gpu(upscaled_image, model, positive, negative, vae,
                                          seed, steps, cfg, sampler_name, scheduler, denoise,
                                          tile_width, tile_height, padding, mask_blur, force_uniform_tiles, tiled_decode)
-        
-        elif mode == "dynamic":
-            # Dynamic mode for large batches
-            return self.process_master_dynamic(upscaled_image, model, positive, negative, vae,
-                                             seed, steps, cfg, sampler_name, scheduler, denoise,
-                                             tile_width, tile_height, padding, mask_blur,
-                                             force_uniform_tiles, tiled_decode, multi_job_id, enabled_workers)
         
         # Static mode - enhanced with unified job management
         return self._process_master_static_sync(upscaled_image, model, positive, negative, vae,

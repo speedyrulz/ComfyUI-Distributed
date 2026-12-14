@@ -30,7 +30,7 @@ export async function handleWorkerOperation(extension, button, operation, succes
         }));
 
         if (targets.length === 0) {
-            button.textContent = "No Workers";
+            button.textContent = "No workers";
             setButtonStateClass("btn--error");
             setTimeout(() => {
                 button.textContent = originalText;

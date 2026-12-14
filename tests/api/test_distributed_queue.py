@@ -28,6 +28,17 @@ class _FakeRequest:
         return self._payload
 
 
+def _register_real_media_paths(package_name, utils_pkg):
+    """Load the real utils/media_paths.py into the synthetic test package."""
+    path = Path(__file__).resolve().parents[2] / "utils" / "media_paths.py"
+    spec = importlib.util.spec_from_file_location(f"{package_name}.utils.media_paths", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"{package_name}.utils.media_paths"] = module
+    spec.loader.exec_module(module)
+    utils_pkg.media_paths = module
+    return module
+
+
 def _register_real_transfer_codec(package_name, utils_pkg):
     """Load the real utils/transfer_codec.py into the synthetic test package."""
     codec_path = Path(__file__).resolve().parents[2] / "utils" / "transfer_codec.py"
@@ -60,6 +71,7 @@ def _load_job_routes_module():
     utils_pkg.__path__ = []
     sys.modules[f"{package_name}.utils"] = utils_pkg
     _register_real_transfer_codec(package_name, utils_pkg)
+    _register_real_media_paths(package_name, utils_pkg)
 
     # aiohttp.web stub
     created_aiohttp_stub = False
@@ -319,6 +331,25 @@ class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(queued["audio"])
         self.assertEqual(queued["audio"]["sample_rate"], 44100)
         self.assertEqual(tuple(queued["audio"]["waveform"].shape), (1, 2, 4))
+
+    async def test_job_complete_rejects_boolean_batch_idx(self):
+        job_routes.prompt_server.distributed_jobs_lock = asyncio.Lock()
+        job_routes.prompt_server.distributed_pending_jobs = {"job-1": asyncio.Queue()}
+        request = _FakeRequest({
+            "job_id": "job-1", "worker_id": "worker-1", "batch_idx": True,
+            "image": "data:image/png;base64,AAAA", "is_last": True,
+        })
+        response = await job_routes.job_complete_endpoint(request)
+        self.assertEqual(response.status, 400)
+
+    async def test_prepare_job_does_not_create_unowned_queues(self):
+        job_routes.prompt_server.distributed_jobs_lock = asyncio.Lock()
+        job_routes.prompt_server.distributed_pending_jobs = {"known": asyncio.Queue()}
+        response = await job_routes.prepare_job_endpoint(_FakeRequest({"multi_job_id": "made-up"}))
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("made-up", job_routes.prompt_server.distributed_pending_jobs)
+        response = await job_routes.prepare_job_endpoint(_FakeRequest({"multi_job_id": "known"}))
+        self.assertEqual(response.status, 200)
 
     async def test_job_complete_decodes_legacy_png_off_the_server_loop(self):
         import threading

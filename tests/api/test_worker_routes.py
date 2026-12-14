@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import os
 import shutil
@@ -359,6 +360,37 @@ class WorkerRoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.payload["local_worker_ports"], [8191, 8192, 8193])
         self.assertEqual(response.payload["cuda_device_count"], 4)
         allocate.assert_called_once_with(8189, [], 3)
+
+    async def test_local_worker_status_probes_workers_concurrently(self):
+        config = {"workers": [
+            {"id": "slow-a", "port": 8190, "enabled": True},
+            {"id": "off", "port": 8191, "enabled": False},
+            {"id": "slow-b", "port": 8192, "enabled": True},
+            {"id": "remote", "host": "10.0.0.5", "port": 8193, "enabled": True},
+            {"id": "down", "port": 8194, "enabled": True},
+        ]}
+        started = []
+        both_started = asyncio.Event()
+
+        async def probe(url, timeout):
+            started.append(url)
+            if len(started) == 3:
+                both_started.set()
+            if url.endswith(":8194"):
+                raise asyncio.TimeoutError()
+            # Each probe waits until all have started: run one at a time, this hangs.
+            await asyncio.wait_for(both_started.wait(), 1.0)
+            return {"exec_info": {"queue_remaining": 2 if url.endswith(":8190") else 0}}
+
+        with patch.object(worker_routes, "load_config", return_value=config), \
+             patch.object(worker_routes, "probe_worker", side_effect=probe):
+            response = await worker_routes.get_local_worker_status_endpoint(_FakeRequest())
+        statuses = response.payload["worker_statuses"]
+        self.assertEqual(list(statuses), ["slow-a", "off", "slow-b", "down"])
+        self.assertEqual(statuses["slow-a"], {"online": True, "enabled": True, "processing": True, "queue_count": 2})
+        self.assertFalse(statuses["off"]["enabled"])
+        self.assertTrue(statuses["slow-b"]["online"])
+        self.assertEqual(statuses["down"]["error"], "Timeout")
 
     async def test_network_info_does_not_reallocate_existing_configuration(self):
         with patch.object(worker_routes, "_get_cuda_info", return_value=(0, 4, 4)), \

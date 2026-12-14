@@ -48,6 +48,9 @@ def _load_process_module(module_filename: str):
     process_module.get_python_executable = lambda: "/usr/bin/test-python"
     process_module.is_process_alive = lambda _pid: False
     process_module.terminate_process = lambda *_args, **_kwargs: None
+    process_module.get_process_create_time = lambda _pid: None
+    process_module.create_times_match = lambda actual, expected: actual == expected
+    process_module.open_verified_process = lambda *_args, **_kwargs: None
     sys.modules[f"{package_name}.utils.process"] = process_module
 
     config_module = types.ModuleType(f"{package_name}.utils.config")

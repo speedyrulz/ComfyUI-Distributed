@@ -608,13 +608,34 @@ async def get_managed_workers_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 
+async def _local_worker_status(worker):
+    """Probe one enabled local worker and return its status entry."""
+    offline = {"online": False, "enabled": True, "processing": False, "queue_count": 0}
+    try:
+        data = await probe_worker(build_worker_url(worker), timeout=2.0)
+    except asyncio.TimeoutError:
+        return {**offline, "error": "Timeout"}
+    except Exception as e:
+        return {**offline, "error": str(e)}
+    if data is None:
+        return {**offline, "error": "Unavailable"}
+    queue_remaining = data.get("exec_info", {}).get("queue_remaining", 0)
+    return {
+        "online": True,
+        "enabled": True,
+        "processing": queue_remaining > 0,
+        "queue_count": queue_remaining
+    }
+
+
 @server.PromptServer.instance.routes.get("/distributed/local-worker-status")
 async def get_local_worker_status_endpoint(request):
     """Check status of all local workers (localhost/no host specified)."""
     try:
         config = load_config()
         worker_statuses = {}
-        
+        probes = []
+
         for worker in config.get("workers", []):
             # Serverless pools have no host, port, or local process.
             if worker.get("type") == "serverless":
@@ -633,44 +654,17 @@ async def get_local_worker_status_endpoint(request):
                         "queue_count": 0
                     }
                     continue
-                
-                # Try to connect to worker
-                try:
-                    worker_url = build_worker_url(worker)
-                    data = await probe_worker(worker_url, timeout=2.0)
-                    if data is None:
-                        worker_statuses[worker_id] = {
-                            "online": False,
-                            "enabled": True,
-                            "processing": False,
-                            "queue_count": 0,
-                            "error": "Unavailable",
-                        }
-                        continue
-                    queue_remaining = data.get("exec_info", {}).get("queue_remaining", 0)
-                    worker_statuses[worker_id] = {
-                        "online": True,
-                        "enabled": True,
-                        "processing": queue_remaining > 0,
-                        "queue_count": queue_remaining
-                    }
-                except asyncio.TimeoutError:
-                    worker_statuses[worker_id] = {
-                        "online": False,
-                        "enabled": True,
-                        "processing": False,
-                        "queue_count": 0,
-                        "error": "Timeout"
-                    }
-                except Exception as e:
-                    worker_statuses[worker_id] = {
-                        "online": False,
-                        "enabled": True,
-                        "processing": False,
-                        "queue_count": 0,
-                        "error": str(e)
-                    }
-        
+                worker_statuses[worker_id] = None  # Keep config order.
+                probes.append((worker_id, worker))
+
+        # Probe all enabled local workers at once: one offline worker no longer
+        # adds its 2 s timeout to every other worker's status.
+        results = await asyncio.gather(
+            *(_local_worker_status(worker) for _worker_id, worker in probes)
+        )
+        for (worker_id, _worker), status in zip(probes, results):
+            worker_statuses[worker_id] = status
+
         return web.json_response({
             "status": "success",
             "worker_statuses": worker_statuses

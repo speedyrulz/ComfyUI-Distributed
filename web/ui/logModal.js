@@ -62,18 +62,30 @@ export function createLogModal() {
         }
     };
 
+    // While the browser tab is hidden nobody reads the log, so skip polling
+    // and fetch once as soon as the tab is visible again.
+    const onVisibilityChange = () => {
+        if (!document.hidden) {
+            refreshLog();
+        }
+    };
+
     const stopRefresh = () => {
         if (_refreshTimer) {
             clearInterval(_refreshTimer);
             _refreshTimer = null;
+            document.removeEventListener?.('visibilitychange', onVisibilityChange);
         }
     };
 
     const startRefresh = () => {
         stopRefresh();
         _refreshTimer = setInterval(() => {
-            refreshLog();
+            if (!document.hidden) {
+                refreshLog();
+            }
         }, TIMEOUTS.LOG_REFRESH);
+        document.addEventListener?.('visibilitychange', onVisibilityChange);
     };
 
     const unmount = () => {

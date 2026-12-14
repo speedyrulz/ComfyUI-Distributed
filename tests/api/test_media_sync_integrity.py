@@ -230,7 +230,11 @@ class CheckThenUploadRaceTests(unittest.IsolatedAsyncioTestCase):
             return str(root / "input" / name)
 
         self.modules_patch = patch.dict(sys.modules, {
-            "folder_paths": types.SimpleNamespace(get_annotated_filepath=resolve)})
+            "folder_paths": types.SimpleNamespace(
+                get_annotated_filepath=resolve,
+                get_input_directory=lambda: str(root / "input"),
+                get_output_directory=lambda: str(root / "output"),
+                get_temp_directory=lambda: str(root / "temp"))})
         self.modules_patch.start()
         self.ms._hash_cache.clear()
 

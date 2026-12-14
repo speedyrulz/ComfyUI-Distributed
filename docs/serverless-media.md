@@ -28,7 +28,7 @@ See [legacy serverless setup](serverless-workers.md) for credentials and recover
 4. Queue through Distributed. **Delegate Only** excludes local upstream
    generation; normal collection includes the master's local values.
 
-**Test Saved Endpoint** checks provider authentication/health, not bridge
+**Test saved endpoint** checks provider authentication/health, not bridge
 installation, model availability, or typed execution. Selecting a profile does
 not install or upgrade anything on the endpoint.
 

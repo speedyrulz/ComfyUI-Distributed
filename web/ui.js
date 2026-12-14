@@ -112,7 +112,7 @@ const cardConfigs = {
             color: 'transparent', 
             border: `1px solid ${UI_COLORS.BORDER_LIGHT}` 
         },
-        infoText: () => `<strong style="color: #aaa; font-size: 16px;">Add New Worker</strong><br><small style="color: ${UI_COLORS.BORDER_LIGHT};">[CUDA] • [Port]</small>`,
+        infoText: () => `<strong style="color: #aaa; font-size: 16px;">Add worker</strong><br><small style="color: ${UI_COLORS.BORDER_LIGHT};">[CUDA] • [Port]</small>`,
         controls: { 
             type: 'ghost', 
             text: 'Configure', 
@@ -133,7 +133,7 @@ const cardConfigs = {
             color: 'transparent', 
             border: `1px solid ${UI_COLORS.BORDER_LIGHT}` 
         },
-        infoText: () => `<span style="color: ${UI_COLORS.ICON_COLOR}; font-weight: bold; font-size: 13px;">Add New Worker</span>`,
+        infoText: () => `<span style="color: ${UI_COLORS.ICON_COLOR}; font-weight: bold; font-size: 13px;">Add worker</span>`,
         controls: null,
         hover: 'placeholder',
         expand: false,
@@ -197,7 +197,7 @@ export class DistributedUI {
         }
         
         if (handlers.viewLog) {
-            const logBtn = this.createButton('View Log', handlers.viewLog);
+            const logBtn = this.createButton('View log', handlers.viewLog);
             logBtn.id = `log-${workerId}`;
             logBtn.title = "View worker log file";
             buttons.push(logBtn);
@@ -583,10 +583,9 @@ export class DistributedUI {
             extension.state.isWorkerExpanded(expandedId(extension)) : 
             (expandedId === 'master' ? false : extension.state.isWorkerExpanded(expandedId));
             
-        if (isExpanded) {
-            arrow.style.transform = "rotate(90deg)";
-        }
-        
+        // The class alone sets the rotation, so toggleWorkerExpanded can undo it.
+        arrow.classList.toggle("settings-arrow--expanded", Boolean(isExpanded));
+
         return arrow;
     }
 
@@ -632,7 +631,7 @@ export class DistributedUI {
                 workerTypeBadge.title = "Worker is externally hosted";
                 controlsWrapper.appendChild(workerTypeBadge);
 
-                const logBtn = this.createButton('View Log', () => viewWorkerLog(extension, data.id, true));
+                const logBtn = this.createButton('View log', () => viewWorkerLog(extension, data.id, true));
                 logBtn.id = `log-${data.id}`;
                 logBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.workerControl;
                 logBtn.classList.add("btn--log");
@@ -724,7 +723,7 @@ export class DistributedUI {
         settingsForm.appendChild(hostResult.group);
 
         // Cloudflare tunnel toggle (simple button inside master settings)
-        const tunnelBtn = this.createButton("Enable Cloudflare Tunnel", (e) => extension.handleTunnelToggle(e.target));
+        const tunnelBtn = this.createButton("Enable Cloudflare tunnel", (e) => extension.handleTunnelToggle(e.target));
         tunnelBtn.id = "cloudflare-tunnel-button";
         tunnelBtn.style.cssText = BUTTON_STYLES.base + " margin: 4px 0 -5px 0;";
         tunnelBtn.classList.add("tunnel-button", "tunnel-button--enable");
@@ -784,7 +783,7 @@ export class DistributedUI {
                     "Master settings saved successfully";
                 extension.app.extensionManager.toast.add({
                     severity: "success",
-                    summary: "Master Updated",
+                    summary: "Master updated",
                     detail: message,
                     life: 3000
                 });

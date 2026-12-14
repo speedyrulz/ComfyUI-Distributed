@@ -1,8 +1,6 @@
-import glob
 import hashlib
 import os
 import shlex
-import shutil
 
 from ...utils.logging import debug_log
 from ...utils.process import get_python_executable
@@ -66,27 +64,6 @@ class LaunchCommandBuilder:
             inherited.extend(["--verbose", str(verbose)])
 
         return inherited
-
-    def _find_windows_terminal(self):
-        """Find Windows Terminal executable."""
-        possible_paths = [
-            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe"),
-            os.path.expandvars(r"%PROGRAMFILES%\WindowsApps\Microsoft.WindowsTerminal_*\wt.exe"),
-            "wt.exe",
-        ]
-
-        for path in possible_paths:
-            if os.path.exists(path):
-                return path
-            if "*" in path:
-                matches = glob.glob(path)
-                if matches:
-                    return matches[0]
-
-        wt_path = shutil.which("wt")
-        if wt_path:
-            return wt_path
-        return None
 
     @staticmethod
     def _arg_value(cmd, flag):
