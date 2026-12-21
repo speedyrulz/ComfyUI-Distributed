@@ -684,3 +684,181 @@ class WorkerLogAndLaunchSafetyTests(unittest.IsolatedAsyncioTestCase):
             await worker_routes.worker_ws_endpoint(_FakeRequest())
         self.assertEqual(created[0].get("max_msg_size"), 100 * 1024 * 1024)
         self.assertEqual(created[0].get("heartbeat"), 30)
+
+
+class _ScriptedWorkerSocket:
+    """Worker websocket double: yields the given frames in order, records every reply."""
+
+    def __init__(self, frames):
+        self._frames = list(frames)
+        self.sent = []
+
+    async def prepare(self, _request):
+        return None
+
+    async def send_json(self, value):
+        self.sent.append(value)
+
+    def exception(self):
+        return ConnectionResetError("peer reset the connection")
+
+    def __aiter__(self):
+        async def _frames():
+            for frame in self._frames:
+                yield frame
+        return _frames()
+
+
+class WorkerWebsocketErrorPathTests(unittest.IsolatedAsyncioTestCase):
+    """Every bad frame gets an ``ok: false`` acknowledgement and the socket keeps serving."""
+
+    PROMPT = {"1": {"class_type": "SaveImage", "inputs": {}}}
+
+    def setUp(self):
+        self.queued = []
+        self.queue_errors = {}
+        self.logs = []
+
+    @staticmethod
+    def _text(data):
+        import json
+        if not isinstance(data, str):
+            data = json.dumps(data)
+        return types.SimpleNamespace(type=worker_routes.aiohttp.WSMsgType.TEXT, data=data)
+
+    def _dispatch(self, request_id, **extra):
+        message = {"type": "dispatch_prompt", "request_id": request_id, "prompt": self.PROMPT}
+        message.update(extra)
+        return self._text(message)
+
+    async def _queue_prompt_payload(self, prompt, workflow_meta=None, client_id=None, **kwargs):
+        error = self.queue_errors.get(client_id)
+        if error is not None:
+            raise error
+        self.queued.append({"prompt": prompt, "workflow": workflow_meta, "client_id": client_id, **kwargs})
+        return f"prompt-{len(self.queued)}"
+
+    async def _serve(self, *frames):
+        socket = _ScriptedWorkerSocket(frames)
+        with patch.object(worker_routes, "web", types.SimpleNamespace(WebSocketResponse=lambda **_kw: socket)), \
+             patch.object(worker_routes, "queue_prompt_payload", self._queue_prompt_payload), \
+             patch.object(worker_routes, "log", self.logs.append):
+            result = await worker_routes.worker_ws_endpoint(_FakeRequest())
+        self.assertIs(result, socket)
+        return socket.sent
+
+    def _assert_rejected(self, ack, request_id, error):
+        self.assertEqual(ack, {"type": "dispatch_ack", "request_id": request_id, "ok": False, "error": error})
+
+    def _assert_accepted(self, ack, request_id, prompt_id):
+        self.assertEqual(ack, {"type": "dispatch_ack", "request_id": request_id, "ok": True, "prompt_id": prompt_id})
+
+    async def test_invalid_json_is_rejected_without_a_request_id_and_the_socket_keeps_serving(self):
+        acks = await self._serve(self._text('{"type": "dispatch_prompt", "request_id": "req-1"'),
+                                 self._dispatch("req-2"))
+
+        self.assertEqual(len(acks), 2)
+        self._assert_rejected(acks[0], None, "Invalid JSON payload.")
+        self._assert_accepted(acks[1], "req-2", "prompt-1")
+
+    async def test_a_json_value_that_is_not_an_object_is_rejected(self):
+        for payload in ("[1, 2]", '"dispatch_prompt"', "42", "null"):
+            with self.subTest(payload=payload):
+                self.queued.clear()
+                acks = await self._serve(self._text(payload), self._dispatch("req-next"))
+
+                self.assertEqual(len(acks), 2)
+                self._assert_rejected(acks[0], None, "Expected a websocket message object.")
+                self._assert_accepted(acks[1], "req-next", "prompt-1")
+
+    async def test_an_unsupported_message_type_is_rejected_with_its_request_id(self):
+        acks = await self._serve(
+            self._text({"type": "ping", "request_id": "req-1", "prompt": self.PROMPT}),
+            self._text({"request_id": "req-2", "prompt": self.PROMPT}),
+            self._text(""),
+            self._dispatch("req-3"),
+        )
+
+        self.assertEqual(len(acks), 4)
+        self._assert_rejected(acks[0], "req-1", "Unsupported websocket message type.")
+        self._assert_rejected(acks[1], "req-2", "Unsupported websocket message type.")
+        self._assert_rejected(acks[2], None, "Unsupported websocket message type.")
+        self._assert_accepted(acks[3], "req-3", "prompt-1")
+        self.assertEqual(len(self.queued), 1)
+
+    async def test_a_prompt_that_is_not_an_object_is_rejected_with_its_request_id(self):
+        bad_prompts = {"req-list": [], "req-text": "{}", "req-null": None}
+        frames = [
+            self._text({"type": "dispatch_prompt", "request_id": request_id, "prompt": prompt})
+            for request_id, prompt in bad_prompts.items()
+        ]
+        frames.append(self._text({"type": "dispatch_prompt", "request_id": "req-missing"}))
+        frames.append(self._dispatch("req-ok"))
+
+        acks = await self._serve(*frames)
+
+        self.assertEqual(len(acks), 5)
+        for ack, request_id in zip(acks, ["req-list", "req-text", "req-null", "req-missing"]):
+            with self.subTest(request_id=request_id):
+                self._assert_rejected(ack, request_id, "Field 'prompt' must be an object.")
+        self._assert_accepted(acks[4], "req-ok", "prompt-1")
+        self.assertEqual(len(self.queued), 1)
+
+    async def test_an_unexpected_queue_failure_is_acknowledged_and_the_socket_keeps_serving(self):
+        self.queue_errors["broken-client"] = RuntimeError("prompt queue is shutting down")
+
+        acks = await self._serve(
+            self._dispatch("req-1", client_id="broken-client"),
+            self._dispatch("req-2", client_id="good-client", workflow={"nodes": []}),
+        )
+
+        self.assertEqual(len(acks), 2)
+        self._assert_rejected(acks[0], "req-1", "prompt queue is shutting down")
+        self._assert_accepted(acks[1], "req-2", "prompt-1")
+        self.assertEqual(self.queued, [{"prompt": self.PROMPT, "workflow": {"nodes": []}, "client_id": "good-client"}])
+
+    async def test_a_validation_failure_reports_its_details_and_the_socket_keeps_serving(self):
+        self.queue_errors["bad-graph"] = worker_routes.PromptValidationError(
+            "Prompt outputs failed validation",
+            validation_error={"type": "prompt_outputs_failed_validation"},
+            node_errors={"1": {"errors": ["missing input"]}},
+        )
+
+        acks = await self._serve(self._dispatch("req-1", client_id="bad-graph"), self._dispatch("req-2"))
+
+        self.assertEqual(acks[0], {
+            "type": "dispatch_ack", "request_id": "req-1", "ok": False,
+            "error": "Prompt outputs failed validation",
+            "validation_error": {"type": "prompt_outputs_failed_validation"},
+            "node_errors": {"1": {"errors": ["missing input"]}},
+        })
+        self._assert_accepted(acks[1], "req-2", "prompt-1")
+
+    async def test_an_error_frame_is_logged_and_the_socket_keeps_serving(self):
+        error_frame = types.SimpleNamespace(type=worker_routes.aiohttp.WSMsgType.ERROR, data=None)
+
+        acks = await self._serve(error_frame, self._dispatch("req-1"))
+
+        self.assertEqual(len(acks), 1)
+        self._assert_accepted(acks[0], "req-1", "prompt-1")
+        self.assertTrue(any("peer reset the connection" in line for line in self.logs), self.logs)
+
+    async def test_one_session_survives_every_kind_of_bad_frame_in_order(self):
+        self.queue_errors["boom"] = ValueError("boom")
+
+        acks = await self._serve(
+            self._text("not json"),
+            self._dispatch("req-a"),
+            self._text("[]"),
+            self._text({"type": "status", "request_id": "req-b"}),
+            self._text({"type": "dispatch_prompt", "request_id": "req-c", "prompt": ["1"]}),
+            self._dispatch("req-d", client_id="boom"),
+            self._dispatch("req-e"),
+        )
+
+        self.assertEqual(
+            [(ack["request_id"], ack["ok"]) for ack in acks],
+            [(None, False), ("req-a", True), (None, False), ("req-b", False),
+             ("req-c", False), ("req-d", False), ("req-e", True)],
+        )
+        self.assertEqual([ack.get("prompt_id") for ack in acks if ack["ok"]], ["prompt-1", "prompt-2"])
