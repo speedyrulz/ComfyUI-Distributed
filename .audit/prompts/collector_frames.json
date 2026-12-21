@@ -1,0 +1,8 @@
+{
+  "_comment": "No model: every GPU sends FRAMES copies of a 1280x720 frame to the master through the Collector. Placeholders: IMAGE (file in ComfyUI/input), FRAMES (e.g. 81), FORMAT (legacy_png, png, ffv1, ...).",
+  "1": {"class_type": "LoadImage", "inputs": {"image": "{{IMAGE}}"}},
+  "2": {"class_type": "ImageScale", "inputs": {"image": ["1", 0], "upscale_method": "lanczos", "width": 1280, "height": 720, "crop": "center"}},
+  "3": {"class_type": "RepeatImageBatch", "inputs": {"image": ["2", 0], "amount": "{{FRAMES}}"}},
+  "4": {"class_type": "DistributedCollector", "inputs": {"images": ["3", 0], "load_balance": false, "transfer_format": "{{FORMAT}}", "transfer_quality": 90}},
+  "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0], "filename_prefix": "audit_frames"}}
+}

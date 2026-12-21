@@ -1,0 +1,10 @@
+{
+  "_comment": "No model: an image list of ITEMS frames of WIDTH x HEIGHT, inverted one image per job on the master and the selected workers or pools. Items cross to direct workers as PNG and come back as PNG, so the run is mostly hand-offs. Placeholders: IMAGE (file in ComfyUI/input), ITEMS (e.g. 16), WIDTH and HEIGHT (3840 and 2160 for 4K).",
+  "1": {"class_type": "LoadImage", "inputs": {"image": "{{IMAGE}}"}},
+  "2": {"class_type": "ImageScale", "inputs": {"image": ["1", 0], "upscale_method": "lanczos", "width": "{{WIDTH}}", "height": "{{HEIGHT}}", "crop": "center"}},
+  "3": {"class_type": "RepeatImageBatch", "inputs": {"image": ["2", 0], "amount": "{{ITEMS}}"}},
+  "4": {"class_type": "DistributedImageListStart", "inputs": {"images": ["3", 0]}},
+  "5": {"class_type": "ImageInvert", "inputs": {"image": ["4", 0]}},
+  "6": {"class_type": "DistributedImageListEnd", "inputs": {"images": ["5", 0], "context": ["4", 3], "transfer_format": "png", "transfer_quality": 90}},
+  "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "audit_image_list"}}
+}

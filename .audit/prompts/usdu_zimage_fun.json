@@ -1,0 +1,25 @@
+{
+  "_comment": "USDU Distributed with Z-Image and the Fun ControlNet model patch: canny control plus an inpaint image and a mask (a square in the middle). Placeholders: ZIMAGE_UNET, ZIMAGE_CLIP, ZIMAGE_VAE, ZIMAGE_CNET_PATCH (models/model_patches), IMAGE (best 1024x1024).",
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "{{ZIMAGE_UNET}}", "weight_dtype": "default"}},
+  "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": "{{ZIMAGE_CLIP}}", "type": "lumina2", "device": "default"}},
+  "3": {"class_type": "VAELoader", "inputs": {"vae_name": "{{ZIMAGE_VAE}}"}},
+  "4": {"class_type": "ModelPatchLoader", "inputs": {"name": "{{ZIMAGE_CNET_PATCH}}"}},
+  "5": {"class_type": "LoadImage", "inputs": {"image": "{{IMAGE}}"}},
+  "6": {"class_type": "Canny", "inputs": {"image": ["5", 0], "low_threshold": 0.4, "high_threshold": 0.8}},
+  "7": {"class_type": "SolidMask", "inputs": {"value": 0.0, "width": 1024, "height": 1024}},
+  "8": {"class_type": "SolidMask", "inputs": {"value": 1.0, "width": 512, "height": 512}},
+  "9": {"class_type": "MaskComposite", "inputs": {"destination": ["7", 0], "source": ["8", 0], "x": 256, "y": 256, "operation": "add"}},
+  "10": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+  "11": {"class_type": "ZImageFunControlnet", "inputs": {
+    "model": ["10", 0], "model_patch": ["4", 0], "vae": ["3", 0], "strength": 0.8,
+    "image": ["6", 0], "inpaint_image": ["5", 0], "mask": ["9", 0], "start_percent": 0.0, "end_percent": 0.5}},
+  "12": {"class_type": "CLIPTextEncode", "inputs": {"text": "a detailed photograph, sharp focus, natural light", "clip": ["2", 0]}},
+  "13": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry, low quality", "clip": ["2", 0]}},
+  "14": {"class_type": "ImageScaleBy", "inputs": {"image": ["5", 0], "upscale_method": "lanczos", "scale_by": 2.0}},
+  "15": {"class_type": "UltimateSDUpscaleDistributed", "inputs": {
+    "upscaled_image": ["14", 0], "model": ["11", 0], "positive": ["12", 0], "negative": ["13", 0], "vae": ["3", 0],
+    "seed": 12345, "steps": 8, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 0.4,
+    "tile_width": 1024, "tile_height": 1024, "padding": 32, "mask_blur": 8,
+    "force_uniform_tiles": true, "tiled_decode": false}},
+  "16": {"class_type": "SaveImage", "inputs": {"images": ["15", 0], "filename_prefix": "audit_zimage_cnet"}}
+}
