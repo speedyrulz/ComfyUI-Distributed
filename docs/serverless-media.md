@@ -25,8 +25,9 @@ See [legacy serverless setup](serverless-workers.md) for credentials and recover
 3. Use **Distributed Collector** (`DistributedCollector`), connect `images`,
    `audio`, or both, and connect the corresponding outputs downstream. Image-only
    and audio-only workflows use the same node.
-4. Queue through Distributed. **Delegate Only** excludes local upstream
-   generation; normal collection includes the master's local values.
+4. Queue through Distributed. With the master's checkbox unchecked in the
+   **Distributed** panel (orchestrator-only mode), the master generates nothing
+   upstream; otherwise collection includes the master's local values.
 
 **Test saved endpoint** checks provider authentication/health, not bridge
 installation, model availability, or typed execution. Selecting a profile does
@@ -41,7 +42,7 @@ inputs, and returns two ordinary outputs—not list outputs:
 | `audio` / 1 | `AUDIO` | Concatenate waveforms along the sample dimension |
 
 For each connected socket, order is **master first, then prepared participant
-order, then that participant's item order**—never completion order. Delegate-only
+order, then that participant's item order**—never completion order. Orchestrator-only
 mode omits the master. Image dimensions/channels and audio batch/channel dimensions
 must be compatible for concatenation. Use a common audio sample rate; the Collector
 does not resample or align streams. Audio-only collection returns `None` for images;
@@ -145,8 +146,11 @@ invalidate a returned VIDEO.
 ## Size and operational limits
 
 - The typed contract caps each artifact at **256 MiB**, aggregate artifact bytes
-  at **512 MiB**, and each artifact list at **128** entries. These are validation
-  ceilings, not a promise that inline requests can carry that much data.
+  at **512 MiB**, and each artifact list at **128** entries. A response's
+  decoded size is capped at **512 MiB** too: compressed images count at their
+  decoded size (shape × dtype from the descriptor), checked before anything is
+  downloaded or decoded. These are validation ceilings, not a promise that
+  inline requests can carry that much data.
 - The built-in master packs inputs inline and enforces **10,000,000 bytes for the
   complete serialized Runpod `/run` request**, including workflow, policy and
   base64. Legacy image reads also retain their 10,000,000-byte aggregate guard.

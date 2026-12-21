@@ -281,7 +281,7 @@ def encode_image(value, *, transfer_format=DEFAULT_FORMAT, transfer_quality=DEFA
     itemsize = value.element_size()
     ph, pw = _encode_preflight(shape, itemsize, fmt, limit)
     alpha_size = shape[0] * shape[1] * shape[2] * itemsize if shape[-1] == 4 else 0
-    if not torch.isfinite(value).all().item():
+    if not codec._all_finite(value):
         raise ValueError("IMAGE values must be finite")
     value = value.detach().resolve_neg()
     alpha, alpha_payload = None, b""

@@ -2,9 +2,9 @@
 
 Process a list of images across the master, direct local or remote ComfyUI workers, and compatible Runpod serverless pools without assigning fixed chunks to each participant.
 
-The master evaluates the input list once. By default, the master and each selected direct worker receive one image job at a time; a serverless pool contributes bounded concurrent slots. All slots share the same queue: when a participant finishes, it gets the next unassigned image. Faster participants can therefore process more images. Each source frame is assigned once, and the master restores input order before running downstream nodes.
+The master evaluates the input list once. By default, the master and each selected direct worker receive one image job at a time; a serverless pool contributes one slot per **Images per run** (`jobs_per_run`). All slots share the same queue: when a participant's result is collected, it is handed the next unassigned image. Hand-offs (encoding, upload, submission) run in the background, so a slow upload to one worker does not delay collecting or refilling the others; the first images are handed out one participant at a time, and finished participants are refilled meanwhile. Faster participants can therefore process more images. Each source frame is assigned once, and the master restores input order before running downstream nodes.
 
-The existing **Orchestrator Only** setting (`settings.master_delegate_only`) excludes the master from per-image processing. The master still creates the input list and runs downstream nodes. API callers can override the setting for a run with `delegate_master`. There is no second image-list-specific toggle.
+Orchestrator-only mode (`settings.master_delegate_only`; uncheck the master's checkbox in the **Distributed** panel) excludes the master from per-image processing. The master still creates the input list and runs downstream nodes. API callers can override the setting for a run with `delegate_master`. There is no second image-list-specific toggle.
 
 ## Wiring
 
@@ -24,7 +24,7 @@ Distributed Image List Start -------- context ---------+
 ```
 
 1. Install the same feature-capable version of Distributed on the master and every selected direct worker. Direct workers on an older image-list protocol fail preflight before any work is sent. Restart those instances and refresh the frontend after installation. Serverless endpoints instead need the compatible media bridge and supervision described below.
-2. Enable Distributed and select direct workers and/or **Typed media v1** serverless pools. The master also participates unless **Orchestrator Only** is enabled. With the master participating, an empty worker selection runs locally through the same image-list scheduler; orchestrator-only mode requires at least one eligible direct worker or compatible serverless pool. Serverless-only selection is supported. The master must be reachable from direct remote workers at its configured callback address; serverless jobs do not use this callback.
+2. Enable Distributed and select direct workers and/or **Typed media v1** serverless pools. The master also participates unless orchestrator-only mode is on. With the master participating, an empty worker selection runs locally through the same image-list scheduler; orchestrator-only mode requires at least one eligible direct worker or compatible serverless pool. Serverless-only selection is supported. The master must be reachable from direct remote workers at its configured callback address; serverless jobs do not use this callback.
 3. Feed your image list or tensor batch into **Distributed Image List Start → images**.
 4. Connect its `image` output through the per-image processing nodes to **Distributed Image List End → images**.
 5. Connect Start's **context** directly to End's **context**. This is a dedicated `DISTRIBUTED_IMAGE_LIST_CONTEXT` socket, not editable text.
@@ -125,13 +125,16 @@ prompt is queued; it is not silently skipped in favor of local execution.
 Provider health/authentication probing does not verify bridge/model installation.
 
 - Each pool is selected once by its configured pool ID. **Images per run
-  (`jobs_per_run`) does not multiply input images or set image-list parallelism.**
-  An assigned cloud job processes exactly one source item and its paired values.
-- Cloud slots are bounded by the existing **16 outstanding jobs per pool** cap,
-  available manager capacity (**64 pending jobs** across pools), reservations,
-  and the source item count. Unresolved submissions and unconfirmed cancellations
-  still consume capacity. Selecting more items does not enqueue all of them as
-  provider jobs at once. Endpoint-side worker limits can reduce actual concurrency.
+  (`jobs_per_run`, 1–16) sets how many cloud slots the pool gets**, as it sets
+  how many jobs a Collector run submits at once; it does not multiply input
+  images. An assigned cloud job processes exactly one source item and its paired
+  values. Match it to the endpoint's max workers: extra slots only queue images
+  at Runpod that idle participants could otherwise take.
+- Cloud slots are also bounded by available manager capacity (**64 pending
+  jobs** across pools), reservations, and the source item count. Unresolved
+  submissions and unconfirmed cancellations still consume capacity. Selecting
+  more items does not enqueue all of them as provider jobs at once.
+  Endpoint-side worker limits can reduce actual concurrency.
 - Cloud slots, direct workers and the optional master pull from the same queue;
   no region is cloned once per Images-per-run setting. Results are restored to
   source order even when participants finish out of order.
@@ -175,8 +178,8 @@ Repeated items can reuse **ComfyUI's native processing cache** on the same parti
 
 - This version supports master, direct workers and `comfy-media-v1` serverless pools in one image-list region. Direct capability/idle HTTP probes are never sent to serverless pools; pool probing uses the existing serverless health/authentication path.
 - Queue submission checks reachability and feature compatibility without freezing direct-worker selection to that moment's idle snapshot. A selected direct worker busy with an earlier prompt remains a candidate for the queued run. At region start, saved direct candidates are checked again and only idle, compatible workers receive items; transiently unreachable workers are excluded. Malformed capability/queue responses and incompatible versions fail explicitly. Workers excluded by initial reachability or selected later are not added to the queued run, and workers becoming free after region start are not added mid-region.
-- **Orchestrator Only** can queue while selected direct workers are busy. At region start it requires an idle compatible direct worker or a compatible selected serverless pool; it never falls back to master processing. The queue response's `worker_count` counts saved remote candidates, not guaranteed execution-time participants.
-- Omitted worker IDs select enabled direct workers and compatible serverless pools. Explicit IDs select the named configured workers/pools, including disabled ones; an empty list stays empty and unknown IDs fail. Pool IDs are retained in Start's hidden selection metadata, not expanded participant IDs. Local direct workers use the master's loopback callback; remote direct workers use its configured public address.
+- Orchestrator-only mode can queue while selected direct workers are busy. At region start it requires an idle compatible direct worker or a compatible selected serverless pool; it never falls back to master processing. The queue response's `worker_count` counts saved remote candidates, not guaranteed execution-time participants.
+- `/distributed/queue` requires `enabled_worker_ids` (or the older `workers` list); the panel sends the enabled workers and pools. Explicit IDs select the named configured workers/pools, including disabled ones; an empty list stays empty and unknown IDs fail. Pool IDs are retained in Start's hidden selection metadata, not expanded participant IDs. Local direct workers use the master's loopback callback; remote direct workers use its configured public address.
 - Only the enclosed processing is distributed. List creation and downstream saving run on the master in both modes. With participation enabled, the master is a normal scheduler participant and can run alone when no workers are selected or reachable. **Orchestrator-only mode never silently falls back to master processing.** Failed items are not reassigned automatically.
 - Local items execute while the enclosing master prompt waits; they are not queued behind that prompt on the master's `/prompt` queue. The enclosed branch is not also evaluated as a full list by the outer prompt.
 - Start/End regions may be chained sequentially and share model-loader dependencies. Nested/overlapping per-image regions and data escaping a region without End are rejected. Collector and distributed-upscaler nodes cannot be mixed into the same prompt in this first version.
@@ -191,7 +194,7 @@ Repeated items can reuse **ComfyUI's native processing cache** on the same parti
 
 ### Time and size limits
 
-`settings.image_list_job_timeout_seconds` defaults to `0` (no arbitrary total-run cap). A positive finite number opts into an overall deadline with owned-work cleanup; negative, non-finite or malformed settings fail explicitly. There is no fixed one-hour region deadline. The setting is separate from the existing worker liveness timeout.
+`settings.image_list_job_timeout_seconds` defaults to `0` (no arbitrary total-run cap). A positive finite number opts into an overall deadline with owned-work cleanup; negative, non-finite or malformed settings fail explicitly. There is no fixed one-hour region deadline. The setting is separate from the existing worker liveness timeout. There is no panel control, and `/distributed/config/update_setting` does not accept this key; set it in `gpu_config.json` under `settings`.
 
 Uploads, media preparation and submission acknowledgements are independently bounded. WebSocket acknowledgement waiting includes connect/send/receive and is not extended by heartbeats or unrelated messages. A user interrupt allows up to one second for a late acknowledgement; cleanup requests use five-second bounds each.
 

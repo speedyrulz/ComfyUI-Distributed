@@ -326,7 +326,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def controller_for(self, workers=None, state=None):
         ctl = await adapter.create_serverless_slots(state or self.state, region(),
-                    {"workers": workers or [pool()]}, self.event)
+                    {"workers": workers or [pool(jobs=16)]}, self.event)
         self.controllers.append(ctl)
         return ctl
 
@@ -378,13 +378,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             assert ctl.slots == []
             await ctl.close()
 
-    async def test_slots_are_bounded_not_jobs_per_run_and_cannot_collide(self):
+    async def test_slots_follow_jobs_per_run_bounded_and_cannot_collide(self):
         assert len(self.controller.slots) == manager_module.PER_WORKER_JOB_LIMIT == 16
-        ctl = await self.controller_for([pool(jobs=16)])
-        assert ctl.slots == self.controller.slots
+        ctl = await self.controller_for([pool(jobs=3)])
+        assert ctl.slots == self.controller.slots[:3]
         assert all(isinstance(slot, tuple) and len(slot) == 3 for slot in ctl.slots)
-        assert len(set(ctl.slots)) == 16 and "pool" not in ctl.slots
-        many = [pool(f"p{i}") for i in range(8)]
+        assert len(set(self.controller.slots)) == 16 and "pool" not in self.controller.slots
+        many = [pool(f"p{i}", jobs=16) for i in range(8)]
         state = copy.copy(self.state)
         state.worker_ids = [w["id"] for w in many]
         ctl = await self.controller_for(many, state)
