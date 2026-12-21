@@ -83,6 +83,7 @@ class CanvasTests(unittest.TestCase):
             self.assertEqual(actual.dtype, torch.float32)
             self.assertTrue(torch.equal(actual, expected), mode)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "measures glibc RSS with resource.getrusage")
     def test_single_gpu_peak_ram_holds_the_result_once(self):
         # A fixed glibc mmap threshold hands freed temporaries back to the OS, so the
         # peak RSS reflects live memory rather than allocator reuse.
