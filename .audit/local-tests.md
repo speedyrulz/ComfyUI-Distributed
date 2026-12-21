@@ -18,6 +18,18 @@ The `.audit` folder holds:
 - `bench/ctl.py`: launches, stops or clears a worker and waits for an instance, so no shell-specific curl quoting is needed.
 - `prompts/*.json`: API-format prompts with `{{PLACEHOLDER}}` values. All seven pass ComfyUI's own `validate_prompt` on ComfyUI master `3c78661` and v0.49.3, checked with empty stand-in model files.
 
+## What is left to run
+
+Round 1 ran on a rented Linux machine with two RTX A6000 cards. T2 to T8, T10a, T10c and T13 passed, and so did T1 and the command part of T9 on Linux. The results are in `.audit/local-results.md`. **Only these still need the user's PC:**
+
+- **T1** on Windows;
+- **T9**, the browser part only;
+- **T10b** (Windows master);
+- **T11** (browser);
+- **T12** (Runpod, paid, optional: "not run" is fine).
+
+None of them needs a model or a second GPU, except that T11 needs one local worker to launch and stop. The base commit does not have to be run again. Add the new results to the existing `.audit/local-results.md`: update those rows and add a section for the PC's setup.
+
 ## How this audit finishes (shipping rule)
 
 1. The fixes are on `audit/full-sweep`. A draft pull request from `audit/full-sweep` into `main` is open.
@@ -88,6 +100,8 @@ Run every base measurement in one base session, then switch once and run the sam
 - base: T2, T3, T4, T5, T6, T7, T8, T9, T13
 - branch: T2, T3, T4, T5, T6, T7, T8, T9, T13
 - branch only: T1, T10, T11, T12 (T12b has an optional base run)
+
+This was the order for a full run. See "What is left to run" for the tests that are still open.
 
 Every `run_prompt.py` call appends to `<WORK>/runs/runs.jsonl` and saves images under `<WORK>/runs/<label>/run<N>/`. The first run after a start loads models, so compare runs 2 and later. Distributed nodes get a new job id each run, so they run again, while loaders and text encoders stay cached.
 
@@ -205,7 +219,7 @@ Every `run_prompt.py` call appends to `<WORK>/runs/runs.jsonl` and saves images 
   - In each single-GPU label, run 1 and run 2 are identical.
   - No `could not crop` line appears.
   - Looking at the images (open the PNGs): the structure follows the source photo's edges across every tile, with no tile showing a shrunken, shifted or repeated copy of the control image, and no visible seams beyond the usual USDU ones.
-  - Record the base results too. Expected on base: run 1 and run 2 differ, or the tiles visibly ignore or misplace the control.
+  - Record the base results too. Expected on base: the Qwen tiles are steered by a shrunken copy of the whole picture; Z-Image is identical to the branch, because these prompts keep the control on for all steps.
 - **Time:** about 10 to 30 minutes per model per version.
 
 ### T6. Clear worker VRAM while a run is going (A-F6)
@@ -353,6 +367,7 @@ Skip this test unless the user already runs a **Typed media v1** Runpod endpoint
   - Slowest `/system_stats` answer: on the worker, at most half of base's, or under 50 ms; on the master, not higher than base's by more than 20 ms. Expected from the cloud measurements: about 215 ms on base and 6 ms on the branch per 4K item on the worker's item route, and 127 ms to 6 ms on the master's result route.
   - The branch median time is not slower than base by more than 5%. With one local worker the gain is small. The cloud measured 10.0 s to 5.0 s with one slow participant, which a single PC cannot reproduce well.
   - Peak RSS growth of the master and the worker is not higher than base by more than 10%. Record both.
+  - ComfyUI's own `gc.collect()` after each prompt pauses both versions once for 300 to 450 ms, which hides the slowest-answer bar. Compare the 95th percentile instead.
 - **Time:** about 5 minutes per version.
 
 ## Not tested on a GPU, and why
@@ -440,7 +455,7 @@ Find the local checkout of speedyrulz/ComfyUI-Distributed on this PC (Windows or
 Read .audit/local-tests.md. A cloud session with no GPU or Windows wrote it.
 Before running anything, tell me which GPU each test will use and roughly how long it takes, and wait for my OK.
 Run the tests as written. Do not change the code; if a step is wrong or unclear, note it and do the closest sensible thing.
-Write .audit/local-results.md from the template at the end of .audit/local-tests.md: for each test, pass or fail, the numbers, short log excerpts for failures, and this PC's setup (GPU, driver, CUDA, Python, torch and other key versions).
+Add your results to .audit/local-results.md, following the template at the end of .audit/local-tests.md: for each test, pass or fail, the numbers, short log excerpts for failures, and this PC's setup (GPU, driver, CUDA, Python, torch and other key versions).
 Commit only .audit/local-results.md and push it to audit/full-sweep.
 Then show me the hand-back prompt from the end of the test document, filled in, ready to paste into the cloud session.
 ```
