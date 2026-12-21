@@ -41,9 +41,14 @@ def auto_launch_workers():
                     worker_id = worker.get('id')
                     worker_name = worker.get('name', f'Worker {worker_id}')
                     
-                    # Skip remote workers
+                    # Skip remote workers. As in the panel, an explicit type wins;
+                    # only workers saved without one are judged by their host.
+                    worker_type = str(worker.get('type') or '').lower()
+                    if worker_type in ('remote', 'cloud'):
+                        debug_log(f"Skipping {worker_type} worker {worker_name}")
+                        continue
                     host = (normalize_host(worker.get('host', 'localhost')) or 'localhost').lower()
-                    if host not in ['localhost', '127.0.0.1', '', None]:
+                    if worker_type != 'local' and host not in ['localhost', '127.0.0.1', '', None]:
                         debug_log(f"Skipping remote worker {worker_name} (host: {host})")
                         continue
                     
