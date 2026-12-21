@@ -6,6 +6,8 @@ packing, staging, codecs, bridge execution, response decoding and Collector are
 unmodified production code. No normal instance or Runpod client is contacted.
 """
 import asyncio
+
+import comfy_compat
 import copy
 import importlib
 import io as bytes_io
@@ -66,7 +68,10 @@ async def check_native_interrupt_route(ps, nodes):
                 running_owner = successor
             return snapshot, []
 
-        queue = types.SimpleNamespace(get_current_queue=get_current_queue)
+        # interrupt_prompt is the hook newer ComfyUI routes /interrupt through;
+        # older ComfyUI calls nodes.interrupt_processing directly.
+        queue = types.SimpleNamespace(get_current_queue=get_current_queue,
+                                      interrupt_prompt=lambda prompt_id: nodes.interrupt_processing())
         observed = []
         with patch.object(ps, "prompt_queue", queue), patch.object(
             nodes, "interrupt_processing", side_effect=lambda: observed.append(running_owner)
@@ -295,7 +300,7 @@ async def check(base):
                 continue
             queued, item_id = item
             assert len(queued) in (5, 6), "Unsupported core PromptQueue tuple; adapt acceptance worker explicitly"
-            executor = execution.PromptExecutor(ps, cache_args={"ram": 0, "ram_inactive": 0}, asset_manager=asset_manager)
+            executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={"ram": 0, "ram_inactive": 0}, asset_manager=asset_manager))
             await asyncio.to_thread(executor.execute, queued[2], queued[1], queued[3], queued[4])
             status = execution.PromptQueue.ExecutionStatus(
                 status_str="success" if executor.success else "error", completed=executor.success,
@@ -510,7 +515,7 @@ async def check(base):
             graph["audio-collector"]["inputs"]["audio"] = ["source", 1]
         valid = await execution.validate_prompt(job, graph, None)
         assert valid[0] and not valid[3], valid
-        executor = execution.PromptExecutor(ps, cache_args={"ram": 0, "ram_inactive": 0}, asset_manager=asset_manager)
+        executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={"ram": 0, "ram_inactive": 0}, asset_manager=asset_manager))
         await asyncio.to_thread(executor.execute, graph, job, {}, valid[2])
         assert executor.success, executor.status_messages
         assert executor.history_result["outputs"]["assert"]["accepted"] == [seen_sinks[tag]]

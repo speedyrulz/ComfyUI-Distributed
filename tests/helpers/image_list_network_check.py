@@ -5,6 +5,8 @@ Start/End, graph extraction, scheduling, payload codecs and callbacks are produc
 No managed ComfyUI service, user workflow, model, or remote worker is touched.
 """
 import asyncio
+
+import comfy_compat
 from collections import Counter
 import copy
 import importlib
@@ -265,7 +267,7 @@ async def worker_main():
                                   'running': [e[1] for e in running], 'pending': [e[1] for e in pending],
                                   'interrupted': interrupted_ids, 'history': ps.prompt_queue.get_history()})
     async def consume():
-        executor = execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets)
+        executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets))
         while True:
             await wake.wait()
             while (queued := ps.prompt_queue.get(timeout=0)) is not None:
@@ -398,14 +400,17 @@ async def coordinator():
             valid = await execution.validate_prompt('network-acceptance', prompt, None)
             assert valid[0], valid
             assert {'4', '5', '8', '9'} == set(valid[2]), valid
-            executor = execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets)
+            executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets))
             # Exercise production queue preparation; only master enqueue is redirected
             # to this isolated executor, not the managed server's live queue.
             prompt['2']['inputs'].pop('image_list_enabled_worker_ids')
             prompt['2']['inputs'].pop('image_list_master_callback')
             saved_prompt = copy.deepcopy(prompt)
             outer_executions = []
-            async def enqueue(prepared, workflow, client_id, **kwargs):
+            async def enqueue(prompt_obj, workflow, client_id, *, prepared=None, **kwargs):
+                # Orchestration validates the master prompt before dispatching and
+                # passes that result in; queue what it prepared, as production does.
+                prepared = prepared.prompt if prepared is not None else prompt_obj
                 targets = kwargs['partial_execution_targets']
                 planned, planned_targets = execution_plan.prepare_image_list_execution(prepared)
                 assert planned == prepared and targets == planned_targets
@@ -527,7 +532,7 @@ async def coordinator():
                 saved_case = copy.deepcopy(case_prompt)
                 # Keep cold-run exact-once assertions independent of other modes.
                 importlib.import_module(module.__name__ + '.image_list.local_executor')._RETAINED_OUTPUTS = None
-                executor = execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets)
+                executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets))
                 before_sources, before_local, before_models = len(SOURCE_CALLS), len(BRANCH_CALLS), len(MODEL_CALLS)
                 before_utilities, before_events = len(UTILITY_CALLS), len(ITEM_EXECUTIONS)
                 async with aiohttp.ClientSession() as session:
@@ -598,7 +603,7 @@ async def coordinator():
             before_models, before_utilities = len(MODEL_CALLS), len(UTILITY_CALLS)
             before_captures = len(CAPTURED)
             previous_outputs = CAPTURED[-1]
-            executor = execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets)
+            executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets))
             with patch.object(config_mod, 'load_config', return_value=config), \
                  patch.object(orchestration, 'load_config', return_value=config), \
                  patch.object(orchestration, 'queue_prompt_payload', enqueue), \

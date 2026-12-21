@@ -4,6 +4,8 @@ Exercises one native worker executor and separate private master-slot lifetimes,
 including their shared stable Start / fresh End contract.
 """
 import asyncio
+
+import comfy_compat
 import copy
 import importlib
 from pathlib import Path
@@ -84,8 +86,8 @@ def main(core):
 
     async def probe():
         server = types.SimpleNamespace(client_id=None, last_node_id=None, send_sync=lambda *a, **kw: None)
-        executor = execution.PromptExecutor(server, cache_type=execution.CacheType.LRU,
-                                            cache_args={'lru': 64, 'ram': 0, 'ram_inactive': 0})
+        executor = comfy_compat.results(execution.PromptExecutor(server, cache_type=execution.CacheType.LRU,
+                                            cache_args={'lru': 64, 'ram': 0, 'ram_inactive': 0}))
         ta, ca, a = prepare(data)
         prompt['start']['inputs']['image_list_execution_id'] = 'outer-B'
         tb, cb, b = prepare(data)

@@ -4,6 +4,8 @@ No HTTP listener, workers, model downloads or live installation changes.
 The original contracts were captured from 32ac027 using the same core.
 """
 import asyncio
+
+import comfy_compat
 import inspect
 import json
 import os
@@ -29,6 +31,9 @@ import server
 import torch
 
 BASELINE = json.loads((ROOT / 'tests/fixtures/v1_node_contracts.json').read_text())
+import comfy.samplers
+LIVE_COMBO_OPTIONS = {'sampler_name': comfy.samplers.KSampler.SAMPLERS,
+                      'scheduler': comfy.samplers.KSampler.SCHEDULERS}
 
 # Inputs intentionally added after the V1 baseline was captured. They must be
 # optional, appended after the baseline inputs, and keep legacy behaviour as
@@ -222,8 +227,8 @@ async def check_execution(mapping, module, prompt_server, asset_manager):
     scratch = Path(os.environ.get('TMPDIR', Path.home() / '.hermes/cache/scratch'))
     with tempfile.TemporaryDirectory(prefix='v3-preview-', dir=scratch) as temp:
         with patch.object(folder_paths, 'temp_directory', temp):
-            executor = execution.PromptExecutor(
-                prompt_server, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=asset_manager)
+            executor = comfy_compat.results(execution.PromptExecutor(
+                prompt_server, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=asset_manager))
             await asyncio.to_thread(executor.execute, graph, 'v3-graph', {}, valid[2])
             assert executor.success, executor.status_messages
             history = executor.history_result
@@ -250,8 +255,8 @@ async def check_execution(mapping, module, prompt_server, asset_manager):
         return (kwargs['images'][0], None)
     with tempfile.TemporaryDirectory(prefix='v3-sink-', dir=scratch) as temp:
         with patch.object(folder_paths, 'temp_directory', temp), patch.object(collector_runtime, 'run', record_run):
-            executor = execution.PromptExecutor(
-                prompt_server, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=asset_manager)
+            executor = comfy_compat.results(execution.PromptExecutor(
+                prompt_server, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=asset_manager))
             await asyncio.to_thread(executor.execute, sink_graph, 'v3-sink', {}, valid[2])
             assert executor.success, executor.status_messages
             assert len(collected) == 1 and collected[0][0].shape == (4, 8, 8, 3), collected
@@ -345,8 +350,8 @@ async def check_image_list_lazy_executor(mapping, module, prompt_server, asset_m
         with tempfile.TemporaryDirectory(prefix='image-list-lazy-', dir=scratch) as temp:
             with patch.object(folder_paths, 'temp_directory', temp), \
                  patch.object(image_list_nodes, 'run_image_list_job', fake_worker_results):
-                executor = execution.PromptExecutor(
-                    prompt_server, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=asset_manager)
+                executor = comfy_compat.results(execution.PromptExecutor(
+                    prompt_server, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=asset_manager))
                 await asyncio.to_thread(executor.execute, graph, 'image-list-lazy', {}, valid[2])
                 assert executor.success, executor.status_messages
                 assert branch_calls == [], 'master evaluated the lazy per-image branch'
@@ -417,6 +422,10 @@ async def main():
                         assert actual[1].get(key) == value, (node_id, name, key, actual)
             assert list(old_inputs) == list(new_inputs), (node_id, group, 'input order')
             for name, original in old_inputs.items():
+                if name in LIVE_COMBO_OPTIONS:
+                    # The node offers ComfyUI's own sampler/scheduler lists, which
+                    # grow as ComfyUI adds samplers: compare with the live lists.
+                    original = [list(LIVE_COMBO_OPTIONS[name]), *original[1:]]
                 assert normalized_input(original) == normalized_input(new_inputs[name]), (node_id, name, original, new_inputs[name])
         for key in ('output', 'output_name', 'output_is_list', 'is_input_list', 'output_node', 'category', 'display_name'):
             assert old[key] == new[key], (node_id, key, old[key], new[key])
