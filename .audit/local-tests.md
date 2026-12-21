@@ -363,6 +363,8 @@ Skip this test unless the user already runs a **Typed media v1** Runpod endpoint
 - **D8** (finished cloud jobs are no longer cancelled when the run closes) and the malformed `/history` message: unit tests with a real ServerlessManager and a fake provider.
 - **D1 with a slow participant:** proven by the new scheduler tests and a CPU benchmark; T13 checks that the real path is not slower.
 - **Python 3.10 fixes** (serverless runtime, scheduler, media handler, dispatch, image list deadline): the full suite passes on Python 3.10 here, and CI runs it on 3.10.
+- **h265 transfers of one or two images** (libx265 returned a random decode timestamp, so the muxer refused about 1 encode in 20 to 600): the encoders run on the CPU, so the cloud reproduced it, fixed it and checked that every other stream's packets are unchanged. T1 runs the new tests on this PC's PyAV.
+- **Auto-launch and the worker type** (a worker saved as Remote on localhost was launched at start-up): unit tests with a fake worker manager.
 
 ## Results template
 
