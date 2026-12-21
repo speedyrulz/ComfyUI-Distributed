@@ -1,14 +1,20 @@
+import copy
+import inspect
 from contextlib import contextmanager
 
 import torch
 
-from .logging import debug_log
+from .logging import debug_log, log
 from .usdu_utils import resize_region
 
 
 @contextmanager
 def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, latent_crop=False):
-    """Clone model and crop compatible model patches for tile-local sampling."""
+    """Clone model and crop compatible model patches for tile-local sampling.
+
+    The clone gets tile-local copies of the patches; the patch objects shared
+    with the original model (and ComfyUI's cached MODEL output) are never changed.
+    """
     try:
         patched_model = model.clone()
     except Exception:
@@ -16,49 +22,47 @@ def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, late
         yield model
         return
 
-    patches = (
-        patched_model
-        .model_options
-        .get("transformer_options", {})
-        .get("patches", {})
-    )
-    applied_croppers = {}
+    transformer_options = patched_model.model_options.get("transformer_options", {})
+    patches = transformer_options.get("patches", {})
+    tile_patches = {}  # id(shared patch) -> tile copy; one patch can sit in several lists
     for _module, module_patches in patches.items():
         for patch in module_patches:
-            if id(patch) in applied_croppers:
+            if id(patch) in tile_patches:
                 continue
             if type(patch).__name__ not in ("DiffSynthCnetPatch", "ZImageControlPatch"):
                 continue
             try:
-                cropper = ModelPatchCropper(patch).crop(crop_regions, canvas_size, latent_crop)
-                applied_croppers[id(patch)] = cropper
+                tile_patches[id(patch)] = ModelPatchCropper(patch).crop(crop_regions, canvas_size, latent_crop)
             except Exception as exc:
-                debug_log(f"crop_model_cond: patch crop skipped for {type(patch).__name__}: {exc}")
-    try:
-        yield patched_model
-    finally:
-        for cropper in applied_croppers.values():
-            del cropper
+                log(f"Ultimate SD Upscale: could not crop {type(patch).__name__} to the tile, "
+                    f"so this tile uses the whole control image: {exc}")
+    if tile_patches:
+        # New dicts and lists, so nothing the original model shares is modified.
+        patched_model.model_options = {
+            **patched_model.model_options,
+            "transformer_options": {
+                **transformer_options,
+                "patches": {
+                    name: [tile_patches.get(id(p), p) for p in module_patches]
+                    for name, module_patches in patches.items()
+                },
+            },
+        }
+        debug_log(f"crop_model_cond: cropped {len(tile_patches)} model patch(es) for region {crop_regions}")
+    yield patched_model
 
 
 class ModelPatchCropper:
-    """Stateful crop helper that restores model patch tensors on cleanup."""
+    """Builds a tile-local copy of a model patch; the shared patch is left as it is."""
 
     def __init__(self, patch):
         self.patch = patch
-        self.original_state = {
-            "image": patch.image.clone() if isinstance(patch.image, torch.Tensor) else patch.image,
-            "encoded_image": patch.encoded_image.clone() if isinstance(patch.encoded_image, torch.Tensor) else patch.encoded_image,
-            "encoded_image_size": patch.encoded_image_size,
-        }
         self.patch_class = type(patch).__name__
         required_attrs = (
             "image",
             "model_patch",
             "vae",
             "strength",
-            "encoded_image",
-            "encoded_image_size",
         )
         missing = [attr for attr in required_attrs if not hasattr(patch, attr)]
         if missing:
@@ -66,49 +70,61 @@ class ModelPatchCropper:
                 f"{self.patch_class} missing required attrs: {', '.join(missing)}"
             )
 
-    def __del__(self):
-        self.patch.image = self.original_state["image"]
-        self.patch.encoded_image = self.original_state["encoded_image"]
-        self.patch.encoded_image_size = self.original_state["encoded_image_size"]
-
-    def crop(self, crop_regions, canvas_size, latent_crop=True):
+    def crop(self, crop_regions, canvas_size, latent_crop=False):
+        """Return a copy of the patch cropped to ``crop_regions`` (canvas pixel boxes)."""
         patch = self.patch
 
         if not isinstance(crop_regions, list):
             crop_regions = [crop_regions]
 
-        image_size = (patch.image.shape[2], patch.image.shape[1])  # (W,H)
+        reference = patch.image if patch.image is not None else getattr(patch, "inpaint_image", None)
+        if reference is None:
+            raise ValueError("the patch has no control or inpaint image")
+        image_size = (reference.shape[2], reference.shape[1])  # (W,H)
 
-        cropped_images = []
-        for crop_region in crop_regions:
-            resized_crop = resize_region(crop_region, canvas_size, image_size)
-            x1, y1, x2, y2 = resized_crop
-            cropped_image = patch.image[:, y1:y2, x1:x2, :]
-            cropped_images.append(cropped_image)
+        def crop_image(image):
+            if image is None:
+                return None
+            crops = []
+            for crop_region in crop_regions:
+                x1, y1, x2, y2 = resize_region(crop_region, canvas_size, (image.shape[2], image.shape[1]))
+                crops.append(image[:, y1:y2, x1:x2, :])
+            return torch.cat(crops, dim=0)
 
-        concatenated_image = torch.cat(cropped_images, dim=0)
-        patch.image = concatenated_image
-        patch.encoded_image_size = (
-            concatenated_image.shape[1],
-            concatenated_image.shape[2],
-        )
+        def crop_mask(mask):
+            # Masks keep their own resolution; their last two dims are (H, W).
+            if not isinstance(mask, torch.Tensor) or mask.ndim < 2:
+                return mask
+            crops = []
+            for crop_region in crop_regions:
+                x1, y1, x2, y2 = resize_region(crop_region, canvas_size, (mask.shape[-1], mask.shape[-2]))
+                crops.append(mask[..., y1:y2, x1:x2])
+            return torch.cat(crops, dim=0)
 
+        tile_patch = copy.copy(patch)
+        cropped_image = crop_image(patch.image)
         if latent_crop:
+            tile_patch.image = cropped_image
+            tile_patch.encoded_image_size = (cropped_image.shape[1], cropped_image.shape[2])
             downscale_ratio = patch.vae.spacial_compression_encode()
             cropped_latents = []
             for crop_region in crop_regions:
                 resized_crop = resize_region(crop_region, canvas_size, image_size)
                 x1, y1, x2, y2 = tuple(x // downscale_ratio for x in resized_crop)
-                cropped_latent = patch.encoded_image[:, :, y1:y2, x1:x2]
-                cropped_latents.append(cropped_latent)
-            patch.encoded_image = torch.cat(cropped_latents, dim=0)
-        else:
-            patch.__init__(
-                patch.model_patch,
-                patch.vae,
-                concatenated_image,
-                patch.strength,
-                inpaint_image=patch.inpaint_image,
-                mask=patch.mask,
-            )
-        return self
+                cropped_latents.append(patch.encoded_image[:, :, y1:y2, x1:x2])
+            tile_patch.encoded_image = torch.cat(cropped_latents, dim=0)
+            return tile_patch
+
+        # Re-run the patch's own constructor on the copy with the cropped inputs,
+        # passing only what that constructor takes (DiffSynthCnetPatch has no
+        # inpaint_image) and keeping the user's start/end step range.
+        parameters = inspect.signature(type(patch).__init__).parameters
+        kwargs = {}
+        if "inpaint_image" in parameters:
+            kwargs["inpaint_image"] = crop_image(getattr(patch, "inpaint_image", None))
+        if "mask" in parameters:
+            kwargs["mask"] = crop_mask(getattr(patch, "mask", None))
+        if "sigma_range" in parameters and hasattr(patch, "sigma_range"):
+            kwargs["sigma_range"] = patch.sigma_range
+        tile_patch.__init__(patch.model_patch, patch.vae, cropped_image, patch.strength, **kwargs)
+        return tile_patch

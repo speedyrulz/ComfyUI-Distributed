@@ -1,7 +1,8 @@
-import math, torch
+import math
 from PIL import Image
 from ...utils.logging import debug_log, log
-from ...utils.image import tensor_to_pil, pil_to_tensor
+from ...utils.image import tensor_to_pil
+from .static import _canvases_to_tensor, _intermediate_device
 
 
 class SingleGpuModeMixin:
@@ -28,8 +29,7 @@ class SingleGpuModeMixin:
         # Prepare result images list
         result_images = []
         for b in range(batch_size):
-            image_pil = tensor_to_pil(upscaled_image[b:b+1], 0).convert('RGB')
-            result_images.append(image_pil.copy())
+            result_images.append(tensor_to_pil(upscaled_image[b:b+1], 0).convert('RGB'))
 
         # Precompute tile masks once
         tile_masks = []
@@ -59,12 +59,11 @@ class SingleGpuModeMixin:
                 # Resize back to extracted size
                 if tile_pil.size != (ew, eh):
                     tile_pil = tile_pil.resize((ew, eh), Image.LANCZOS)
-                result_images[b] = self.blend_tile(result_images[b], tile_pil, x1, y1, (ew, eh), tile_mask, padding)
+                result_images[b] = self.blend_tile(result_images[b], tile_pil, x1, y1, (ew, eh), tile_mask, padding,
+                                                   in_place=True)
 
-        # Convert back to tensor
-        result_tensors = [pil_to_tensor(img) for img in result_images]
-        result_tensor = torch.cat(result_tensors, dim=0)
-        if upscaled_image.is_cuda:
-            result_tensor = result_tensor.cuda()
+        # Convert back to tensor, on ComfyUI's IMAGE device like upstream USDU's
+        # CPU output (never the whole result on the GPU).
+        result_tensor = _canvases_to_tensor(result_images).to(_intermediate_device())
 
         return (result_tensor,)

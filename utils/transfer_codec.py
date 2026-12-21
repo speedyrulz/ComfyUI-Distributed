@@ -144,25 +144,29 @@ def tensor_batch_to_uint8(images, keep_alpha=False):
     lossless formats reproduce the legacy transfer exactly, but clips first so
     out-of-range values no longer wrap around.
     """
-    arr = images.detach().cpu().float().numpy()
-    if arr.ndim == 3:
-        arr = arr[None, ...]
-    if arr.ndim != 4:
-        raise TransferCodecError(f"Expected IMAGE tensor [B,H,W,C], got shape {tuple(arr.shape)}")
-    channels = arr.shape[-1]
-    if channels == 1:
-        arr = np.repeat(arr, 3, axis=-1)
-    elif channels == 4 and keep_alpha:
-        pass
+    if images.ndim == 3:
+        images = images[None, ...]
+    if images.ndim != 4:
+        raise TransferCodecError(f"Expected IMAGE tensor [B,H,W,C], got shape {tuple(images.shape)}")
+    channels = images.shape[-1]
+    if channels == 1 or (channels == 4 and keep_alpha):
+        keep = channels
     elif channels >= 3:
-        arr = arr[..., :3]
+        keep = 3
     else:
         raise TransferCodecError(f"Unsupported channel count {channels}")
-    # Clip the scaled copy in place: one float temporary instead of two. Never
-    # clip ``arr`` itself, which can share memory with the caller's tensor.
-    scaled = np.multiply(arr, 255.0)
-    np.clip(scaled, 0, 255, out=scaled)
-    return np.ascontiguousarray(scaled.astype(np.uint8))
+    # Quantise frame by frame into one uint8 batch: the float copies (CPU
+    # transfer, float32 cast, scaled values) are one frame each, never the
+    # whole batch. Never clip the CPU frame itself, which can share memory
+    # with the caller's tensor. A single channel broadcasts to RGB on copy.
+    batch, height, width = images.shape[:3]
+    out = np.empty((batch, height, width, 3 if keep == 1 else keep), dtype=np.uint8)
+    for index in range(batch):
+        frame = images[index, ..., :keep].detach().cpu().float().numpy()
+        scaled = np.multiply(frame, 255.0)
+        np.clip(scaled, 0, 255, out=scaled)
+        np.copyto(out[index], scaled, casting="unsafe")
+    return out
 
 
 def uint8_frame_to_tensor_array(frame):

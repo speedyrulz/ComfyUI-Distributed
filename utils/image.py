@@ -15,7 +15,11 @@ def tensor_to_pil(img_tensor, batch_index=0):
     channel becomes a greyscale ("L") image.
     """
     array = img_tensor[batch_index].detach().cpu().float().numpy()
-    array = np.clip(255.0 * array, 0, 255).astype(np.uint8)
+    # One float temporary: scale into a new array (the input may share memory
+    # with the tensor), then clip it in place.
+    scaled = np.multiply(array, 255.0)
+    np.clip(scaled, 0, 255, out=scaled)
+    array = scaled.astype(np.uint8)
     if array.ndim == 3 and array.shape[-1] == 1:
         array = array[..., 0]
     return Image.fromarray(array)

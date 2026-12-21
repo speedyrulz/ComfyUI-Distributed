@@ -55,12 +55,14 @@ def create_tile_mask(image_width: int, image_height: int, x: int, y: int,
 
 
 def blend_tile(base_image: Image.Image, tile_image: Image.Image, x: int, y: int,
-               extracted_size: Tuple[int, int], mask) -> Image.Image:
+               extracted_size: Tuple[int, int], mask, in_place: bool = False) -> Image.Image:
     """Blend a processed tile into ``base_image`` the way Ultimate SD Upscale does.
 
     Only the pixels under both the pasted tile and a non-zero mask can change,
     so the composite runs on that box alone. ``mask`` is a TileMask or a
-    full-canvas "L" image.
+    full-canvas "L" image. With ``in_place`` an RGB ``base_image`` is updated
+    and returned instead of copied (same pixels; callers that replace the
+    canvas with the result skip one full-canvas copy per tile).
     """
     extracted_width, extracted_height = extracted_size
     if tile_image.size != (extracted_width, extracted_height):
@@ -78,14 +80,14 @@ def blend_tile(base_image: Image.Image, tile_image: Image.Image, x: int, y: int,
 
     mask_box = mask_image.getbbox()
     if mask_box is None:
-        return base_image.copy()
+        return base_image if in_place else base_image.copy()
     width, height = base_image.size
     left = max(x, mask_x + mask_box[0], 0)
     top = max(y, mask_y + mask_box[1], 0)
     right = min(x + extracted_width, mask_x + mask_box[2], width)
     bottom = min(y + extracted_height, mask_y + mask_box[3], height)
     if right <= left or bottom <= top:
-        return base_image.copy()
+        return base_image if in_place else base_image.copy()
 
     box = (left, top, right, bottom)
     region = base_image.crop(box).convert("RGBA")
@@ -93,7 +95,7 @@ def blend_tile(base_image: Image.Image, tile_image: Image.Image, x: int, y: int,
     tile_region.putalpha(mask_image.crop((left - mask_x, top - mask_y, right - mask_x, bottom - mask_y)))
     region.alpha_composite(tile_region)
 
-    result = base_image.copy()
+    result = base_image if in_place else base_image.copy()
     result.paste(region.convert("RGB"), box[:2])
     return result
 
