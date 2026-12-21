@@ -183,6 +183,22 @@ def _load_balance_can_wait(prompt_index, workers):
     return not any(worker.get("type") == "serverless" for worker in workers)
 
 
+def _local_queue_remaining():
+    """The master's own queue depth (pending + running), or None when it cannot be read."""
+    try:
+        remaining = prompt_server.prompt_queue.get_tasks_remaining()
+    except Exception:
+        return None
+    if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining >= 0:
+        return remaining
+    return None
+
+
+def _is_prompt_validation_error(exc):
+    """ComfyUI refused the prompt (``PromptValidationError``), as opposed to a transport or code error."""
+    return isinstance(getattr(exc, "validation_error", None), dict)
+
+
 def _is_load_balance_enabled(value):
     if isinstance(value, bool):
         return value
@@ -581,14 +597,18 @@ async def orchestrate_distributed_execution(
         candidate_workers = list(active_workers)
         if not delegate_master:
             # Include master in load balancing only when master participation is enabled.
-            candidate_workers.append(
-                {
-                    "id": "master",
-                    "name": "Master",
-                    "host": master_url,
-                    "type": "local",
-                }
-            )
+            master_candidate = {
+                "id": "master",
+                "name": "Master",
+                "host": master_url,
+                "type": "local",
+            }
+            master_depth = _local_queue_remaining()
+            if master_depth is not None:
+                # Read the master's queue directly: probing it would go out
+                # through master_url (possibly a public tunnel) and back.
+                master_candidate["local_queue_remaining"] = master_depth
+            candidate_workers.append(master_candidate)
 
         async def choose():
             can_wait_now = bool(candidate_workers) and _load_balance_can_wait(prompt_index, active_workers)
@@ -716,6 +736,41 @@ async def orchestrate_distributed_execution(
     master_prompt = _build_master_prompt(
         prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode
     )
+
+    # A participating master collects a worker's result with the collect-only
+    # (delegate) form of the prompt, queued after the worker took the run. If
+    # that form cannot pass validation (it drops the nodes upstream of the
+    # Collector, and with them links such as a loaded upscale model), the
+    # result could never be collected: run the whole prompt on the master.
+    delegate_worker = hold_delegate_for_worker
+    if delegate_worker is None and wait_for_free_participant and not delegate_master and deferred_candidates:
+        delegate_worker = deferred_candidates[0]
+    if delegate_worker is not None:
+        delegate_prompt = master_prompt if hold_delegate_for_worker is not None else _build_master_prompt(
+            prompt_index, [delegate_worker["id"]], job_id_map, master_url, True, workflow_meta
+        )
+        try:
+            await prepare_prompt_payload(
+                delegate_prompt,
+                partial_execution_targets=target_kwargs.get("partial_execution_targets"),
+            )
+        except Exception as exc:
+            if not _is_prompt_validation_error(exc):
+                raise
+            log(
+                "[Distributed] Load balance: this workflow cannot be collected from a worker (its collect-only "
+                f"master prompt fails validation: {exc}); running it on the master instead."
+            )
+            hold_delegate_for_worker = None
+            wait_for_free_participant = False
+            deferred_candidates = []
+            active_workers = []
+            delegate_master = False
+            master_runs_alone = True
+            enabled_ids = []
+            master_prompt = _build_master_prompt(
+                prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode
+            )
 
     # Validate the master prompt before any worker is prepared or dispatched: a
     # master-side error (missing model, bad input) must fail the run here, not

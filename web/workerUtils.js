@@ -111,7 +111,7 @@ export async function handleClearMemory(extension, button) {
         endpoint: ENDPOINTS.CLEAR_MEMORY,
         loadingText: "Clearing…",
         failureSummary: "VRAM not cleared on some workers",
-    }, "VRAM cleared", "Some failed");
+    }, "Clear requested", "Some failed");
 }
 
 export function findNodesByClass(apiPrompt, className) {

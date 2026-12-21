@@ -43,10 +43,23 @@ def _payload_too_large(request):
     return None
 
 
-@server.PromptServer.instance.routes.post("/distributed/heartbeat")
-async def heartbeat_endpoint(request):
+async def _read_json_object(request):
+    """Return ``(data, None)`` for a JSON object body, else ``(None, 400 response)``."""
     try:
         data = await request.json()
+    except Exception as exc:
+        return None, await handle_api_error(request, f"Invalid JSON payload: {exc}", 400)
+    if not isinstance(data, dict):
+        return None, await handle_api_error(request, "Expected a JSON object body", 400)
+    return data, None
+
+
+@server.PromptServer.instance.routes.post("/distributed/heartbeat")
+async def heartbeat_endpoint(request):
+    data, error_response = await _read_json_object(request)
+    if error_response is not None:
+        return error_response
+    try:
         worker_id = data.get('worker_id')
         multi_job_id = data.get('multi_job_id')
 
@@ -213,8 +226,10 @@ async def submit_image_endpoint(request):
 @server.PromptServer.instance.routes.post("/distributed/request_image")
 async def request_image_endpoint(request):
     """Endpoint for workers to request tasks (images in dynamic mode, tiles in static mode)."""
+    data, error_response = await _read_json_object(request)
+    if error_response is not None:
+        return error_response
     try:
-        data = await request.json()
         worker_id = data.get('worker_id')
         multi_job_id = data.get('multi_job_id')
 

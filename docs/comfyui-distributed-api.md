@@ -257,7 +257,7 @@ The panel uses these routes; scripts can call them too. Bodies are JSON.
 - `POST /distributed/launch_worker` and `POST /distributed/stop_worker` — `{"worker_id": "..."}`; local worker processes launched by this master only.
 - `GET /distributed/managed_workers` — local worker processes this master launched.
 - `GET /distributed/local-worker-status` — online, processing and queue count for each enabled local worker.
-- `POST /distributed/clear_memory` — unloads models and frees VRAM on the instance that receives it. **Clear worker VRAM** in the panel calls it on each worker.
+- `POST /distributed/clear_memory` — asks the instance that receives it to unload models and free VRAM, like ComfyUI's own `/free`. It happens as soon as no prompt is running there, so a run in progress is never disturbed. **Clear worker VRAM** in the panel calls it on each worker.
 - `GET /distributed/tunnel/status`, `POST /distributed/tunnel/start`, `POST /distributed/tunnel/stop` — the master's Cloudflare tunnel. Start sets the master's host to the tunnel address; stop puts the previous host back.
 - `POST /distributed/serverless/test` and `POST /distributed/serverless/cancel` — `{"worker_id": "..."}`. Test checks the saved endpoint's health and API key without running inference; cancel requests cancellation of this master's jobs on that endpoint. Status and recovery routes are in [Serverless workers](serverless-workers.md#reconcile-or-acknowledge-recovery).
 - `GET /distributed/queue_status/{job_id}` — `{"exists": ..., "job_id": ...}` for an Ultimate SD Upscale tile job.

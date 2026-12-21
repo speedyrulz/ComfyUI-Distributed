@@ -77,6 +77,11 @@ REQUEUE_RETRY_MAX_SECONDS = 30.0
 WORKER_UNREACHABLE_PROBES = 3
 # How far back the worker's history is searched for an unresolved run.
 HISTORY_LOOKBACK_ITEMS = 200
+# An unresolved run the worker has no trace of is checked every cycle this many
+# times, then with a doubling delay up to the maximum (each check is a /queue
+# and a /history request to the worker).
+ABSENT_FAST_CHECKS = 10
+ABSENT_RECHECK_MAX_SECONDS = 60.0
 # Job ids whose result queues were discarded; a late worker must not recreate them.
 CANCELLED_JOB_MEMORY = 512
 
@@ -85,6 +90,23 @@ MASTER = "master"
 
 def _worker_key(worker):
     return str(worker.get("id"))
+
+
+def _is_definite_rejection(exc):
+    """The worker answered and refused the prompt: sending it there again would fail again.
+
+    A negative websocket acknowledgement, or an HTTP 4xx other than timeout
+    and rate limiting. Connection errors and 5xx answers may pass.
+    """
+    if getattr(exc, "worker_rejected", False):
+        return True
+    status = getattr(exc, "status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+
+
+def _is_validation_error(exc):
+    """A prompt ComfyUI refused to queue (``PromptValidationError``); retrying cannot fix it."""
+    return isinstance(getattr(exc, "validation_error", None), dict)
 
 
 async def probe_worker_queues(workers, probe_concurrency=8, probe_timeout=3.0, known_depths=None):
@@ -99,6 +121,9 @@ async def probe_worker_queues(workers, probe_concurrency=8, probe_timeout=3.0, k
         worker_id = _worker_key(worker)
         if worker_id in known:
             return {"worker": worker, "queue_remaining": known[worker_id]}
+        if isinstance(worker.get("local_queue_remaining"), int):
+            # The master candidate carries its own, locally read depth.
+            return {"worker": worker, "queue_remaining": worker["local_queue_remaining"]}
         return await _probe_worker_queue(worker, semaphore, probe_timeout)
 
     statuses = await asyncio.gather(*[status_for(worker) for worker in workers])
@@ -265,6 +290,10 @@ class PendingRun:
         self.unresolved_item = None
         self.unresolved_since = 0.0
         self.absent_checks = 0
+        self.unresolved_next_check = 0.0
+        # Set when no participant is left that could run this run; the waiting
+        # Collector raises it instead of waiting forever.
+        self.failure = None
         # No master prompt exists for this run yet (sent straight to a worker
         # by a participating master): its collector still has to be queued.
         self.delegate_needed = False
@@ -380,6 +409,7 @@ class LoadBalanceQueue:
         record.unresolved_since = time.monotonic()
         record.missed_probes = 0
         record.absent_checks = 0
+        record.unresolved_next_check = 0.0
         self.mark_worker_busy(_worker_key(worker))
         self._ensure_task()
         self.wake()
@@ -551,6 +581,8 @@ class LoadBalanceQueue:
             record._assign(MASTER)
             debug_log(f"Load balance: master took run {record.prompt_id}")
         while record.assigned is None:
+            if record.failure is not None:
+                raise RuntimeError(record.failure)
             if interrupt_check is not None:
                 interrupt_check()
             self._ensure_task()
@@ -732,6 +764,17 @@ class LoadBalanceQueue:
                 # insertion was refused on purpose, nothing to retry.
                 debug_log(f"Load balance: delegate for run {record.prompt_id} not queued, run was cancelled")
                 return False
+            if _is_validation_error(exc):
+                # The same prompt fails validation every time: retrying would
+                # hold the worker's result in memory forever. Cancel the run;
+                # its result queues are released once the worker is done.
+                log(
+                    f"[Distributed] Load balance: run {record.prompt_id[:8]} cannot be collected on the master: "
+                    f"its collector prompt failed validation ({exc}). The run is cancelled and the result from "
+                    f"{worker.get('name')} ({worker.get('id')}) will be discarded."
+                )
+                self._cancel(record)
+                return False
             record.requeue_failures += 1
             delay = min(REQUEUE_RETRY_MIN_SECONDS * (2 ** (record.requeue_failures - 1)), REQUEUE_RETRY_MAX_SECONDS)
             record.requeue_retry_at = time.monotonic() + delay
@@ -791,6 +834,8 @@ class LoadBalanceQueue:
                 continue
             if now - record.unresolved_since < RECENT_DISPATCH_TTL_SECONDS:
                 continue
+            if now < record.unresolved_next_check:
+                continue
             state = await self._job_state(record, worker)
             if state == "running":
                 self._accept_unresolved(record, "has it queued or running")
@@ -805,8 +850,13 @@ class LoadBalanceQueue:
                         f"{_worker_key(worker)}'s queue/recent history, but it may already have executed. "
                         "Holding it without automatic retry to avoid duplicate execution."
                     )
+                if record.absent_checks >= ABSENT_FAST_CHECKS:
+                    # Still held, but the worker is asked less and less often.
+                    delay = min(ABSENT_RECHECK_MAX_SECONDS, 2.0 ** (record.absent_checks - ABSENT_FAST_CHECKS + 1))
+                    record.unresolved_next_check = now + delay
             else:
                 record.absent_checks = 0
+                record.unresolved_next_check = 0.0
                 record.missed_probes += 1
                 if record.missed_probes in (1, WORKER_UNREACHABLE_PROBES):
                     log(
@@ -859,6 +909,23 @@ class LoadBalanceQueue:
             if await self._requeue(record, record.assigned):
                 debug_log(f"Load balance: run {record.prompt_id} is on the master queue to collect its result")
 
+    def _drop_rejecting_candidate(self, record, worker, exc):
+        """``worker`` refused the run: never offer it there again, and fail it when no one is left."""
+        key = _worker_key(worker)
+        record.candidates = [candidate for candidate in record.candidates if _worker_key(candidate) != key]
+        worker_label = f"{worker.get('name')} ({worker.get('id')})"
+        if record.candidates or record.master_may_run:
+            log(
+                f"[Distributed] Load balance: {worker_label} rejected run {record.prompt_id[:8]} ({exc}); "
+                "it is not offered to that worker again and keeps waiting for another participant."
+            )
+            return
+        record.failure = (
+            f"Load balance: every worker that could run this prompt rejected it; last: {worker_label}: {exc}"
+        )
+        log(f"[Distributed] {record.failure}")
+        record._event.set()
+
     async def _claim(self, record, worker):
         worker_label = f"{worker.get('name')} ({worker.get('id')})"
         try:
@@ -899,7 +966,10 @@ class LoadBalanceQueue:
                 self.mark_unresolved(record, worker, item)
                 return False
             except Exception as exc:
-                log(f"[Distributed] Load balance: dispatch to {worker_label} failed ({exc}); run {record.prompt_id[:8]} keeps waiting")
+                if _is_definite_rejection(exc):
+                    self._drop_rejecting_candidate(record, worker, exc)
+                else:
+                    log(f"[Distributed] Load balance: dispatch to {worker_label} failed ({exc}); run {record.prompt_id[:8]} keeps waiting")
                 if record.cancelled:
                     self._discard(record)
                 elif item is not None:

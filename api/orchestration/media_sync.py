@@ -430,7 +430,19 @@ async def sync_worker_media(worker, prompt_obj, trace_execution_id=None, budget_
     ``budget_seconds`` is the caller's timeout for this whole call. Worker
     checks run first and may use only part of it; files the worker lacks, or
     whose check did not answer in time, are then uploaded.
+
+    Media inputs are rewritten to the worker's paths for every file the
+    worker is known to have, also when the caller's timeout cancels the sync
+    part way: the caller dispatches the prompt either way.
     """
+    worker_media_paths = {}
+    try:
+        await _sync_worker_media(worker, prompt_obj, worker_media_paths, trace_execution_id, budget_seconds)
+    finally:
+        _rewrite_prompt_media_inputs(prompt_obj, worker_media_paths)
+
+
+async def _sync_worker_media(worker, prompt_obj, worker_media_paths, trace_execution_id, budget_seconds):
     media_refs = _find_media_references(prompt_obj)
     if not media_refs:
         return
@@ -441,7 +453,6 @@ async def sync_worker_media(worker, prompt_obj, trace_execution_id=None, budget_
     uploaded = 0
     skipped = 0
     missing = 0
-    worker_media_paths = {}
     to_upload = []
 
     async def _upload(filename, full_path, checked_hash, mime_type, file_bytes=None):
@@ -548,8 +559,6 @@ async def sync_worker_media(worker, prompt_obj, trace_execution_id=None, budget_
 
     for filename, full_path, checked_hash, mime_type in to_upload:
         await _upload(filename, full_path, checked_hash, mime_type)
-
-    _rewrite_prompt_media_inputs(prompt_obj, worker_media_paths)
 
     summary = (
         f"Media sync for worker {worker.get('id')}: "
