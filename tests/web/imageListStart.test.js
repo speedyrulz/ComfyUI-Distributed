@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(new URL("../imageListStart.js", import.meta.url), "utf8")
+const source = readFileSync(new URL("../../web/imageListStart.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "");
 
 // Minimal LiteGraph-like graph: enough link bookkeeping to exercise output

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { STATUS_COLORS, TIMEOUTS } from "../constants.js";
-import { createStateManager } from "../stateManager.js";
-import { checkMasterStatus, launchWorker, stopWorker, viewWorkerLog } from "../workerLifecycle.js";
-import { applyProbeResultToWorkerDot, handleClearMemory, handleInterruptWorkers } from "../workerUtils.js";
+import { STATUS_COLORS, TIMEOUTS } from "../../web/constants.js";
+import { createStateManager } from "../../web/stateManager.js";
+import { checkMasterStatus, launchWorker, stopWorker, viewWorkerLog } from "../../web/workerLifecycle.js";
+import { applyProbeResultToWorkerDot, handleClearMemory, handleInterruptWorkers } from "../../web/workerUtils.js";
 import { installFakeDom } from "./fakeDom.js";
 
 function actionButton(text) {

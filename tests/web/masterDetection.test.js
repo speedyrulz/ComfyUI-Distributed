@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { detectMasterIP } from "../masterDetection.js";
+import { detectMasterIP } from "../../web/masterDetection.js";
 
 describe("automatic local worker ports", () => {
     let originalWindow;

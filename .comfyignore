@@ -1,6 +1,5 @@
 # Keep both test suites in Git, not in the installed custom node.
 /tests/
-/web/tests/
 /conftest.py
 
 # Development tooling, CI and audit notes; a registry install does not need them.

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { checkAllWorkerStatuses, installVisibilityPolling } from "../workerLifecycle.js";
+import { checkAllWorkerStatuses, installVisibilityPolling } from "../../web/workerLifecycle.js";
 
 describe("status polling across a short hidden period", () => {
     let originalDocument;

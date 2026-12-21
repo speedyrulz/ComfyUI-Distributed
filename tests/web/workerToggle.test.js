@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../scripts/app.js", () => ({ app: { registerExtension: vi.fn() } }));
 vi.mock("../../scripts/api.js", () => ({ api: { clientId: "test-client", queuePrompt: vi.fn() } }));
 
-import { DistributedExtension } from "../main.js";
+import { DistributedExtension } from "../../web/main.js";
 
 function makeExtension(worker, updateWorker) {
     return {

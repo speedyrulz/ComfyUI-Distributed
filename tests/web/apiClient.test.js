@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createApiClient } from "../apiClient.js";
+import { createApiClient } from "../../web/apiClient.js";
 
 describe("apiClient probeWorker", () => {
     let originalFetch;

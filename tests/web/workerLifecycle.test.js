@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getWorkerUrl, stopWorker } from "../workerLifecycle.js";
+import { getWorkerUrl, stopWorker } from "../../web/workerLifecycle.js";
 
 
 describe("workerLifecycle URL wiring", () => {

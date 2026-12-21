@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PULSE_ANIMATION_CSS } from "../constants.js";
+import { PULSE_ANIMATION_CSS } from "../../web/constants.js";
 
 describe("worker settings layout", () => {
     it("lets expanded forms grow instead of clipping the final controls", () => {

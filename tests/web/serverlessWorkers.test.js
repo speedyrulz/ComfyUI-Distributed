@@ -2,13 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../scripts/api.js", () => ({ api: { clientId: "test-client" } }));
 
-import { createApiClient } from "../apiClient.js";
-import { createWorkerSettingsForm } from "../ui/settingsForm.js";
-import { DistributedUI } from "../ui.js";
-import { checkWorkerStatus, formatServerlessStatus, getWorkerUrl, launchWorker, stopWorker, viewWorkerLog } from "../workerLifecycle.js";
-import { handleClearMemory, handleInterruptWorkers } from "../workerUtils.js";
-import { cancelWorkerSettings, isRemoteWorker, normalizeRunpodEndpointId, saveWorkerSettings, testServerlessWorker } from "../workerSettings.js";
-import { performPreflightCheck } from "../executionUtils.js";
+import { createApiClient } from "../../web/apiClient.js";
+import { createWorkerSettingsForm } from "../../web/ui/settingsForm.js";
+import { DistributedUI } from "../../web/ui.js";
+import { checkWorkerStatus, formatServerlessStatus, getWorkerUrl, launchWorker, stopWorker, viewWorkerLog } from "../../web/workerLifecycle.js";
+import { handleClearMemory, handleInterruptWorkers } from "../../web/workerUtils.js";
+import { cancelWorkerSettings, isRemoteWorker, normalizeRunpodEndpointId, saveWorkerSettings, testServerlessWorker } from "../../web/workerSettings.js";
+import { performPreflightCheck } from "../../web/executionUtils.js";
 
 function createDocumentMock() {
     const elements = new Map();

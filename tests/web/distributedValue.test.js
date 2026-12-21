@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 // Evaluate this repository's browser entrypoint without needing a ComfyUI server.
 // The real-renderer acceptance additionally checks the input rows in Chromium.
-const source = readFileSync(new URL("../distributedValue.js", import.meta.url), "utf8")
+const source = readFileSync(new URL("../../web/distributedValue.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "");
 
 function setup({ connected = false, targetType = "STRING" } = {}) {

@@ -12,13 +12,13 @@ const { app, api } = vi.hoisted(() => ({
 vi.mock("../../scripts/app.js", () => ({ app }));
 vi.mock("../../scripts/api.js", () => ({ api }));
 
-import { PULSE_ANIMATION_CSS, STATUS_COLORS } from "../constants.js";
-import { DistributedExtension } from "../main.js";
-import { renderSettingsSection } from "../sidebar/settingsSection.js";
-import { renderSidebarContent } from "../sidebarRenderer.js";
+import { PULSE_ANIMATION_CSS, STATUS_COLORS } from "../../web/constants.js";
+import { DistributedExtension } from "../../web/main.js";
+import { renderSettingsSection } from "../../web/sidebar/settingsSection.js";
+import { renderSidebarContent } from "../../web/sidebarRenderer.js";
 import { installFakeDom } from "./fakeDom.js";
 
-const css = readFileSync(new URL("../distributed.css", import.meta.url), "utf8");
+const css = readFileSync(new URL("../../web/distributed.css", import.meta.url), "utf8");
 const flush = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function serverConfig() {

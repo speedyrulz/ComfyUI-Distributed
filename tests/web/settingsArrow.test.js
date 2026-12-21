@@ -17,7 +17,7 @@ describe("settings arrow", () => {
             },
         };
         try {
-            const { DistributedUI } = await import("../ui.js");
+            const { DistributedUI } = await import("../../web/ui.js");
             const ui = new DistributedUI();
             const extension = { state: { isWorkerExpanded: (id) => id === "w1" } };
             const expanded = ui.createSettingsToggleHelper("w1", extension);

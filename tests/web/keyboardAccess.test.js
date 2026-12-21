@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { makeKeyboardActivatable } from "../ui/buttonHelpers.js";
+import { makeKeyboardActivatable } from "../../web/ui/buttonHelpers.js";
 
 function fakeElement() {
     const listeners = {};
@@ -62,7 +62,7 @@ describe("worker enable checkbox", () => {
             }),
         };
         try {
-            const { DistributedUI } = await import("../ui.js");
+            const { DistributedUI } = await import("../../web/ui.js");
             const ui = new DistributedUI();
             const extension = { updateWorkerEnabled: vi.fn() };
             const column = ui.createCheckboxOrIconColumn(

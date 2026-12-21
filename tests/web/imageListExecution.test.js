@@ -3,14 +3,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // importing a module that exists only as a mock.
 const { api } = vi.hoisted(() => ({ api: { clientId: 'test-client' } }));
 vi.mock('../../scripts/api.js', () => ({ api }));
-vi.mock('../workerLifecycle.js', () => ({
+vi.mock('../../web/workerLifecycle.js', () => ({
     checkAllWorkerStatuses: vi.fn(), getWorkerUrl: () => 'http://worker.invalid',
 }));
-vi.mock('../workerUtils.js', () => ({
+vi.mock('../../web/workerUtils.js', () => ({
     applyProbeResultToWorkerDot: vi.fn(),
     findNodesByClass: (prompt, cls) => Object.values(prompt).filter(node => node.class_type === cls),
 }));
-import { setupInterceptor } from '../executionUtils.js';
+import { setupInterceptor } from '../../web/executionUtils.js';
 
 const prompt = { output: { '1': { class_type: 'DistributedImageListStart', inputs: {} } } };
 function extension(workers, online = true) {

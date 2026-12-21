@@ -6,7 +6,7 @@ import {
     getMasterUrl,
     normalizeWorkerUrl,
     parseHostInput,
-} from "../urlUtils.js";
+} from "../../web/urlUtils.js";
 
 
 // ---------------------------------------------------------------------------

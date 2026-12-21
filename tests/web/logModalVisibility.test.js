@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { TIMEOUTS } from "../constants.js";
-import { createLogModal } from "../ui/logModal.js";
+import { TIMEOUTS } from "../../web/constants.js";
+import { createLogModal } from "../../web/ui/logModal.js";
 
 function fakeElement(tagName) {
     const listeners = {};

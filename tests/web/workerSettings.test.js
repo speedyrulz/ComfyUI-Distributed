@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { addNewWorker, deleteWorker, isRemoteWorker } from "../workerSettings.js";
+import { addNewWorker, deleteWorker, isRemoteWorker } from "../../web/workerSettings.js";
 
 
 describe("workerSettings remote classification", () => {

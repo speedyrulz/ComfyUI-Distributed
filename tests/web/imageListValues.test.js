@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(new URL("../imageListValues.js", import.meta.url), "utf8")
+const source = readFileSync(new URL("../../web/imageListValues.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "");
 const PIPE = "DISTRIBUTED_IMAGE_LIST_VALUES";
 
