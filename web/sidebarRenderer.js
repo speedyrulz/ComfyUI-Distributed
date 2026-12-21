@@ -31,18 +31,68 @@ export function updateWorkerCard(extension, workerId, newStatus = {}) {
         return true;
     }
 
+    // These words show next to the dot, so keep them short.
     if (isLaunching && !newStatus.online) {
-        extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, "Launching...", true);
+        extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, "Launching…", true);
     } else if (newStatus.online && newStatus.processing) {
         const queue = newStatus.queueCount || 0;
-        extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, `Online - Processing (${queue} in queue)`, false);
+        extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, `Busy (${queue} queued)`, false);
     } else if (newStatus.online) {
-        extension.ui.updateStatusDot(workerId, STATUS_COLORS.ONLINE_GREEN, "Online - Idle", false);
+        extension.ui.updateStatusDot(workerId, STATUS_COLORS.ONLINE_GREEN, "Online", false);
     } else if (worker.enabled) {
-        extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Offline - Cannot connect", false);
+        extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Offline", false);
     }
 
     updateWorkerControls(extension, workerId);
+    return true;
+}
+
+// The id of the focused control inside `root`, so focus can return to it after a
+// redraw. A control without an id comes back to its card's settings row.
+function focusedControlId(root) {
+    const active = document.activeElement;
+    if (!active || active === root || !root?.contains?.(active)) {
+        return null;
+    }
+    if (active.id) {
+        return active.id;
+    }
+    return active.closest?.(".dist-card")?.querySelector?.("[aria-expanded]")?.id || null;
+}
+
+function restoreFocus(id) {
+    if (id) {
+        document.getElementById(id)?.focus?.();
+    }
+}
+
+/**
+ * Redraw single cards in place after a change that affects only them (a worker
+ * switched on or off, master participation). Unlike a full render this keeps
+ * open sections, text typed into other forms and keyboard focus, and reloads
+ * nothing. Returns false when a card is not on screen.
+ */
+export function refreshEntityCards(extension, { workerId = null, master = false } = {}) {
+    const replacements = [];
+    if (workerId !== null) {
+        const worker = extension.config?.workers?.find((w) => w.id === workerId);
+        const card = document.querySelector(`[data-worker-id="${workerId}"]`);
+        if (!worker || !card) return false;
+        replacements.push([card, () => extension.ui.renderEntityCard("worker", worker, extension)]);
+    }
+    if (master) {
+        const card = document.getElementById("master-status")?.closest?.(".dist-card");
+        if (!card) return false;
+        replacements.push([card, () => extension.ui.renderEntityCard("master", extension.config?.master, extension)]);
+    }
+    for (const [card, render] of replacements) {
+        const focusId = focusedControlId(card);
+        card.replaceWith(render());
+        restoreFocus(focusId);
+    }
+    if (workerId !== null) {
+        updateWorkerControls(extension, workerId);
+    }
     return true;
 }
 
@@ -62,6 +112,8 @@ export async function renderSidebarContent(extension, el) {
     try {
         // Store reference to the panel element
         extension.panelElement = el;
+        el.classList?.add("distributed-panel");
+        const focusId = focusedControlId(el);
         // Show loading indicator
         el.innerHTML = '';
         const loadingDiv = document.createElement("div");
@@ -114,8 +166,18 @@ export async function renderSidebarContent(extension, el) {
         container.style.cssText = "padding: 15px; display: flex; flex-direction: column; height: calc(100% - 32px);";
         // Detect master info on panel open (in case CUDA info wasn't available at startup)
         extension.log(`Panel opened. CUDA device count: ${extension.cudaDeviceCount}, Workers: ${extension.config?.workers?.length || 0}`, "debug");
-        if (!extension.cudaDeviceCount) {
+        // Read the master's network details once; they do not change while it runs.
+        if (!extension.networkInfoLoaded) {
             await extension.detectMasterIP();
+        }
+        if (extension.configLoadError) {
+            // The last loaded list is still shown and used; say so and what to do.
+            const alert = document.createElement("div");
+            alert.setAttribute("role", "alert");
+            alert.className = "dist-panel-alert";
+            alert.textContent = `Could not load the worker list: ${extension.configLoadError}. `
+                + "Showing the last list that loaded. Check that ComfyUI is running, then close and reopen this panel.";
+            container.appendChild(alert);
         }
         // Now render with guaranteed up-to-date config
         // Master Node Section
@@ -125,6 +187,10 @@ export async function renderSidebarContent(extension, el) {
         container.appendChild(renderActionsSection(extension));
         container.appendChild(renderSettingsSection(extension));
         el.appendChild(container);
+        // Cards are drawn before they are on the page, where their buttons cannot
+        // be looked up; set each worker's Launch/Stop/Log buttons now.
+        (extension.config?.workers || []).forEach((worker) => updateWorkerControls(extension, worker.id));
+        restoreFocus(focusId);
         extension._applyThemeToneClass?.();
         // Start checking worker statuses immediately in parallel
         setTimeout(() => checkAllWorkerStatuses(extension), 0);

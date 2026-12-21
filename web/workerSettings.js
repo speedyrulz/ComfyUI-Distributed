@@ -33,6 +33,14 @@ export function isRemoteWorker(extension, worker) {
     return !(localHosts.has(host) || host === currentHost);
 }
 
+/** The worker type the settings form shows for a saved worker. */
+export function savedWorkerType(extension, worker) {
+    if (worker.type === "serverless" || worker.type === "cloud") {
+        return worker.type;
+    }
+    return isRemoteWorker(extension, worker) ? "remote" : "local";
+}
+
 export function isCloudWorker(extension, worker) {
     return worker.type === "cloud";
 }
@@ -397,6 +405,13 @@ export function cancelWorkerSettings(extension, workerId) {
         if (remoteCheckbox) {
             remoteCheckbox.checked = isRemoteWorker(extension, worker);
         }
+
+        // Put the saved type back and show its fields, without type defaults.
+        const typeSelect = document.getElementById(`worker-type-${workerId}`);
+        if (typeSelect) {
+            typeSelect.value = savedWorkerType(extension, worker);
+            typeSelect.onchange?.({ target: typeSelect, resetting: true });
+        }
     }
 }
 
@@ -406,8 +421,17 @@ export async function deleteWorker(extension, workerId) {
         return;
     }
 
-    // Confirm deletion
-    if (!confirm(`Are you sure you want to delete worker "${worker.name}"?`)) {
+    // Confirm deletion, saying plainly what it does and does not do.
+    const lines = [`Delete worker "${worker.name}"?`];
+    const workerState = extension.state?.getWorker?.(workerId) || {};
+    if (worker.type !== "serverless" && !isRemoteWorker(extension, worker)
+        && (workerState.managed || workerState.status?.online)) {
+        lines.push(`${worker.name} is running and keeps running after it is deleted. Stop it first if you no longer need it.`);
+    }
+    if (worker.type === "serverless" && worker.api_key_configured) {
+        lines.push("Its saved Runpod API key is deleted too.");
+    }
+    if (!confirm(lines.join("\n\n"))) {
         return;
     }
 
@@ -443,6 +467,19 @@ export async function deleteWorker(extension, workerId) {
 }
 
 export async function addNewWorker(extension) {
+    // One worker per press: ignore presses while the last add is being saved.
+    if (extension._addingWorker) {
+        return;
+    }
+    extension._addingWorker = true;
+    try {
+        await addWorker(extension);
+    } finally {
+        extension._addingWorker = false;
+    }
+}
+
+async function addWorker(extension) {
     const toInt = (value) => {
         const parsed = Number.parseInt(value, 10);
         return Number.isFinite(parsed) ? parsed : null;
@@ -537,6 +574,11 @@ export async function addNewWorker(extension) {
             renderSidebarContent(extension, extension.panelElement);
         }
     } catch (error) {
+        // It was not saved, so it must not stay in the list or receive work.
+        const index = extension.config.workers.indexOf(newWorker);
+        if (index !== -1) {
+            extension.config.workers.splice(index, 1);
+        }
         extension.app.extensionManager.toast.add({
             severity: "error",
             summary: "Worker not added",

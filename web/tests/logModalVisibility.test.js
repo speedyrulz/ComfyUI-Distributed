@@ -64,3 +64,62 @@ describe("log modal polling", () => {
         expect(fetchLog).toHaveBeenCalledTimes(2);
     });
 });
+
+describe("log modal keyboard use", () => {
+    let originalDocument;
+    let docListeners;
+    let created;
+
+    beforeEach(() => {
+        originalDocument = globalThis.document;
+        docListeners = {};
+        created = [];
+        globalThis.document = {
+            hidden: false,
+            activeElement: null,
+            createElement(tagName) {
+                const element = fakeElement(tagName);
+                element.focus = () => { globalThis.document.activeElement = element; };
+                created.push(element);
+                return element;
+            },
+            addEventListener(type, handler) { (docListeners[type] ||= new Set()).add(handler); },
+            removeEventListener(type, handler) { docListeners[type]?.delete(handler); },
+        };
+        globalThis.requestAnimationFrame = () => 0;
+    });
+
+    afterEach(() => {
+        globalThis.document = originalDocument;
+    });
+
+    const press = (key, shiftKey = false) => {
+        const event = { key, shiftKey, preventDefault: vi.fn() };
+        docListeners.keydown.forEach((handler) => handler(event));
+        return event;
+    };
+
+    it("keeps Tab inside the dialog and lets you scroll the log with the keyboard", () => {
+        const modal = createLogModal();
+        modal.mount(fakeElement("div"), { workerName: "GPU 1", logData: { content: "" }, fetchLog: vi.fn() });
+        const byClass = (name) => created.find((element) => element.className?.includes(name));
+        const refresh = byClass("log-modal__refresh-input");
+        const close = byClass("log-modal__close");
+        const body = byClass("log-modal__body");
+
+        expect(body.tabIndex).toBe(0);
+        expect(document.activeElement).toBe(close);
+        expect(press("Tab").preventDefault).not.toHaveBeenCalled();   // close -> log body, the browser's own move
+        document.activeElement = body;
+        const wrap = press("Tab");
+        expect(wrap.preventDefault).toHaveBeenCalled();
+        expect(document.activeElement).toBe(refresh);
+        const back = press("Tab", true);
+        expect(back.preventDefault).toHaveBeenCalled();
+        expect(document.activeElement).toBe(body);
+        document.activeElement = { tagName: "BODY" };                   // focus escaped to the page
+        press("Tab");
+        expect(document.activeElement).toBe(refresh);
+        modal.unmount();
+    });
+});

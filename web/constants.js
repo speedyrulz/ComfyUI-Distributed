@@ -86,7 +86,7 @@ export const PULSE_ANIMATION_CSS = `
         transition: filter 0.2s ease;
     }
     .distributed-button:disabled {
-        opacity: 0.6;
+        opacity: 0.45;
         cursor: not-allowed;
     }
     
@@ -97,16 +97,20 @@ export const PULSE_ANIMATION_CSS = `
     
     
     /* Expanded settings panel */
+    /* Closed forms are also hidden from Tab (visibility), after the closing animation. */
     .worker-settings {
         max-height: 0;
         overflow: hidden;
         opacity: 0;
-        transition: max-height 0.3s ease, opacity 0.3s ease, padding 0.3s ease, margin 0.3s ease;
+        visibility: hidden;
+        transition: max-height 0.3s ease, opacity 0.3s ease, padding 0.3s ease, margin 0.3s ease, visibility 0s linear 0.3s;
     }
     .worker-settings.expanded {
         /* Let long forms and wrapped labels fit; the sidebar owns scrolling. */
         max-height: none;
         opacity: 1;
+        visibility: visible;
+        transition-delay: 0s;
         padding: 12px;
         margin-top: 8px;
         margin-bottom: 8px;

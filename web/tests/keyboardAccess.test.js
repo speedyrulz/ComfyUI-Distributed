@@ -13,6 +13,7 @@ function fakeElement() {
             listeners.keydown.forEach((handler) => handler(event));
             return event;
         },
+        pressEvent(event) { listeners.keydown.forEach((handler) => handler(event)); },
         click: vi.fn(),
     };
 }
@@ -31,6 +32,15 @@ describe("makeKeyboardActivatable", () => {
         element.press("Enter");
         expect(element.click).toHaveBeenCalledTimes(2);
         expect(space.preventDefault).toHaveBeenCalled();
+    });
+
+    it("ignores a held key, so holding Enter on Add worker adds one worker", () => {
+        const element = makeKeyboardActivatable(fakeElement());
+        element.press("Enter");
+        const repeat = { key: "Enter", target: element, repeat: true, preventDefault: vi.fn() };
+        element.pressEvent(repeat);
+        expect(element.click).toHaveBeenCalledTimes(1);
+        expect(repeat.preventDefault).toHaveBeenCalled();
     });
 
     it("leaves other keys and keys on inner controls alone", () => {

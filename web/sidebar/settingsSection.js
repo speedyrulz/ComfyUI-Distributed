@@ -16,6 +16,7 @@ export function renderSettingsSection(extension) {
 
     const workerSettingsToggle = document.createElement("span");
     workerSettingsToggle.textContent = "▶";
+    workerSettingsToggle.setAttribute("aria-hidden", "true");
     workerSettingsToggle.style.cssText =
         "font-size: 12px; color: var(--dist-settings-arrow, #888); transition: all 0.2s ease;";
 
@@ -34,31 +35,44 @@ export function renderSettingsSection(extension) {
     settingsSeparator.style.cssText = "border-bottom: 1px solid var(--dist-divider, #444); margin: 0;";
 
     const settingsContent = document.createElement("div");
+    settingsContent.id = "distributed-settings-content";
+    // Hidden while closed, so Tab skips the controls you cannot see.
     settingsContent.style.cssText =
-        "max-height: 0; overflow: hidden; opacity: 0; transition: max-height 0.3s ease, opacity 0.3s ease;";
+        "max-height: 0; overflow: hidden; opacity: 0; visibility: hidden; transition: max-height 0.3s ease, opacity 0.3s ease, visibility 0s linear 0.3s;";
 
     const settingsDiv = document.createElement("div");
     settingsDiv.style.cssText =
         "display: grid; grid-template-columns: 1fr auto; row-gap: 10px; column-gap: 10px; padding-top: 10px; align-items: center;";
 
-    let settingsExpanded = false;
+    // Remembered on the extension, so the section stays open when the panel is redrawn.
+    let settingsExpanded = Boolean(extension.settingsSectionExpanded);
+    settingsToggleArea.id = "distributed-settings-toggle";
     makeKeyboardActivatable(settingsToggleArea);
-    settingsToggleArea.setAttribute("aria-expanded", "false");
-    settingsToggleArea.onclick = () => {
-        settingsExpanded = !settingsExpanded;
+    settingsToggleArea.setAttribute("aria-controls", settingsContent.id);
+    const showExpanded = () => {
         settingsToggleArea.setAttribute("aria-expanded", String(settingsExpanded));
         if (settingsExpanded) {
-            settingsContent.style.maxHeight = "200px";
+            settingsContent.style.maxHeight = "400px";
             settingsContent.style.opacity = "1";
+            settingsContent.style.visibility = "visible";
+            settingsContent.style.transitionDelay = "0s";
             workerSettingsToggle.style.transform = "rotate(90deg)";
             settingsSeparator.style.display = "none";
         } else {
             settingsContent.style.maxHeight = "0";
             settingsContent.style.opacity = "0";
+            settingsContent.style.visibility = "hidden";
+            settingsContent.style.transitionDelay = "0s, 0s, 0.3s";
             workerSettingsToggle.style.transform = "rotate(0deg)";
             settingsSeparator.style.display = "block";
         }
     };
+    settingsToggleArea.onclick = () => {
+        settingsExpanded = !settingsExpanded;
+        extension.settingsSectionExpanded = settingsExpanded;
+        showExpanded();
+    };
+    showExpanded();
 
     const generalLabel = document.createElement("div");
     generalLabel.textContent = "General";

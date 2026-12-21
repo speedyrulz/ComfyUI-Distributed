@@ -198,6 +198,44 @@ describe("Runpod serverless worker panel", () => {
         expect(extension.api.updateWorker).not.toHaveBeenCalled();
     });
 
+    it("puts the saved worker type back on Cancel without applying type defaults", () => {
+        const worker = { id: "typed", name: "GPU 1", type: "local", port: 8189, cuda_device: 1 };
+        const extension = makeSaveExtension(worker);
+        createWorkerSettingsForm(createFormUi(), extension, worker);
+        const type = elements.get("worker-type-typed");
+        type.value = "cloud";
+        type.dispatchEvent();
+        expect(elements.get("port-typed").value).toBe("443");
+
+        cancelWorkerSettings(extension, worker.id);
+
+        expect(type.value).toBe("local");
+        expect(String(elements.get("port-typed").value)).toBe("8189");   // a real input turns it into text
+        expect(elements.get("host-group-typed").style.display).toBe("none");
+        expect(elements.get("cuda-group-typed").style.display).toBe("flex");
+    });
+
+    it("saves once when Save is pressed twice and labels the key field in sentence case", async () => {
+        const worker = { id: "twice", name: "Runpod", type: "serverless", endpoint_id: "ep_123", enabled: false };
+        let finish;
+        const extension = makeSaveExtension(worker, vi.fn(() => new Promise((resolve) => { finish = resolve; })));
+        const ui = createFormUi();
+        const labels = [];
+        const createFormGroup = ui.createFormGroup;
+        ui.createFormGroup = (label, ...rest) => { labels.push(label); return createFormGroup(label, ...rest); };
+        const form = createWorkerSettingsForm(ui, extension, worker);
+        expect(labels).toContain("Runpod API key (write-only):");
+        const saveButton = form.children.at(-1).children.find((button) => button.textContent === "Save");
+        const first = saveButton.onclick();
+        expect(saveButton.disabled).toBe(true);
+        const second = saveButton.onclick();
+        finish({});
+        await Promise.all([first, second]);
+        expect(extension.api.updateWorker).toHaveBeenCalledTimes(1);
+        expect(saveButton.disabled).toBe(false);
+        expect(saveButton.textContent).toBe("Save");
+    });
+
     it("keeps the saved profile after a busy-guard error and rejects invalid selections", async () => {
         const worker = { id: "busy", name: "Runpod", type: "serverless", endpoint_id: "ep_123", media_profile: "comfy-media-v1" };
         const extension = makeSaveExtension(worker, vi.fn().mockRejectedValue(new Error("Finish or reconcile unresolved serverless jobs")));

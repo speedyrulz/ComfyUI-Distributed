@@ -85,7 +85,10 @@ describe("status polling in hidden tabs", () => {
         setHidden(false);
         await vi.advanceTimersByTimeAsync(0);
         expect(extension.api.probeWorker).toHaveBeenCalledTimes(2);
-        await vi.advanceTimersByTimeAsync(5000);
+        // ...and then the loop goes back to its normal pace.
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(extension.api.probeWorker).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(2000);
         expect(extension.api.probeWorker).toHaveBeenCalledTimes(3);
     });
 
@@ -96,6 +99,35 @@ describe("status polling in hidden tabs", () => {
         setHidden(false); // visibilitychange without a hidden period in between
         await vi.advanceTimersByTimeAsync(0);
         expect(extension.api.probeWorker).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps one polling loop when renders and runs also ask for a check", async () => {
+        const extension = makeExtension();
+        await checkAllWorkerStatuses(extension);
+        // A re-render, a queued run and an interrupt each call this while the
+        // next check is already scheduled; none of them may start a second loop.
+        for (let i = 0; i < 4; i++) {
+            await vi.advanceTimersByTimeAsync(1000);
+            await checkAllWorkerStatuses(extension);
+        }
+        extension.api.probeWorker.mockClear();
+        await vi.advanceTimersByTimeAsync(60000);
+        expect(extension.api.probeWorker).toHaveBeenCalledTimes(12);
+    });
+
+    it("runs a check asked for during a running one right after it, not 5 s later", async () => {
+        const extension = makeExtension();
+        extension.api.probeWorker = vi.fn(() => new Promise((resolve) => setTimeout(() => resolve({ ok: true, queueRemaining: 0 }), 50)));
+        const first = checkAllWorkerStatuses(extension);   // panel opening: cards not drawn yet
+        await checkAllWorkerStatuses(extension);           // the render asks again
+        await vi.advanceTimersByTimeAsync(100);
+        await first;
+        expect(extension.api.probeWorker).toHaveBeenCalledTimes(2);
+        // ...and then the loop goes back to its normal pace.
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(extension.api.probeWorker).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(extension.api.probeWorker).toHaveBeenCalledTimes(3);
     });
 
     it("stops listening after the disposer runs and ignores a closed panel", async () => {

@@ -4,7 +4,7 @@ import { DistributedUI } from './ui.js';
 
 import { createStateManager } from './stateManager.js';
 import { createApiClient } from './apiClient.js';
-import { renderSidebarContent, updateWorkerCard } from './sidebarRenderer.js';
+import { refreshEntityCards, renderSidebarContent, updateWorkerCard } from './sidebarRenderer.js';
 import { handleInterruptWorkers, handleClearMemory } from './workerUtils.js';
 import { setupInterceptor } from './executionUtils.js';
 import { PULSE_ANIMATION_CSS, TIMEOUTS, STATUS_COLORS } from './constants.js';
@@ -136,7 +136,7 @@ export class DistributedExtension {
 
         await this._updateSetting('master_delegate_only', delegateOnly);
 
-        if (this.panelElement) {
+        if (this.panelElement && !refreshEntityCards(this, { master: true })) {
             renderSidebarContent(this, this.panelElement);
         }
     }
@@ -144,6 +144,7 @@ export class DistributedExtension {
     async loadConfig() {
         try {
             this.config = await this.api.getConfig();
+            this.configLoadError = null;
             this.log("Loaded config: " + JSON.stringify(this.config), "debug");
             
             // Ensure default flag values
@@ -166,7 +167,12 @@ export class DistributedExtension {
             this._emitWorkersChanged();
         } catch (error) {
             this.log("Failed to load config: " + error.message, "error");
-            this.config = { workers: [], settings: { has_auto_populated_workers: false } };
+            // Keep the last loaded config: an empty worker list would hide every
+            // worker and quietly send the next run to the master alone.
+            this.configLoadError = error.message || String(error);
+            if (!this.config) {
+                this.config = { workers: [], settings: { has_auto_populated_workers: false } };
+            }
         }
     }
 
@@ -216,14 +222,7 @@ export class DistributedExtension {
             // Immediately update status dot based on enabled state
             const statusDot = document.getElementById(`status-${workerId}`);
             if (statusDot) {
-                if (enabled) {
-                    // Enabled: Start with checking state and trigger check
-                    this.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Checking status...", false);
-                    setTimeout(() => checkWorkerStatus(this, worker), TIMEOUTS.STATUS_CHECK_DELAY);
-                } else {
-                    // Disabled: Set to gray
-                    this.ui.updateStatusDot(workerId, STATUS_COLORS.DISABLED_GRAY, "Disabled", false);
-                }
+                this.ui.updateStatusDot(workerId, STATUS_COLORS.DISABLED_GRAY, enabled ? "Checking…" : "Disabled", false);
             }
         }
         
@@ -247,7 +246,15 @@ export class DistributedExtension {
         }
 
         if (this.panelElement) {
-            await renderSidebarContent(this, this.panelElement);
+            // Redraw this worker's card (and the master card, whose fallback note
+            // depends on the enabled workers) in place; fall back to a full render.
+            const master = Boolean(this.config?.settings?.master_delegate_only);
+            if (!refreshEntityCards(this, { workerId, master })) {
+                await renderSidebarContent(this, this.panelElement);
+            }
+        }
+        if (worker?.enabled) {
+            setTimeout(() => checkWorkerStatus(this, worker), TIMEOUTS.STATUS_CHECK_DELAY);
         }
     }
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { addNewWorker, isRemoteWorker } from "../workerSettings.js";
+import { addNewWorker, deleteWorker, isRemoteWorker } from "../workerSettings.js";
 
 
 describe("workerSettings remote classification", () => {
@@ -120,3 +120,50 @@ describe("addNewWorker GPU availability guard", () => {
         );
     });
 });
+
+describe("adding and deleting workers", () => {
+    function makeExtension(updateWorker) {
+        return {
+            cudaDeviceCount: 3, masterCudaDevice: 0, panelElement: null,
+            config: { workers: [], master: { cuda_device: 0 } },
+            api: { updateWorker, deleteWorker: vi.fn().mockResolvedValue({}) },
+            state: { updateWorker: vi.fn(), setWorkerExpanded: vi.fn(), getWorker: () => ({}), getWorkerStatus: () => ({}) },
+            app: { extensionManager: { toast: { add: vi.fn() } } },
+        };
+    }
+
+    it("adds one worker when Add worker is pressed twice quickly", async () => {
+        const extension = makeExtension(vi.fn().mockResolvedValue({}));
+        await Promise.all([addNewWorker(extension), addNewWorker(extension)]);
+        expect(extension.api.updateWorker).toHaveBeenCalledTimes(1);
+        expect(extension.config.workers).toHaveLength(1);
+    });
+
+    it("drops the new worker again when it could not be saved", async () => {
+        const extension = makeExtension(vi.fn().mockRejectedValue(new Error("Unable to update worker")));
+        await addNewWorker(extension);
+        expect(extension.config.workers).toHaveLength(0);
+        expect(extension.app.extensionManager.toast.add).toHaveBeenCalledWith(expect.objectContaining({ summary: "Worker not added" }));
+    });
+
+    it("says what deleting does to a running local worker and to a saved API key", async () => {
+        const confirmSpy = vi.fn().mockReturnValue(false);
+        vi.stubGlobal("confirm", confirmSpy);
+        try {
+            const extension = makeExtension(vi.fn());
+            extension.config.workers = [
+                { id: "local", name: "GPU 1", type: "local", port: 8189 },
+                { id: "pool", name: "Runpod", type: "serverless", api_key_configured: true },
+            ];
+            extension.state.getWorker = (id) => (id === "local" ? { managed: { pid: 1 } } : {});
+            await deleteWorker(extension, "local");
+            expect(confirmSpy).toHaveBeenLastCalledWith(expect.stringMatching(/GPU 1.*keeps running.*Stop it first/s));
+            await deleteWorker(extension, "pool");
+            expect(confirmSpy).toHaveBeenLastCalledWith(expect.stringMatching(/saved Runpod API key is deleted/));
+            expect(extension.api.deleteWorker).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+});
+

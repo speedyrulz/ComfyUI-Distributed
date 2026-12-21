@@ -91,7 +91,7 @@ describe("stopWorker failure replies", () => {
     it("reports other failures as errors and keeps the managed state", async () => {
         const h = setup("Error stopping worker: access denied");
         await stopWorker(h.extension, "w1");
-        expect(h.stopBtn.textContent).toBe("Error");
+        expect(h.stopBtn.textContent).toBe("Not stopped");
         expect(h.stopBtn.classList.add).toHaveBeenCalledWith("btn--error");
         expect(h.managed.get("w1")).toEqual({ pid: 1234 });
     });
