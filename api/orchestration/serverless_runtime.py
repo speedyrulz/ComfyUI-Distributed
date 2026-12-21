@@ -254,7 +254,10 @@ class ServerlessManager:
         try:
             from .serverless_typed_results import validate_prepared_job, collect_typed_results
             typed = validate_prepared_job(run)
-            async with asyncio.timeout(max(0, run["deadline"] - time.monotonic())):
+
+            # asyncio.wait_for, not asyncio.timeout: ComfyUI still runs on 3.10.
+            async def attempt():
+                nonlocal submitted, provider_terminal
                 async with semaphore:
                     await self._reserve_provider_capacity(run)
                     client = await self._client(run["worker"])
@@ -296,6 +299,8 @@ class ServerlessManager:
                         if provider_terminal:
                             raise RunpodError(f"Serverless job ended with {status}")
                         await asyncio.sleep(self.poll_seconds)
+
+            await asyncio.wait_for(attempt(), max(0, run["deadline"] - time.monotonic()))
         except AmbiguousSubmission as exc:
             self.ledger.update(rid, status="UNKNOWN", error=str(exc), updated_at=time.time())
             await self._deliver(run, error=str(exc))
@@ -390,8 +395,10 @@ class ServerlessManager:
             if collector_job_id and not any(m["job_id"] == collector_job_id for m in run["manifest"]):
                 continue
             if not task.done():
-                # Repeated requests must not interrupt the first cancellation's cleanup.
-                if not task.cancelling():
+                # Repeated requests must not interrupt the first cancellation's
+                # cleanup. (A flag, not Task.cancelling(), which needs 3.11.)
+                if not run.get("cancel_requested"):
+                    run["cancel_requested"] = True
                     task.cancel()
                 targets[rid] = task
         if targets:
