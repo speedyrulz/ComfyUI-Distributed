@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-vi.mock('../../scripts/api.js', () => ({ api: { clientId: 'test-client' } }), { virtual: true });
+// The mocked ComfyUI api object is created here so the test can reach it without
+// importing a module that exists only as a mock.
+const { api } = vi.hoisted(() => ({ api: { clientId: 'test-client' } }));
+vi.mock('../../scripts/api.js', () => ({ api }));
 vi.mock('../workerLifecycle.js', () => ({
     checkAllWorkerStatuses: vi.fn(), getWorkerUrl: () => 'http://worker.invalid',
 }));
@@ -7,7 +10,6 @@ vi.mock('../workerUtils.js', () => ({
     applyProbeResultToWorkerDot: vi.fn(),
     findNodesByClass: (prompt, cls) => Object.values(prompt).filter(node => node.class_type === cls),
 }));
-import { api } from '../../scripts/api.js';
 import { setupInterceptor } from '../executionUtils.js';
 
 const prompt = { output: { '1': { class_type: 'DistributedImageListStart', inputs: {} } } };

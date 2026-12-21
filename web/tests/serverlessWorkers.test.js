@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("../../scripts/api.js", () => ({ api: { clientId: "test-client" } }), { virtual: true });
+vi.mock("../../scripts/api.js", () => ({ api: { clientId: "test-client" } }));
 
 import { createApiClient } from "../apiClient.js";
 import { createWorkerSettingsForm } from "../ui/settingsForm.js";
