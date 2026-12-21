@@ -111,9 +111,16 @@ async def async_cleanup_and_exit(signum=None):
         # Force exit on Windows
         sys.exit(0)
     else:
-        # On Unix, stop the event loop gracefully
-        loop = asyncio.get_running_loop()
-        loop.stop()
+        # On Unix, leave ComfyUI's run_until_complete the way it expects a stop:
+        # loop.stop() made it raise RuntimeError and skip its own clean stop.
+        # Raised from a loop callback, not this task, so nothing is left unretrieved.
+        asyncio.get_running_loop().call_soon(_raise_shutdown, signum)
+
+
+def _raise_shutdown(signum):
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(0)
 
 def register_async_signals():
     """Register async signal handlers for graceful shutdown."""

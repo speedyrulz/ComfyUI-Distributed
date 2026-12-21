@@ -23,9 +23,12 @@ def _get_platform_binary_name():
     system = platform.system().lower()
     machine = platform.machine().lower()
 
+    is_x86_32 = machine in ("x86", "i386", "i486", "i586", "i686")
+
     if system == "windows":
-        if "arm" in machine:
-            return "cloudflared-windows-arm64.exe"
+        # Cloudflare publishes no Windows ARM build; Windows on ARM runs amd64.
+        if is_x86_32:
+            return "cloudflared-windows-386.exe"
         return "cloudflared-windows-amd64.exe"
     if system == "darwin":
         if machine in ("arm64", "aarch64"):
@@ -34,6 +37,10 @@ def _get_platform_binary_name():
     if system == "linux":
         if machine in ("arm64", "aarch64"):
             return "cloudflared-linux-arm64"
+        if machine.startswith("arm"):
+            return "cloudflared-linux-arm"
+        if is_x86_32:
+            return "cloudflared-linux-386"
         return "cloudflared-linux-amd64"
 
     raise RuntimeError(f"Unsupported platform for cloudflared: {system}/{machine}")

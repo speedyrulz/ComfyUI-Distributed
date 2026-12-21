@@ -272,10 +272,11 @@ class ProcessLifecycle:
     def stop_worker(self, worker_id):
         """Stop a worker process."""
         worker_id = str(worker_id)
-        if worker_id not in self._manager.processes:
+        # Runs on a worker thread: a status poll may drop the entry at any point.
+        proc_info = self._manager.processes.get(worker_id)
+        if proc_info is None:
             return False, "Worker not managed by UI"
 
-        proc_info = self._manager.processes[worker_id]
         process = proc_info.get("process")
         pid = proc_info["pid"]
         debug_log(f"Attempting to stop worker {worker_id} (PID: {pid})")
@@ -303,7 +304,7 @@ class ProcessLifecycle:
                     self._drop_process(worker_id)
                     return False, "Worker already stopped"
                 if self._kill_process_tree(pid, expected_create_time=verified_create_time, handle=verified):
-                    del self._manager.processes[worker_id]
+                    self._manager.processes.pop(worker_id, None)
                     self._manager.save_processes()
                     debug_log(f"Successfully stopped worker {worker_id} and all child processes")
                     return True, "Worker stopped"
@@ -314,7 +315,7 @@ class ProcessLifecycle:
 
         if process.poll() is not None:
             log(f"[Distributed] Worker {worker_id} already stopped")
-            del self._manager.processes[worker_id]
+            self._manager.processes.pop(worker_id, None)
             self._manager.save_processes()
             return False, "Worker already stopped"
 
@@ -322,14 +323,14 @@ class ProcessLifecycle:
             debug_log(f"Using process tree kill for worker {worker_id}")
             # The live subprocess handle pins this PID, so no identity check is needed.
             if self._kill_process_tree(pid):
-                del self._manager.processes[worker_id]
+                self._manager.processes.pop(worker_id, None)
                 self._manager.save_processes()
                 debug_log(f"Successfully stopped worker {worker_id} and all child processes")
                 return True, "Worker stopped"
 
             log("[Distributed] Process tree kill failed, trying normal termination")
             terminate_process(process, timeout=PROCESS_TERMINATION_TIMEOUT)
-            del self._manager.processes[worker_id]
+            self._manager.processes.pop(worker_id, None)
             self._manager.save_processes()
             return True, "Worker stopped (fallback)"
         except Exception as exc:

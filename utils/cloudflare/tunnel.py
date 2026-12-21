@@ -32,6 +32,10 @@ def _is_cloudflared_name(name):
     return "cloudflared" in str(name or "").lower()
 
 
+def _is_tunnel_host(host):
+    return str(normalize_host(host) or "").lower().endswith((".trycloudflare.com", ".cloudflare.dev"))
+
+
 def _terminate_restored(restored, pid, timeout=5):
     """Stop a verified restored cloudflared (a psutil handle), escalating to kill
     like the subprocess path does."""
@@ -119,7 +123,13 @@ class CloudflareTunnelManager:
             # Only the master owns the shared tunnel state; a local worker (same
             # config file) must never rewrite the master's tunnel record.
             if not os.environ.get("COMFYUI_IS_WORKER"):
-                clear_tunnel_state(log_file=self.log_file, previous_host=self.previous_master_host)
+                clear_tunnel_state(
+                    log_file=self.log_file,
+                    previous_host=self.previous_master_host,
+                    # The tunnel's address no longer reaches this master: put back
+                    # the one it replaced, unless the user has changed it since.
+                    master_host=resolve_restore_master_host(self.previous_master_host),
+                )
             self.status = "stopped"
             self.pid = None
             self.pid_create_time = None
@@ -156,7 +166,8 @@ class CloudflareTunnelManager:
 
             state = load_tunnel_state()
             master_host = state.get("master_host") or ""
-            if state.get("previous_master_host"):
+            if state.get("previous_master_host") and _is_tunnel_host(master_host):
+                # Still the address of an earlier tunnel: keep the one that tunnel replaced.
                 self.previous_master_host = state.get("previous_master_host")
             else:
                 self.previous_master_host = master_host

@@ -105,6 +105,11 @@ def validate_serverless_worker(worker: dict) -> dict:
     return result
 
 
+def secret_store_supported() -> bool:
+    """Return whether this master can keep serverless API keys (POSIX only)."""
+    return os.name == "posix" and fcntl is not None
+
+
 def _thread_lock_for(path: str) -> threading.Lock:
     with _THREAD_LOCKS_GUARD:
         lock = _THREAD_LOCKS.get(path)
@@ -178,7 +183,7 @@ class SecretStore:
     def _require_supported() -> None:
         # Never substitute a weaker Windows store: all operations retain the
         # dir_fd/O_NOFOLLOW and flock protections implemented below.
-        if os.name != "posix" or fcntl is None:
+        if not secret_store_supported():
             raise SecretStoreError(_UNSUPPORTED_SECRET_STORE_MESSAGE)
 
     @staticmethod
@@ -452,12 +457,14 @@ def public_config(config, store: SecretStore):
 
     workers = result.get("workers")
     if isinstance(workers, list):
+        # Without a usable store no key can be saved; say so instead of failing.
+        supported = secret_store_supported()
         for worker in workers:
             if isinstance(worker, dict) and worker.get("type") == "serverless":
                 worker_id = worker.get("id")
                 configured = (
                     store.has(worker_id)
-                    if isinstance(worker_id, str) and worker_id.strip()
+                    if supported and isinstance(worker_id, str) and worker_id.strip()
                     else False
                 )
                 worker["api_key_configured"] = configured

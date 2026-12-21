@@ -106,7 +106,12 @@ class ServerlessManager:
 
     async def _client(self, worker):
         pool_id = worker.get("pool_id", worker["id"])
-        key = self.secrets.get(pool_id)
+        try:
+            key = self.secrets.get(pool_id)
+        except RuntimeError as exc:
+            # The key store's own message (e.g. POSIX masters only) says what
+            # to fix; it never contains the key.
+            raise RunpodError(str(exc)) from None
         return RunpodClient(await self.session_factory(), worker["endpoint_id"], key)
 
     async def health(self, worker, *, fresh=False):
