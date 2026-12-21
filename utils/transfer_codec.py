@@ -270,9 +270,11 @@ class _VideoChunkWriter:
         self.buffer = io.BytesIO()
         self.container = av.open(self.buffer, mode="w", format="matroska")
         self.stream = self.container.add_stream(codec_name, rate=_VIDEO_RATE)
-        self.stream.width = self.width
-        self.stream.height = self.height
-        self.stream.pix_fmt = pix_fmt
+        # Set on the codec context: PyAV 19 deprecates these stream setters.
+        cctx = self.stream.codec_context
+        cctx.width = self.width
+        cctx.height = self.height
+        cctx.pix_fmt = pix_fmt
         options = {}
         if max_crf is not None:
             options["crf"] = str(quality_to_crf(quality, max_crf))
@@ -290,22 +292,30 @@ class _VideoChunkWriter:
         elif fmt == "ffv1":
             options["level"] = "3"
             options["slicecrc"] = "0"
-        self.stream.options = options
+        cctx.options = options
         self.count = 0
 
     def add(self, frame):
         frame = _pad_to(frame, self.width, self.height)
         vf = self._av.VideoFrame.from_ndarray(frame, format="rgb24")
         for packet in self.stream.encode(vf):
-            self.container.mux(packet)
+            self._mux(packet)
         self.count += 1
+
+    def _mux(self, packet):
+        # libx265 returns an uninitialised DTS for streams of one or two frames,
+        # so the Matroska muxer refuses some of them at random. Matroska stores
+        # no DTS, and a valid stream never has DTS > PTS.
+        if packet.pts is not None and packet.dts is not None and packet.dts > packet.pts:
+            packet.dts = packet.pts
+        self.container.mux(packet)
 
     def bytes_so_far(self):
         return self.buffer.tell()
 
     def close(self):
         for packet in self.stream.encode():
-            self.container.mux(packet)
+            self._mux(packet)
         self.container.close()
         return self.buffer.getvalue()
 

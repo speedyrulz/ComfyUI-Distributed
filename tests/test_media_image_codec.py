@@ -220,6 +220,25 @@ def test_compressed_preserves_source_dtype_and_exact_alpha(fmt, dtype):
         assert torch.equal(result[..., :3], quantized(value[..., :3]).to(dtype))
 
 
+def test_mux_repairs_a_decode_time_after_the_display_time():
+    muxed = []
+    container = types.SimpleNamespace(mux=lambda packet: muxed.append((packet.pts, packet.dts)))
+    for pts, dts in ((0, 9187201950435737472), (1, 2), (0, -2), (6, 0), (None, 5), (3, None)):
+        images._mux(container, types.SimpleNamespace(pts=pts, dts=dts))
+    assert muxed == [(0, 0), (1, 1), (0, -2), (6, 0), (None, 5), (3, None)]
+
+
+@pytest.mark.parametrize("frames", [1, 2])
+def test_short_h265_streams_always_encode(frames):
+    # libx265 gave one- and two-frame streams a random DTS, often after the PTS,
+    # and the muxer refused those (about 1 encode in 20 to 600, varying by run).
+    available("h265")
+    value = sample(3, shape=(frames, 64, 64))
+    for _ in range(150):
+        d, p = images.encode_image(value, transfer_format="h265")
+    assert images.decode_image(d, p).shape == value.shape
+
+
 @pytest.mark.parametrize("fmt", ["ffv1", "h264", "h265", "av1"])
 def test_video_count_and_header_fail_before_native_decoder(fmt, monkeypatch):
     available(fmt)

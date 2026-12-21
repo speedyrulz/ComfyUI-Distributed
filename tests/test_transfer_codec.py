@@ -102,6 +102,27 @@ def test_image_formats_split_chunks_by_byte_cap_and_keep_order():
     assert np.array_equal(np.stack(decoded), frames)
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_short_h265_chunks_always_encode(count):
+    # libx265 gave one- and two-frame streams a random DTS, often after the PTS,
+    # and the Matroska muxer refused those at random (about 1 encode in 400 here).
+    if not tc.video_codec_available("h265"):
+        pytest.skip("h265 encoder not available")
+    frames = tc.tensor_batch_to_uint8(_smooth_frames(count=count, height=64, width=64))
+    for _ in range(150):
+        chunks = list(tc.encode_chunks(frames, "h265", 90, 50 * 1024 * 1024))
+    assert [chunk["count"] for chunk in chunks] == [count]
+
+
+def test_mux_repairs_a_decode_time_after_the_display_time():
+    import types
+    muxed = []
+    writer = types.SimpleNamespace(container=types.SimpleNamespace(mux=lambda packet: muxed.append((packet.pts, packet.dts))))
+    for pts, dts in ((0, 9187201950435737472), (1, 2), (0, -2), (6, 0), (None, 5), (3, None)):
+        tc._VideoChunkWriter._mux(writer, types.SimpleNamespace(pts=pts, dts=dts))
+    assert muxed == [(0, 0), (1, 1), (0, -2), (6, 0), (None, 5), (3, None)]
+
+
 def test_video_formats_split_chunks_by_frame_cap(monkeypatch):
     monkeypatch.setattr(tc, "MAX_VIDEO_CHUNK_FRAMES", 2)
     frames = tc.tensor_batch_to_uint8(_smooth_frames(count=5))
