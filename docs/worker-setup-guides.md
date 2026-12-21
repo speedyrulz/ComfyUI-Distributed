@@ -31,11 +31,11 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 📺 [Watch Tutorial](https://youtu.be/p6eE3IlAbOs?si=K7Km0_flmPHwRQwz&t=43)
 
 1. **Open** the Distributed panel.
-2. **Click** "Add worker" in the UI.
+2. **Click** **Add worker** in the panel.
 3. **Configure** your local worker:
    - **Name**: A descriptive name for the worker (e.g., "Studio PC 1")
    - **Port**: A unique port number for this worker (e.g., 8189, 8190...).
-   - **CUDA Device**: The GPU index from `nvidia-smi` (e.g., 0, 1).
+   - **CUDA device**: The GPU index from `nvidia-smi` (e.g., 0, 1).
    - **Extra arguments**: Optional ComfyUI arguments for this specific worker.
 4. **Save** and  launch the local worker.
 
@@ -51,6 +51,7 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 **On the Remote Worker Machine:**
 1. **Launch** ComfyUI with the `--listen --enable-cors-header` arguments. ⚠️ **Required!**
    - This ComfyUI instance will serve as a worker for your main master.
+   - The bare `--enable-cors-header` lets any website use this ComfyUI's own routes, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check this worker only from that address.
 2. *Optionally* add additional local workers on this machine if it has multiple GPUs:
    - Access the Distributed panel in this ComfyUI instance
    - Add workers for any additional GPUs (if they haven't been added automatically)
@@ -61,7 +62,7 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 **On the Main Machine:**
 1. **Launch** ComfyUI with `--enable-cors-header` launch argument.
 2. **Open** the Distributed panel (sidebar on the left).
-3. **Click** "Add New Worker."
+3. **Click** **Add worker**.
 4. **Choose** "Remote".
 5. **Configure** your remote worker:
    - **Name**: A descriptive name for the worker (e.g., "Server Rack GPU 0")
@@ -112,7 +113,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
 > ℹ️ Cloudflare tunnels create secure connections without exposing ports directly to the internet and are required for Cloud Workers.
-4. **Click** "Add New Worker."
+4. **Click** **Add worker**.
 5. **Choose** "Cloud".
 6. **Configure** your cloud worker:
 	- **Host**: The ComfyUI Runpod address. For example: `wcegfo9tbbml9l-8188.proxy.runpod.net`
@@ -128,6 +129,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
    - If your cloud platform doesn't provide a secure connection, use Cloudflare to create a tunnel for the worker. Each GPU needs their own tunnel for their respective port.
 	- For example: `./cloudflared tunnel --url http://localhost:8188`
 1. **Launch** ComfyUI with the `--listen --enable-cors-header` arguments. ⚠️ **Required!**
+   - The bare `--enable-cors-header` lets any website use this ComfyUI's own routes, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check this worker only from that address.
 2. **Add** workers in the UI panel if the cloud machine has more than one GPU.
    - Make sure that they also have `--listen` set in `Extra arguments`.
    - Then launch them.
@@ -137,7 +139,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 2. **Open** the Distributed panel (sidebar on the left).
 3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
-4. **Click** "Add New Worker."
+4. **Click** **Add worker**.
 5. **Choose** "Cloud".
 6. **Configure** your cloud worker:
    - **Host**: The remote worker's IP address/domain

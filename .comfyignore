@@ -2,3 +2,12 @@
 /tests/
 /web/tests/
 /conftest.py
+
+# Development tooling, CI and audit notes; a registry install does not need them.
+/package.json
+/package-lock.json
+/vitest.config.js
+/.nvmrc
+/scripts/
+/.github/
+/.audit/
