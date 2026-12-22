@@ -472,6 +472,22 @@ class StaticModeMasterCleanupTests(unittest.TestCase):
         self.assertEqual(self.cleaned, ["job-1"])
 
 
+class StaticWorkerSendTests(unittest.TestCase):
+    """Finished tiles go out in groups, but one by one once the queue runs low."""
+
+    def _sent(self, remaining):
+        worker = _FakeStaticWorker()
+        worker.tile_sequence = [(0, left, True) for left in remaining] + [(None, 0, True)]
+        _call_worker_static(worker)
+        return [(len(sent["tiles"]), sent["is_final_flush"]) for sent in worker.sent_batches]
+
+    def test_tiles_are_grouped_while_the_queue_is_long(self):
+        self.assertEqual(self._sent([100, 99, 98]), [(3, True)])
+
+    def test_each_tile_is_sent_before_the_next_when_few_are_left(self):
+        self.assertEqual(self._sent([100, 99, 1, 0]), [(2, False), (1, False), (1, True)])
+
+
 class StaticMasterSpeculationTests(unittest.IsolatedAsyncioTestCase):
     """The master's collection wait copies a slow worker tile instead of idling."""
 
@@ -480,8 +496,8 @@ class StaticMasterSpeculationTests(unittest.IsolatedAsyncioTestCase):
         job.mode, job.batched_static, job.num_tiles_per_image, job.batch_size = "static", True, 2, 1
         job.pending_tasks, job.completed_tasks = asyncio.Queue(), {}
         job.worker_status = {"w1": 0.0}
-        job.assigned_at = {1: {"w1": time.monotonic() - 100}}
-        job.durations, job.speculated = list(durations), set()
+        job.assigned_at, job.last_request = {1: {"w1"}}, {"w1": (time.monotonic() - 100, 1)}
+        job.durations, job.speculated = {"w1": list(durations)}, set()
         return job
 
     async def _collect(self, job, speculate_as):

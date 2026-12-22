@@ -253,6 +253,7 @@ async def request_image_endpoint(request):
                 else:
                     return await handle_api_error(request, "Invalid job configuration", 400)
 
+                speculative.note_request(job_data, worker_id, time.monotonic())
                 try:
                     # Never wait here: requeues need this same lock to put tasks,
                     # so a timed wait only stalled heartbeats, tile submissions and
@@ -273,8 +274,8 @@ async def request_image_endpoint(request):
                         "batched_static": job_data.batched_static,
                     })
                 except asyncio.QueueEmpty:
-                    # Nothing left to hand out. Rather than idle while the slowest
-                    # worker finishes, copy the task that has been out longest.
+                    # Nothing left to hand out. Rather than idle while a slower
+                    # worker finishes, copy a task this one can deliver first.
                     copy_idx = None
                     if speculative.enabled(load_config().get("settings")):
                         copy_idx = speculative.claim_speculative_task(job_data, worker_id, time.monotonic())

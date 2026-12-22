@@ -111,6 +111,44 @@ class LostTileTests(unittest.TestCase):
         self.assertEqual(len(set(self.processed)), 4)
 
 
+    def test_a_tile_delivered_for_part_of_the_batch_is_blended_once(self):
+        image = torch.rand(2, 64, 64, 3)
+        tiles = self.node.calculate_tiles(64, 64, 32, 32)
+        x1, y1, x2, y2, _tw, _th = self.node._batch_tile_crop_region(64, 64, *tiles[0], 32, 32, 8, True)
+        worker_tile = self.node.extract_batch_tile_from_images(
+            [self.static.tensor_to_pil(image, 0)], *tiles[0], 32, 32, 8, True)[0]
+        blended, real_blend = [], self.node.blend_tile
+
+        def blend(canvas, tile, x, y, *args, **kwargs):
+            blended.append((id(canvas), x, y))
+            return real_blend(canvas, tile, x, y, *args, **kwargs)
+
+        self.node.blend_tile = blend
+
+        async def worker(job):
+            # Tile 0 is delivered for the first image only; then the worker is gone.
+            job.assigned_to_workers.setdefault("w1", []).append(job.pending_tasks.get_nowait())
+            await job.queue.put({"worker_id": "w1", "is_last": True, "tiles": [{
+                "image": self.static.tensor_to_pil(worker_tile, 0), "tile_idx": 0, "x": x1, "y": y1,
+                "extracted_width": x2 - x1, "extracted_height": y2 - y1, "padding": 8,
+                "batch_idx": 0, "global_idx": 0,
+            }]})
+
+        self._run_master(image, "job-part-batch", tiles, worker)
+        self.assertEqual(len(blended), 2 * len(tiles))
+        self.assertEqual(len(set(blended)), 2 * len(tiles))
+
+    def test_a_tile_delivered_while_it_was_queued_again_is_not_rendered_twice(self):
+        async def scenario():
+            await self.job_store.init_static_job_batched("job-late", 1, 2, ["w1"])
+            job = self.h.prompt_server.distributed_pending_tile_jobs["job-late"]
+            job.completed_tasks[0] = {}  # requeued after a timeout, then delivered after all
+            lost = await self.static._requeue_unfinished_tiles("job-late")
+            return lost, [job.pending_tasks.get_nowait() for _ in range(job.pending_tasks.qsize())]
+
+        self.assertEqual(self.h.run(scenario()), ([], [1]))
+
+
 class JobReadyPollTests(unittest.TestCase):
     def setUp(self):
         self.h = usdu_harness.load("nodes.distributed_upscale", "upscale.modes.static")

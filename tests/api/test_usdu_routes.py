@@ -124,7 +124,8 @@ def _load_usdu_routes_module():
         num_tiles_per_image: int = 0
         batched_static: bool = False
         assigned_at: dict = field(default_factory=dict)
-        durations: list = field(default_factory=list)
+        last_request: dict = field(default_factory=dict)
+        durations: dict = field(default_factory=dict)
         speculated: set = field(default_factory=set)
 
     @dataclass
@@ -140,7 +141,8 @@ def _load_usdu_routes_module():
         num_tiles_per_image: int = 0
         batched_static: bool = False
         assigned_at: dict = field(default_factory=dict)
-        durations: list = field(default_factory=list)
+        last_request: dict = field(default_factory=dict)
+        durations: dict = field(default_factory=dict)
         speculated: set = field(default_factory=set)
 
         @property
@@ -282,8 +284,9 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         job_data = usdu_routes._TileJobState(job_id)
         job_data.batched_static, job_data.num_tiles_per_image, job_data.batch_size = True, 2, 1
         # Tile 1 was handed to a worker long ago; an earlier tile finished in 2 s.
-        job_data.assigned_at[1] = {"slow-worker": time.monotonic() - 100}
-        job_data.durations.append(2.0)
+        job_data.assigned_at[1] = {"slow-worker"}
+        job_data.last_request["slow-worker"] = (time.monotonic() - 100, 1)
+        job_data.durations["slow-worker"] = [2.0]
         prompt_server.distributed_pending_tile_jobs[job_id] = job_data
         settings_holder.clear()
         return job_data
@@ -323,6 +326,12 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         await usdu_routes.request_image_endpoint(
             _FakeRequest(json_payload={"worker_id": "worker-a", "multi_job_id": "job-time"}))
         self.assertIn("worker-a", job_data.assigned_at[4])
+        self.assertEqual(job_data.last_request["worker-a"][1], 4)
+        self.assertEqual(job_data.durations, {})
+        # Asking again means tile 4 is rendered: that is what its render time is measured by.
+        await usdu_routes.request_image_endpoint(
+            _FakeRequest(json_payload={"worker_id": "worker-a", "multi_job_id": "job-time"}))
+        self.assertEqual(len(job_data.durations["worker-a"]), 1)
 
     async def test_submit_tiles_completion_signal_enqueues_last_marker(self):
         prompt_server = usdu_routes._prompt_server_holder["value"]

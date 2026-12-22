@@ -1,6 +1,8 @@
 import asyncio
+import time
 
 from ..utils.logging import debug_log
+from . import speculative
 from .job_store import ensure_tile_jobs_initialized
 from .job_timeout import _check_and_requeue_timed_out_workers as _requeue_usdu
 from .job_models import ImageJobState, TileJobState
@@ -47,14 +49,17 @@ class JobStateMixin:
             job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
             if isinstance(job_data, TileJobState):
                 pending_queue = job_data.pending_tasks
+                speculative.note_request(job_data, speculative.MASTER, time.monotonic())
 
         if pending_queue is None:
             return None
 
         try:
-            return await asyncio.wait_for(pending_queue.get(), timeout=0.1)
+            tile_id = await asyncio.wait_for(pending_queue.get(), timeout=0.1)
         except asyncio.TimeoutError:
             return None
+        speculative.note_start(job_data, tile_id, speculative.MASTER, time.monotonic())
+        return tile_id
 
     async def _get_total_completed_count(self, multi_job_id):
         """Get total count of all completed images (master + workers)."""

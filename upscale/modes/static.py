@@ -22,6 +22,9 @@ from ..job_store import (
 )
 from ..job_models import TileJobState
 
+# With fewer queued tiles than this per GPU, a worker sends each tile as soon as it is rendered.
+TAIL_TILES_PER_PARTICIPANT = 4
+
 
 def _canvases_to_tensor(images):
     """PIL canvases -> IMAGE tensor [B,H,W,C], bit-identical to concatenating pil_to_tensor().
@@ -49,7 +52,8 @@ async def _requeue_unfinished_tiles(multi_job_id):
 
     Used once no worker is active: a tile whose assignment never reached its
     worker (lost reply, worker retried and got another tile) belongs to nobody
-    and would otherwise be waited for forever. Returns the requeued ids.
+    and would otherwise be waited for forever. A queued tile that was delivered
+    after all (its worker had only timed out) is dropped. Returns the requeued ids.
     """
     prompt_server = ensure_tile_jobs_initialized()
     async with prompt_server.distributed_tile_jobs_lock:
@@ -68,6 +72,7 @@ async def _requeue_unfinished_tiles(multi_job_id):
         else:
             task_ids = range(int(job_data.batch_size or 0) * int(job_data.num_tiles_per_image or 0))
             done = lambda task: task in completed
+        queued = [task for task in queued if not done(task)]
         missing = [task for task in task_ids if task not in queued and not done(task)]
         for task in queued + missing:
             job_data.pending_tasks.put_nowait(task)
@@ -296,6 +301,13 @@ class StaticModeMixin:
             if tile_idx is None:
                 debug_log(f"Worker[{worker_id[:8]}] - No more tiles to process")
                 break
+
+            # Near the end of the queue, send finished tiles before rendering the next one:
+            # otherwise the master would wait for them as long as for this worker's last tile.
+            if processed_tiles and estimated_remaining < TAIL_TILES_PER_PARTICIPANT * (len(enabled_workers) + 1):
+                processed_tiles = self._flush_tiles_to_master(
+                    processed_tiles, multi_job_id, master_url, padding, worker_id, is_final_flush=False
+                )
 
             # Always batched-per-tile in static mode
             debug_log(f"Worker[{worker_id[:8]}] - Assigned tile_id {tile_idx}")
@@ -562,7 +574,7 @@ class StaticModeMixin:
                     collected_tasks = run_async_in_server_loop(
                         self._async_collect_and_monitor_static(
                             multi_job_id, total_tiles, expected_total=total_tiles,
-                            speculate_as="master" if speculate else None),
+                            speculate_as=speculative.MASTER if speculate else None),
                         timeout=None
                     )
                     claimed_tile = getattr(self, "_speculative_claim", None)
@@ -625,6 +637,13 @@ class StaticModeMixin:
                             width,
                             height,
                         )
+
+                    # A tile rendered here may have been delivered for part of the batch
+                    # before; fetch again so that part is not blended a second time.
+                    collected_tasks = run_async_in_server_loop(
+                        self._get_all_completed_tasks(multi_job_id),
+                        timeout=5.0
+                    )
             else:
                 # Master processed all tiles
                 collected_tasks = run_async_in_server_loop(
