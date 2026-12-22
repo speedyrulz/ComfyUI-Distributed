@@ -131,6 +131,40 @@ describe("panel state across updates", () => {
         expect(server.requests.filter((r) => r === "GET /distributed/network_info")).toHaveLength(0);
     });
 
+    it("fills the new panel when it is closed and reopened while still loading", async () => {
+        let release;
+        const refresh = extension.refreshTunnelStatus;
+        extension.refreshTunnelStatus = () => new Promise((resolve) => { release = resolve; });
+        const first = renderSidebarContent(extension, panel);
+        await flush();
+        extension.onPanelClose();
+
+        const reopened = document.createElement("div");
+        document.body.appendChild(reopened);
+        extension.panelElement = reopened;
+        renderSidebarContent(extension, reopened);
+        extension.refreshTunnelStatus = refresh;
+        release();
+        await first;
+        expect(reopened.querySelectorAll("[data-worker-id]")).toHaveLength(2);
+        expect(extension.panelElement).toBe(reopened);
+    });
+
+    it("does not draw again when the reopened panel is closed before loading ends", async () => {
+        let release;
+        extension.refreshTunnelStatus = () => new Promise((resolve) => { release = resolve; });
+        const first = renderSidebarContent(extension, panel);
+        await flush();
+        const reopened = document.createElement("div");
+        extension.panelElement = reopened;
+        renderSidebarContent(extension, reopened);
+        extension.onPanelClose();
+        release();
+        await first;
+        expect(reopened.children).toHaveLength(0);
+        expect(extension.panelElement).toBeNull();
+    });
+
     it("keeps the last loaded workers and says what to do when the config cannot be loaded", async () => {
         server.failConfig = true;
         await renderSidebarContent(extension, panel);

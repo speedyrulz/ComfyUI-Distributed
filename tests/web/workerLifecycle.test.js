@@ -61,6 +61,7 @@ describe("stopWorker failure replies", () => {
             api: { stopWorker: vi.fn().mockRejectedValue(new Error(stopErrorMessage)) },
             state: {
                 setWorkerManaged: (id, info) => managed.set(id, info),
+                setWorkerLaunching: () => {},
                 setWorkerStatus: (id, status) => statuses.set(id, status),
             },
             ui: { updateStatusDot: vi.fn() },

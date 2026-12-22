@@ -67,6 +67,20 @@ describe("worker actions", () => {
         expect(extension.state.isWorkerLaunching("w1")).toBe(false);
     });
 
+    it.each([
+        ["succeeds", () => Promise.resolve({ message: "ok" })],
+        ["finds it already stopped", () => Promise.reject(new Error("Worker already stopped"))],
+        ["finds it not managed", () => Promise.reject(new Error("Worker not managed by UI"))],
+    ])("stops showing a launch when Stop %s", async (_, stop) => {
+        const extension = localExtension({
+            launchWorker: vi.fn().mockResolvedValue({ pid: 1 }),
+            stopWorker: vi.fn(stop),
+        });
+        await launchWorker(extension, "w1");
+        await stopWorker(extension, "w1");
+        expect(extension.state.isWorkerLaunching("w1")).toBe(false);
+    });
+
     it("sends one launch request when Launch is pressed twice", async () => {
         const pending = [];
         const extension = localExtension({ launchWorker: vi.fn(() => new Promise((resolve) => pending.push(resolve))) });

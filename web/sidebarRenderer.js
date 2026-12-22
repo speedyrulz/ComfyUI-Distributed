@@ -106,6 +106,7 @@ export async function renderSidebarContent(extension, el) {
     // Prevent infinite recursion
     if (extension._isRendering) {
         extension.log("Already rendering, skipping", "debug");
+        extension._renderPending = el;
         return;
     }
     extension._isRendering = true;
@@ -197,5 +198,11 @@ export async function renderSidebarContent(extension, el) {
     } finally {
         // Always reset the rendering flag
         extension._isRendering = false;
+        // The panel was closed and reopened meanwhile: draw into the new element.
+        const pending = extension._renderPending;
+        extension._renderPending = null;
+        if (pending && pending !== el && pending === extension.panelElement) {
+            await renderSidebarContent(extension, pending);
+        }
     }
 }
