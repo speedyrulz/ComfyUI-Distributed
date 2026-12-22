@@ -6,6 +6,7 @@ import copy
 import os
 import json
 import math
+import shutil
 import stat
 import tempfile
 import threading
@@ -155,6 +156,27 @@ def _merge_with_defaults(data, defaults):
     return _normalize_serverless_workers(merged)
 
 
+_kept_unreadable_configs = set()
+
+
+def _keep_unreadable_config(path, mtime):
+    """Copy an unreadable config aside once, before defaults are saved over it."""
+    try:
+        identity = (os.path.abspath(path), mtime, os.path.getsize(path))
+    except OSError:
+        return
+    if identity in _kept_unreadable_configs:
+        return
+    backup = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+    try:
+        shutil.copy2(path, backup)
+    except OSError as e:
+        log(f"Could not keep a copy of the unreadable config {path}: {e}")
+        return
+    _kept_unreadable_configs.add(identity)
+    log(f"Kept the unreadable config as {backup}. Fix it there and copy it back, or delete it.")
+
+
 def invalidate_config_cache():
     """Invalidate in-memory config cache so next load reads from disk."""
     global _config_cache, _config_mtime
@@ -179,9 +201,12 @@ def load_config():
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("the file does not hold a JSON object")
                 _config_cache = _merge_with_defaults(loaded, get_default_config())
             except Exception as e:
                 log(f"Error loading config, using defaults: {e}")
+                _keep_unreadable_config(path, mtime)
                 _config_cache = get_default_config()
             _config_mtime = mtime
 

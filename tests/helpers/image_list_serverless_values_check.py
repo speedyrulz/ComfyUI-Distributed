@@ -1,5 +1,7 @@
 """Real CPU PromptExecutor + standalone bridge proof, no provider or service."""
 import asyncio
+
+import comfy_compat
 import importlib
 import json
 from pathlib import Path
@@ -113,7 +115,7 @@ async def check(base):
             assert 'preview' not in native
             valid = await execution.validate_prompt(request_id, native, targets)
             assert valid[0], valid
-            executor = execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets)
+            executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets))
             await asyncio.to_thread(executor.execute, native, request_id, {}, targets)
             assert executor.success, executor.status_messages
             return executor.history_result

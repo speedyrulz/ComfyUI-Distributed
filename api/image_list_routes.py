@@ -1,4 +1,6 @@
 """Bounded, typed HTTP transport for dynamic image-list worker tasks."""
+import asyncio
+import functools
 import json
 
 from aiohttp import web
@@ -7,8 +9,10 @@ import server
 from ..image_list.runtime import (
     IMAGE_TRANSFER_FORMATS,
     ITEM_IMAGE_FORMATS,
+    MAX_DECODED_IMAGE_BYTES,
     MAX_REQUEST_BYTES,
     PROTOCOL_VERSION,
+    authorize_master_result,
     decode_result,
     delete_worker_item,
     set_master_result,
@@ -27,10 +31,20 @@ async def _json_body(request):
         raw.extend(chunk)
         if len(raw) > MAX_REQUEST_BYTES:
             raise ValueError(f"Request exceeds the {MAX_REQUEST_BYTES}-byte image-list limit")
+    # Parsing up to ~100 MiB of base64 JSON takes long enough to stall the server loop.
+    return await asyncio.get_running_loop().run_in_executor(None, _parse_json, raw)
+
+
+def _parse_json(raw):
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid image-list JSON body: {exc}") from exc
+
+
+def _accept_result(context_id, item_index, token, encoded):
+    # The whole body is already bounded, so decode without re-serialising it.
+    set_master_result(context_id, item_index, token, decode_result(encoded, body_bounded=True))
 
 
 @prompt_server.routes.get("/distributed/image-list/capabilities")
@@ -44,6 +58,7 @@ async def image_list_capabilities_endpoint(_request):
         "transport": "typed-float-tensor-json-v1",
         "image_transfer_formats": list(IMAGE_TRANSFER_FORMATS),
         "item_image_formats": list(ITEM_IMAGE_FORMATS),
+        "item_decoded_bytes": MAX_DECODED_IMAGE_BYTES,
     })
 
 
@@ -57,7 +72,9 @@ async def image_list_item_endpoint(request):
         if not isinstance(context_id, str) or not context_id:
             raise ValueError("context_id must be a non-empty string")
         item = data.get("item")
-        identity = store_worker_item(data.get("token"), item)
+        # Decoding and hashing a 4K item takes hundreds of ms: run it off the loop.
+        identity = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(store_worker_item, data.get("token"), item, body_bounded=True))
         return web.json_response({"status": "stored", "item_index": item["index"],
                                   "item_identity": identity})
     except (ValueError, TypeError) as exc:
@@ -87,8 +104,10 @@ async def image_list_result_endpoint(request):
             raise ValueError("token must be a non-empty string")
         if isinstance(item_index, bool) or not isinstance(item_index, int) or item_index < 0:
             raise ValueError("item_index must be a non-negative integer")
-        result = decode_result(data.get("result"))
-        set_master_result(context_id, item_index, token, result)
+        # Only an assigned, unanswered item may reach the image decoder.
+        authorize_master_result(context_id, item_index, token)
+        await asyncio.get_running_loop().run_in_executor(
+            None, _accept_result, context_id, item_index, token, data.get("result"))
         return web.json_response({"status": "accepted", "item_index": item_index})
     except (ValueError, TypeError) as exc:
         return web.json_response({"error": str(exc)}, status=400)

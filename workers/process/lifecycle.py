@@ -1,7 +1,9 @@
 import os
 import platform
+import re
 import signal
 import subprocess
+import threading
 import time
 
 from ...utils.config import config_update, load_config
@@ -9,9 +11,12 @@ from ...utils.constants import PROCESS_TERMINATION_TIMEOUT, PROCESS_WAIT_TIMEOUT
 from ...utils.logging import debug_log, log
 from ...utils.network import get_server_port
 from ...utils.process import (
+    create_times_match,
+    get_process_create_time,
     get_process_start_id,
     get_python_executable,
     is_process_alive,
+    open_verified_process,
     terminate_process,
 )
 from ..ports import validate_worker_port
@@ -24,50 +29,35 @@ except ImportError:
     log("psutil not available, using fallback process management")
     PSUTIL_AVAILABLE = False
 
-# Same rules as utils.process: creation times can be seconds apart on Linux, so
-# Linux entries also carry a clock-independent start id that is checked first.
-_CREATE_TIME_TOLERANCE_SECONDS = 2.0
+# CUDA_VISIBLE_DEVICES takes device indexes or GPU/MIG UUIDs, comma-separated.
+_CUDA_DEVICE_TOKEN = re.compile(r"^(?:\d+|(?:GPU|MIG)-[0-9A-Za-z/_-]+)$")
 
 
-def get_process_create_time(pid):
-    """Return the OS creation time of ``pid`` (identifies it with the PID), or None."""
-    if not PSUTIL_AVAILABLE or not pid:
-        return None
-    try:
-        return float(psutil.Process(int(pid)).create_time())
-    except Exception:
-        return None
+def cuda_visible_devices(value):
+    """Return the CUDA_VISIBLE_DEVICES value for a worker's ``cuda_device`` setting.
 
-
-def create_times_match(actual, expected):
-    try:
-        return abs(float(actual) - float(expected)) <= _CREATE_TIME_TOLERANCE_SECONDS
-    except (TypeError, ValueError):
-        return False
-
-
-def open_verified_process(pid, expected_create_time=None, cmdline_check=None, expected_start_id=None):
-    """Return a psutil handle for ``pid`` only if it is provably the expected process.
-
-    A saved start id (Linux) or creation time proves identity, and a mismatch
-    is final. ``cmdline_check`` is only for entries saved with neither.
-    psutil also refuses to signal the returned handle if the PID is reused later.
+    Accepts a non-negative integer or a comma list of indexes or GPU/MIG UUIDs
+    (an empty string hides every GPU). Raises ValueError for anything else,
+    so a typo is reported instead of silently starting on no GPU or a wrong one.
     """
-    if not PSUTIL_AVAILABLE or not pid:
-        return None
-    try:
-        proc = psutil.Process(int(pid))
-        if expected_start_id is not None:
-            # Exact. Read after opening ``proc``, so a PID reused before this read
-            # does not match; a start id that cannot be read here proves nothing.
-            return proc if get_process_start_id(pid) == expected_start_id else None
-        if expected_create_time is not None:
-            return proc if create_times_match(proc.create_time(), expected_create_time) else None
-        if cmdline_check is not None and cmdline_check(list(proc.cmdline() or [])):
-            return proc
-    except Exception:
-        return None
-    return None
+    if value is None:
+        return "0"
+    if isinstance(value, bool):
+        raise ValueError(f"cuda_device must be a GPU index, not {value!r}")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"cuda_device must be 0 or more, not {value}")
+        return str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "":
+            return ""
+        tokens = [token.strip() for token in text.split(",")]
+        if all(_CUDA_DEVICE_TOKEN.match(token) for token in tokens):
+            return ",".join(tokens)
+    raise ValueError(
+        f"cuda_device must be a GPU index such as 0, or a comma list such as 0,1; got {value!r}"
+    )
 
 
 def worker_log_dir(comfy_root):
@@ -111,6 +101,9 @@ class ProcessLifecycle:
 
     def __init__(self, manager):
         self._manager = manager
+        # Serialises launches: a double click or the auto-launch timer racing a
+        # UI click must not start two processes for one worker.
+        self._launch_lock = threading.Lock()
 
     def _open_restored_process(self, proc_info):
         """Return a psutil handle for a restored worker PID only if it is still our process.
@@ -157,6 +150,20 @@ class ProcessLifecycle:
     def launch_worker(self, worker_config, show_window=False):
         """Launch a worker process with logging."""
         _ = show_window  # Kept for API compatibility.
+        worker_id = str(worker_config["id"])
+        with self._launch_lock:
+            proc_info = self._manager.processes.get(worker_id)
+            if proc_info:
+                process = proc_info.get("process")
+                if process is not None:
+                    running = process.poll() is None
+                else:
+                    running, _ = self._check_worker_process(worker_id, proc_info)
+                if running:
+                    raise ValueError("Worker is already running")
+            return self._launch_worker_unlocked(worker_config)
+
+    def _launch_worker_unlocked(self, worker_config):
         comfy_root = self._manager.find_comfy_root()
         config = load_config()
         try:
@@ -169,9 +176,10 @@ class ProcessLifecycle:
             from comfy.cli_args import args
             master_port = args.port
         validate_worker_port(worker_config, master_port, config.get("workers", []))
+        visible_devices = cuda_visible_devices(worker_config.get("cuda_device", 0))
 
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(worker_config.get("cuda_device", 0))
+        env["CUDA_VISIBLE_DEVICES"] = visible_devices
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         env["COMFYUI_MASTER_PID"] = str(os.getpid())
         env["COMFYUI_IS_WORKER"] = "1"
@@ -185,14 +193,16 @@ class ProcessLifecycle:
         date_stamp = time.strftime("%Y%m%d")
         worker_name = worker_config.get("name", f"Worker{worker_config['id']}")
         safe_name = "".join(char if char.isalnum() or char in ("-", "_") else "_" for char in worker_name)
-        log_file = os.path.join(log_dir, f"{safe_name}_{date_stamp}.log")
+        safe_id = "".join(char if char.isalnum() or char in ("-", "_") else "_" for char in str(worker_config["id"]))
+        # The id keeps two workers with the same (or similar) name out of one log.
+        log_file = os.path.join(log_dir, f"{safe_name}_{safe_id}_{date_stamp}.log")
 
         with open(log_file, "a", encoding="utf-8") as log_handle:
             log_handle.write(f"\n\n{'=' * 50}\n")
             log_handle.write("=== ComfyUI Worker Session Started ===\n")
             log_handle.write(f"Worker: {worker_name}\n")
             log_handle.write(f"Port: {worker_config['port']}\n")
-            log_handle.write(f"CUDA Device: {worker_config.get('cuda_device', 0)}\n")
+            log_handle.write(f"CUDA Device: {visible_devices}\n")
             log_handle.write(f"Started: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
             log_handle.write(f"Command: {' '.join(cmd)}\n")
 
@@ -262,10 +272,11 @@ class ProcessLifecycle:
     def stop_worker(self, worker_id):
         """Stop a worker process."""
         worker_id = str(worker_id)
-        if worker_id not in self._manager.processes:
+        # Runs on a worker thread: a status poll may drop the entry at any point.
+        proc_info = self._manager.processes.get(worker_id)
+        if proc_info is None:
             return False, "Worker not managed by UI"
 
-        proc_info = self._manager.processes[worker_id]
         process = proc_info.get("process")
         pid = proc_info["pid"]
         debug_log(f"Attempting to stop worker {worker_id} (PID: {pid})")
@@ -293,7 +304,7 @@ class ProcessLifecycle:
                     self._drop_process(worker_id)
                     return False, "Worker already stopped"
                 if self._kill_process_tree(pid, expected_create_time=verified_create_time, handle=verified):
-                    del self._manager.processes[worker_id]
+                    self._manager.processes.pop(worker_id, None)
                     self._manager.save_processes()
                     debug_log(f"Successfully stopped worker {worker_id} and all child processes")
                     return True, "Worker stopped"
@@ -304,7 +315,7 @@ class ProcessLifecycle:
 
         if process.poll() is not None:
             log(f"[Distributed] Worker {worker_id} already stopped")
-            del self._manager.processes[worker_id]
+            self._manager.processes.pop(worker_id, None)
             self._manager.save_processes()
             return False, "Worker already stopped"
 
@@ -312,14 +323,14 @@ class ProcessLifecycle:
             debug_log(f"Using process tree kill for worker {worker_id}")
             # The live subprocess handle pins this PID, so no identity check is needed.
             if self._kill_process_tree(pid):
-                del self._manager.processes[worker_id]
+                self._manager.processes.pop(worker_id, None)
                 self._manager.save_processes()
                 debug_log(f"Successfully stopped worker {worker_id} and all child processes")
                 return True, "Worker stopped"
 
             log("[Distributed] Process tree kill failed, trying normal termination")
             terminate_process(process, timeout=PROCESS_TERMINATION_TIMEOUT)
-            del self._manager.processes[worker_id]
+            self._manager.processes.pop(worker_id, None)
             self._manager.save_processes()
             return True, "Worker stopped (fallback)"
         except Exception as exc:
@@ -356,7 +367,10 @@ class ProcessLifecycle:
             except Exception as exc:
                 log(f"[Distributed] Error stopping worker {worker_id}: {exc}")
 
-        config_update(lambda config: config.__setitem__("managed_processes", {}))
+        # Keep the entries of workers that failed to stop (and are still
+        # running), so the next start can find and stop them; save_processes
+        # drops the ones that are gone.
+        self._manager.save_processes()
 
     def _is_process_running(self, pid):
         """Check if a process with given PID is running."""
@@ -439,25 +453,8 @@ class ProcessLifecycle:
         debug_log("[Distributed] Using OS commands to kill process tree")
         if platform.system() == "Windows":
             try:
-                result = subprocess.run(
-                    ["wmic", "process", "where", f"ParentProcessId={pid}", "get", "ProcessId"],
-                    capture_output=True,
-                    text=True,
-                )
-                if result.returncode == 0:
-                    lines = result.stdout.strip().split("\n")[1:]
-                    child_pids = [line.strip() for line in lines if line.strip().isdigit()]
-                    debug_log(f"[Distributed] Found child processes: {child_pids}")
-                    for child_pid in child_pids:
-                        try:
-                            subprocess.run(
-                                ["taskkill", "/F", "/PID", child_pid],
-                                capture_output=True,
-                                check=False,
-                            )
-                        except (FileNotFoundError, OSError) as exc:
-                            debug_log(f"[Distributed] Warning: taskkill failed for PID {child_pid}: {exc}")
-
+                # /T ends the whole tree (children first), so no separate
+                # child lookup is needed; wmic is gone from current Windows.
                 result = subprocess.run(
                     ["taskkill", "/F", "/PID", str(pid), "/T"],
                     capture_output=True,

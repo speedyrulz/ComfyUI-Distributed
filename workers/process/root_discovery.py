@@ -23,9 +23,10 @@ class ComfyRootDiscovery:
         return None
 
     def find_comfy_root(self):
-        # Start from current file location.
+        # Start from current file location: <ComfyUI>/custom_nodes/<extension>/workers/process.
         current_dir = os.path.dirname(os.path.abspath(__file__))
-        potential_root = os.path.dirname(os.path.dirname(current_dir))
+        extension_dir = os.path.dirname(os.path.dirname(current_dir))
+        potential_root = os.path.dirname(os.path.dirname(extension_dir))
 
         # Method 1: Check for environment variable override.
         env_root = os.environ.get("COMFYUI_ROOT")

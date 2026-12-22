@@ -5,53 +5,27 @@ export function updateTunnelUIElements(extension, isRunning, isStarting) {
     const elements = extension.tunnelElements || {};
     const status = (extension.tunnelStatus?.status || "stopped").toLowerCase();
     const tunnelButtonColorClasses = ["tunnel-button--enable", "tunnel-button--disable"];
-    const tunnelStatusColorClasses = ["tunnel-status--enable", "tunnel-status--disable"];
 
     if (elements.button) {
         elements.button.disabled = status === "starting" || status === "stopping";
         elements.button.classList.remove(...tunnelButtonColorClasses);
 
         if (status === "starting") {
-            elements.button.innerHTML = `<span class="tunnel-spinner"></span> Starting...`;
+            elements.button.innerHTML = `<span class="tunnel-spinner"></span> Starting…`;
             elements.button.classList.add("tunnel-button--enable");
         } else if (status === "stopping") {
-            elements.button.innerHTML = `<span class="tunnel-spinner"></span> Stopping...`;
+            elements.button.innerHTML = `<span class="tunnel-spinner"></span> Stopping…`;
             elements.button.classList.add("tunnel-button--disable");
         } else if (status === "running") {
-            elements.button.textContent = "Disable Cloudflare Tunnel";
+            elements.button.textContent = "Disable Cloudflare tunnel";
             elements.button.classList.add("tunnel-button--disable");
         } else if (status === "error") {
-            elements.button.textContent = "Retry Cloudflare Tunnel";
+            elements.button.textContent = "Retry Cloudflare tunnel";
             elements.button.classList.add("tunnel-button--disable");
         } else {
-            elements.button.textContent = "Enable Cloudflare Tunnel";
+            elements.button.textContent = "Enable Cloudflare tunnel";
             elements.button.classList.add("tunnel-button--enable");
         }
-    }
-
-    if (elements.status) {
-        elements.status.textContent = status.toUpperCase();
-        elements.status.classList.remove(...tunnelStatusColorClasses);
-        if (status === "running" || status === "error" || status === "stopping") {
-            elements.status.classList.add("tunnel-status--disable");
-        } else {
-            elements.status.classList.add("tunnel-status--enable");
-        }
-    }
-
-    if (elements.url) {
-        const url = extension.tunnelStatus?.public_url;
-        if (url) {
-            elements.url.innerHTML = `<a href="${url}" target="_blank" style="color: #eee; text-decoration: none;">${url}</a>`;
-        } else {
-            elements.url.textContent = status === "starting" ? "Requesting public URL..." : "No tunnel active";
-        }
-    }
-
-    if (elements.copyBtn) {
-        const hasUrl = Boolean(extension.tunnelStatus?.public_url);
-        elements.copyBtn.disabled = !hasUrl;
-        elements.copyBtn.style.opacity = hasUrl ? "1" : "0.5";
     }
 }
 
@@ -87,7 +61,7 @@ export async function handleTunnelToggle(extension, button) {
         setStatus("stopping");
         try {
             if (button) {
-                button.innerHTML = `<span class="tunnel-spinner"></span> Stopping...`;
+                button.innerHTML = `<span class="tunnel-spinner"></span> Stopping…`;
                 button.disabled = true;
             }
             const data = await extension.api.stopTunnel();
@@ -96,7 +70,7 @@ export async function handleTunnelToggle(extension, button) {
                 extension._applyMasterHost(data.master_host);
             }
             updateTunnelUIElements(extension);
-            extension.ui.showToast(extension.app, "info", "Cloudflare Tunnel Disabled", "Master address restored", 4000);
+            extension.ui.showToast(extension.app, "info", "Cloudflare tunnel off", "Master address restored", 4000);
         } catch (error) {
             extension.tunnelStatus = { status: "error", last_error: error.message };
             updateTunnelUIElements(extension);
@@ -112,7 +86,7 @@ export async function handleTunnelToggle(extension, button) {
     // Start tunnel
     setStatus("starting");
     if (button) {
-        button.innerHTML = `<span class="tunnel-spinner"></span> Starting...`;
+        button.innerHTML = `<span class="tunnel-spinner"></span> Starting…`;
         button.disabled = true;
     }
     try {
@@ -123,7 +97,7 @@ export async function handleTunnelToggle(extension, button) {
         }
         updateTunnelUIElements(extension);
         const url = data.tunnel?.public_url || data.master_host;
-        extension.ui.showToast(extension.app, "success", "Cloudflare Tunnel Ready", url || "Public URL created", 4500);
+        extension.ui.showToast(extension.app, "success", "Cloudflare tunnel ready", url || "Public URL created", 4500);
     } catch (error) {
         extension.tunnelStatus = { status: "error", last_error: error.message };
         updateTunnelUIElements(extension);

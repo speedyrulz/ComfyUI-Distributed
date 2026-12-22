@@ -1,8 +1,6 @@
-import glob
 import hashlib
 import os
 import shlex
-import shutil
 
 from ...utils.logging import debug_log
 from ...utils.process import get_python_executable
@@ -66,27 +64,6 @@ class LaunchCommandBuilder:
             inherited.extend(["--verbose", str(verbose)])
 
         return inherited
-
-    def _find_windows_terminal(self):
-        """Find Windows Terminal executable."""
-        possible_paths = [
-            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe"),
-            os.path.expandvars(r"%PROGRAMFILES%\WindowsApps\Microsoft.WindowsTerminal_*\wt.exe"),
-            "wt.exe",
-        ]
-
-        for path in possible_paths:
-            if os.path.exists(path):
-                return path
-            if "*" in path:
-                matches = glob.glob(path)
-                if matches:
-                    return matches[0]
-
-        wt_path = shutil.which("wt")
-        if wt_path:
-            return wt_path
-        return None
 
     @staticmethod
     def _arg_value(cmd, flag):
@@ -179,15 +156,56 @@ class LaunchCommandBuilder:
         if worker_config.get("extra_args"):
             raw_args = worker_config["extra_args"].strip()
             if raw_args:
-                extra_args_list = shlex.split(raw_args)
-                forbidden_chars = set(";|>&<`$()[]{}*!?")
+                extra_args_list = _split_extra_args(raw_args)
+                # Popen gets an argument list and no shell, so shell characters
+                # are harmless; only control characters are refused.
                 for arg in extra_args_list:
-                    if any(char in forbidden_chars for char in arg):
-                        forbidden = "".join(forbidden_chars)
-                        raise ValueError(f"Invalid characters in extra_args: {arg}. Forbidden: {forbidden}")
+                    if any(char in arg for char in "\0\r\n"):
+                        raise ValueError(f"Invalid control character in extra_args: {arg!r}")
+                    flag = arg.split("=", 1)[0]
+                    # argparse also accepts unique abbreviations such as --por.
+                    if flag != "--port" and len(flag) >= 4 and "--port".startswith(flag):
+                        raise ValueError(
+                            "extra_args must not override the configured worker port; "
+                            "set the port in the UI/config instead"
+                        )
                 cmd.extend(extra_args_list)
 
         if int(self._arg_value(cmd, "--port")) != int(worker_config["port"]):
             raise ValueError("extra_args must not override the configured worker port; set the port in the UI/config instead")
         self._add_worker_database(cmd, worker_config, comfy_root)
         return cmd
+
+
+def _split_extra_args(raw_args, windows=None):
+    """Split extra_args like the host shell would, keeping Windows backslashes.
+
+    POSIX splitting treats a backslash as an escape, so on Windows
+    ``--output-directory D:\\Out`` would become ``D:Out``.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    if not windows:
+        return shlex.split(raw_args)
+    # Quotes group words and are removed; backslashes stay literal.
+    args, current, quote, in_token = [], [], None, False
+    for char in raw_args:
+        if quote:
+            if char == quote:
+                quote = None
+            else:
+                current.append(char)
+        elif char in "\"'":
+            quote, in_token = char, True
+        elif char.isspace():
+            if in_token:
+                args.append("".join(current))
+                current, in_token = [], False
+        else:
+            current.append(char)
+            in_token = True
+    if quote:
+        raise ValueError("Unclosed quote in extra_args")
+    if in_token:
+        args.append("".join(current))
+    return args

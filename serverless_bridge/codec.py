@@ -6,6 +6,7 @@ The optional byte budget can lower, but never raise, MAX_PAYLOAD_BYTES.
 """
 
 import ctypes
+import math
 import sys
 
 import torch
@@ -54,6 +55,21 @@ def _tensor_size(kind, shape, itemsize, limit):
             raise ValueError("Tensor payload exceeds byte limit")
         size *= dimension
     return size
+
+
+def _all_finite(tensor):
+    """torch.isfinite(tensor).all() in one pass, without a full-size boolean mask.
+
+    Min/max reductions propagate NaN (as torch.maximum does), so a finite
+    minimum and maximum mean no NaN and no infinity anywhere.
+    """
+    if tensor.numel() == 0:
+        return True
+    try:
+        low, high = torch.aminmax(tensor)
+    except RuntimeError:  # A torch build without this CPU dtype kernel.
+        return bool(torch.isfinite(tensor).all().item())
+    return math.isfinite(low.item()) and math.isfinite(high.item())
 
 
 def _native_little_endian(payload, itemsize):
@@ -118,7 +134,7 @@ def encode_payload(kind: str, value, *, max_bytes: int = MAX_PAYLOAD_BYTES) -> t
     shape = list(value.shape)
     size = _tensor_size(kind, shape, itemsize, limit)
     tensor = value.detach().resolve_neg().contiguous()
-    if not torch.isfinite(tensor).all().item():
+    if not _all_finite(tensor):
         raise ValueError("Tensor values must be finite")
     # A uint16 view preserves BF16 bits without conversion through float32.
     if tensor.dtype == torch.bfloat16:
@@ -183,13 +199,14 @@ def decode_payload(kind: str, descriptor: dict, payload: bytes, *, max_bytes: in
     sample_rate = _sample_rate(descriptor["sample_rate"]) if kind == "AUDIO" else None
 
     # frombuffer is always CPU. Copy immutable wire bytes into a writable private
-    # buffer, then clone so the returned tensor owns its storage independently.
+    # buffer; the returned tensor keeps that buffer alive, so it owns its storage
+    # independently of the payload without a second full-size copy.
     buffer = bytearray(_native_little_endian(payload, itemsize))
     storage_dtype = torch.uint16 if dtype == torch.bfloat16 else dtype
     tensor = torch.frombuffer(buffer, dtype=storage_dtype).view(dtype)
-    if not torch.isfinite(tensor).all().item():
+    if not _all_finite(tensor):
         raise ValueError("Tensor payload values must be finite")
-    tensor = tensor.clone().reshape(descriptor["shape"])
+    tensor = tensor.reshape(descriptor["shape"])
     if kind == "AUDIO":
         return {"waveform": tensor, "sample_rate": sample_rate}
     return tensor

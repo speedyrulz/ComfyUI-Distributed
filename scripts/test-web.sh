@@ -23,7 +23,7 @@ fi
 cd "${REPO_ROOT}"
 
 if [[ "${1:-}" == "--watch" ]]; then
-    exec npx vitest web/tests
+    exec npx vitest tests/web
 fi
 
-exec npx vitest run web/tests
+exec npx vitest run tests/web

@@ -168,3 +168,24 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.wait_for_execution("execution")
         api.submit.assert_not_awaited()
         self.assertEqual(self.manager.ledger.all()[0]["status"], "TIMED_OUT")
+
+
+class SecretStoreErrorTests(unittest.IsolatedAsyncioTestCase):
+    """A key store that cannot be used must say why, not 'check the API key'."""
+
+    async def test_key_store_error_reaches_the_user_as_its_own_message(self):
+        class StoreError(RuntimeError):
+            pass
+
+        class UnsupportedSecrets:
+            def get(self, worker_id):
+                raise StoreError("Serverless credential storage is currently supported on POSIX masters only")
+
+        with tempfile.TemporaryDirectory() as temp:
+            manager = runtime.ServerlessManager(
+                types.SimpleNamespace(distributed_pending_jobs={}, distributed_jobs_lock=asyncio.Lock()),
+                UnsupportedSecrets(), Path(temp) / "jobs.json", AsyncMock(return_value=object()))
+            worker = {"id": "pool", "endpoint_id": "ep1", "type": "serverless"}
+            with self.assertRaises(runtime.RunpodError) as caught:
+                await manager.health(worker, fresh=True)
+        self.assertIn("POSIX masters only", str(caught.exception))

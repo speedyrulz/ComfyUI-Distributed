@@ -1,8 +1,20 @@
 import importlib.util
+import os
 import sys
 import types
 import unittest
 from pathlib import Path
+
+
+def _register_real_media_paths(package_name, utils_pkg):
+    """Load the real utils/media_paths.py into the synthetic test package."""
+    path = Path(__file__).resolve().parents[2] / "utils" / "media_paths.py"
+    spec = importlib.util.spec_from_file_location(f"{package_name}.utils.media_paths", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[f"{package_name}.utils.media_paths"] = module
+    spec.loader.exec_module(module)
+    utils_pkg.media_paths = module
+    return module
 
 
 def _load_media_sync_module():
@@ -28,6 +40,7 @@ def _load_media_sync_module():
     utils_pkg = types.ModuleType(f"{package_name}.utils")
     utils_pkg.__path__ = []
     sys.modules[f"{package_name}.utils"] = utils_pkg
+    _register_real_media_paths(package_name, utils_pkg)
 
     logging_module = types.ModuleType(f"{package_name}.utils.logging")
     logging_module.debug_log = lambda *_args, **_kwargs: None
@@ -383,7 +396,10 @@ class MediaSyncSpeedTests(unittest.IsolatedAsyncioTestCase):
         self.video = self.root / "clip.mp4"
         self.video.write_bytes(b"v" * 4096)
         self.folder_paths = types.SimpleNamespace(
-            get_annotated_filepath=lambda name: str(self.root / name))
+            get_annotated_filepath=lambda name: str(self.root / name),
+            get_input_directory=lambda: str(self.root),
+            get_output_directory=lambda: str(self.root),
+            get_temp_directory=lambda: str(self.root))
         from unittest import mock
         self.modules_patch = mock.patch.dict(sys.modules, {"folder_paths": self.folder_paths})
         self.modules_patch.start()
@@ -393,16 +409,39 @@ class MediaSyncSpeedTests(unittest.IsolatedAsyncioTestCase):
         self.modules_patch.stop()
         self.tmp.cleanup()
 
+    async def test_reference_outside_comfyui_folders_is_not_uploaded(self):
+        import tempfile
+        from unittest.mock import AsyncMock, patch
+        with tempfile.TemporaryDirectory(prefix="media-sync-outside-") as outside:
+            secret = Path(outside) / "secret.png"
+            secret.write_bytes(b"not for workers")
+            relative = os.path.relpath(secret, self.root)
+            with self.assertRaises(FileNotFoundError):
+                ms._resolve_media_file(relative)
+            with self.assertRaises(FileNotFoundError):
+                ms._resolve_media_file(str(secret))
+            upload = AsyncMock()
+            with patch.object(ms, "_worker_has_media", AsyncMock(return_value=False)), \
+                 patch.object(ms, "_upload_media_to_worker", upload):
+                await ms.sync_worker_media({"id": "w1"}, {"1": {"inputs": {"image": relative}}})
+            upload.assert_not_awaited()
+
     async def test_worker_with_matching_file_is_skipped_without_reading_it(self):
         from unittest.mock import AsyncMock, patch
         prompt = {"1": {"inputs": {"video": "clip.mp4"}}}
         upload = AsyncMock()
-        with patch.object(ms, "_worker_has_media", AsyncMock(return_value=True)) as has_media, \
-             patch.object(ms, "_read_file_bytes_sync") as read_bytes, \
-             patch.object(ms, "_upload_media_to_worker", upload):
-            await ms.sync_worker_media({"id": "w1"}, prompt)
+        # Steady state on a platform whose stat tracks content changes: the
+        # hash is already cached (a cold file is read once, to hash it).
+        with patch.object(ms, "_stat_tracks_content_changes", lambda: True), \
+             patch.object(ms, "_HASH_RACY_WINDOW_NS", -1):
+            digest = ms._md5_file_cached(str(self.video))
+            with patch.object(ms, "_worker_has_media", AsyncMock(return_value=True)) as has_media, \
+                 patch.object(ms, "_read_file_bytes_sync") as read_bytes, \
+                 patch.object(ms, "open", side_effect=AssertionError("file was read"), create=True), \
+                 patch.object(ms, "_upload_media_to_worker", upload):
+                await ms.sync_worker_media({"id": "w1"}, prompt)
         has_media.assert_awaited_once()
-        self.assertEqual(has_media.await_args.args[1:3], ("clip.mp4", ms._md5_file_cached(str(self.video))))
+        self.assertEqual(has_media.await_args.args[1:3], ("clip.mp4", digest))
         read_bytes.assert_not_called()
         upload.assert_not_awaited()
         self.assertEqual(prompt["1"]["inputs"]["video"], "clip.mp4")
@@ -419,15 +458,24 @@ class MediaSyncSpeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(upload.await_args.kwargs["checked"])
         self.assertEqual(prompt["1"]["inputs"]["video"], "uploaded/clip.mp4")
 
-    def test_hash_is_cached_until_size_or_mtime_changes(self):
+    def test_hash_is_cached_until_the_file_changes(self):
         import os
+        from unittest.mock import patch
         path = str(self.video)
-        first = ms._md5_file_cached(path)
-        stat = os.stat(path)
-        # Same size and mtime: served from cache (proves no re-read).
-        self.video.write_bytes(b"w" * 4096)
-        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        self.assertEqual(ms._md5_file_cached(path), first)
-        # A real modification (new mtime) is re-hashed.
-        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
-        self.assertNotEqual(ms._md5_file_cached(path), first)
+        # Treat the just-written fixture as settled so its hash may be cached
+        # (-1, not 0: on a coarse clock the file's timestamp can equal "now").
+        # The cache key is tested as on a platform whose stat tracks content
+        # changes (POSIX); on Windows the cache is never reused at all.
+        with patch.object(ms, "_HASH_RACY_WINDOW_NS", -1), \
+             patch.object(ms, "_stat_tracks_content_changes", lambda: True):
+            first = ms._md5_file_cached(path)
+            # Unchanged file: served from cache without re-reading it.
+            with patch("builtins.open", side_effect=AssertionError("file was re-read")):
+                self.assertEqual(ms._md5_file_cached(path), first)
+            # Replaced by same-length content with the mtime restored: re-hashed.
+            stat = os.stat(path)
+            replacement = self.root / "clip.mp4.new"
+            replacement.write_bytes(b"w" * 4096)
+            os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            os.replace(replacement, path)
+            self.assertNotEqual(ms._md5_file_cached(path), first)

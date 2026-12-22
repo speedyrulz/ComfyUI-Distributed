@@ -12,12 +12,14 @@ export function setupInterceptor(extension) {
             const hasImageList = findNodesByClass(prompt.output, NODE_CLASSES.IMAGE_LIST_START).length > 0;
 
             if (hasCollector || hasDistUpscale || hasImageList) {
-                const result = await executeParallelDistributed(extension, prompt, number, ...rest);
-                // Immediate status check for instant feedback
-                checkAllWorkerStatuses(extension);
-                // Another check after a short delay to catch state changes
-                setTimeout(() => checkAllWorkerStatuses(extension), TIMEOUTS.POST_ACTION_DELAY);
-                return result;
+                try {
+                    return await executeParallelDistributed(extension, prompt, number, ...rest);
+                } finally {
+                    // Immediate status check for instant feedback
+                    checkAllWorkerStatuses(extension);
+                    // Another check after a short delay to catch state changes
+                    setTimeout(() => checkAllWorkerStatuses(extension), TIMEOUTS.POST_ACTION_DELAY);
+                }
             }
         }
         return extension.originalQueuePrompt(number, prompt, ...rest);
@@ -48,7 +50,7 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         if (!hasImageList && activeWorkers.length === 0 && enabledWorkers.length > 0) {
             extension.log("No active workers found. All enabled workers are offline.");
             if (extension.ui?.showToast) {
-                extension.ui.showToast(extension.app, "error", "All Workers Offline", 
+                extension.ui.showToast(extension.app, "error", "All workers offline", 
                     `${enabledWorkers.length} worker(s) enabled but all are offline or unreachable. Check worker connections and try again.`, 5000);
             }
             // Fall back to master-only execution, keeping the caller's queue
@@ -65,7 +67,9 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         if (isCloudflareHost && activeWorkers.length > 0) {
             // Try to verify if the cloudflare tunnel is actually up
             try {
-                const testUrl = `${window.location.protocol}//${masterHost}/prompt`;
+                // Cloudflare answers plain http with a redirect that has no CORS
+                // headers, which fails the fetch when the UI itself is on http.
+                const testUrl = `https://${masterHost}/prompt`;
                 const response = await fetch(testUrl, {
                     method: 'GET',
                     mode: 'cors',
@@ -78,15 +82,12 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
                 }
             } catch (error) {
                 // Cloudflare tunnel appears to be down
-                extension.log(`Master host ${masterHost} is not reachable - cloudflare tunnel may be down`, "error");
-
                 if (extension.ui?.showCloudflareWarning) {
                     extension.ui.showCloudflareWarning(extension, masterHost);
                 }
 
                 // Stop execution - workers won't be able to send results back
-                extension.log("Blocking execution - workers cannot reach master at cloudflare domain", "error");
-                return null; // This will prevent the workflow from running
+                throw new Error(`Master host ${masterHost} is not reachable - cloudflare tunnel may be down`);
             }
         }
 
@@ -112,10 +113,9 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         );
     } catch (error) {
         extension.log(`[exec:${traceExecutionId}] Distributed execution failed: ${error.message}`, "error");
-        if (extension.ui?.showToast) {
-            extension.ui.showToast(extension.app, "error", "Distributed Failed", error.message, 5000);
-        }
-        return null;
+        // ComfyUI shows a thrown error in its error dialog. A null result
+        // instead crashes the frontend when it reads prompt_id.
+        throw new Error(`Distributed run failed: ${error.message}`, { cause: error });
     }
 }
 

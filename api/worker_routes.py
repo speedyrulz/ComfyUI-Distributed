@@ -25,6 +25,7 @@ from ..utils.constants import CHUNK_SIZE
 from ..workers import get_worker_manager
 from ..workers.ports import allocate_worker_ports
 from .schemas import require_fields, validate_worker_id
+from .request_guard import same_origin_only
 from ..workers.detection import (
     get_machine_id,
     is_docker_environment,
@@ -46,6 +47,7 @@ WORKER_WS_MAX_MSG_SIZE = 100 * 1024 * 1024
 
 
 @server.PromptServer.instance.routes.get("/distributed/worker_ws")
+@same_origin_only
 async def worker_ws_endpoint(request):
     """WebSocket endpoint for worker prompt dispatch."""
     # Match ComfyUI's HTTP upload limit so large prompts are not closed with 1009.
@@ -132,6 +134,7 @@ async def worker_ws_endpoint(request):
 
 
 @server.PromptServer.instance.routes.post("/distributed/worker/clear_launching")
+@same_origin_only
 async def clear_launching_state(request):
     """Clear the launching flag when worker is confirmed running."""
     try:
@@ -156,6 +159,11 @@ async def clear_launching_state(request):
         return web.json_response({"status": "success"})
     except Exception as e:
         return await handle_api_error(request, e, 500)
+
+
+# ipconfig writes in the console's OEM code page, which text=True may not
+# decode; the IP addresses themselves are ASCII, so replace what cannot be read.
+_COMMAND_OUTPUT = {"capture_output": True, "text": True, "errors": "replace", "timeout": 5}
 
 
 def get_network_ips():
@@ -188,7 +196,7 @@ def get_network_ips():
     try:
         if platform.system() == "Windows":
             # Windows ipconfig
-            result = subprocess.run(["ipconfig"], capture_output=True, text=True)
+            result = subprocess.run(["ipconfig"], **_COMMAND_OUTPUT)
             lines = result.stdout.split('\n')
             for i, line in enumerate(lines):
                 if 'IPv4' in line and i + 1 < len(lines):
@@ -198,10 +206,10 @@ def get_network_ips():
         else:
             # Unix/Linux/Mac ifconfig or ip addr
             try:
-                result = subprocess.run(["ip", "addr"], capture_output=True, text=True)
+                result = subprocess.run(["ip", "addr"], **_COMMAND_OUTPUT)
             except (FileNotFoundError, OSError):
                 try:
-                    result = subprocess.run(["ifconfig"], capture_output=True, text=True)
+                    result = subprocess.run(["ifconfig"], **_COMMAND_OUTPUT)
                 except (FileNotFoundError, OSError):
                     result = None
 
@@ -212,7 +220,7 @@ def get_network_ips():
                     ip = match.group(1)
                     if ip and ip not in ips:
                         ips.append(ip)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
     return ips
@@ -415,6 +423,7 @@ def _find_worker_by_id(config, worker_id):
 
 
 @server.PromptServer.instance.routes.get("/distributed/local_log")
+@same_origin_only
 async def get_local_log_endpoint(request):
     """Return this instance's in-memory ComfyUI log buffer."""
     try:
@@ -460,6 +469,7 @@ async def get_local_log_endpoint(request):
 
 
 @server.PromptServer.instance.routes.get("/distributed/network_info")
+@same_origin_only
 async def get_network_info_endpoint(request):
     """Get network interfaces and recommend best IP for master."""
     try:
@@ -499,6 +509,7 @@ async def get_system_info_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 @server.PromptServer.instance.routes.post("/distributed/launch_worker")
+@same_origin_only
 async def launch_worker_endpoint(request):
     """Launch a worker process from the UI."""
     try:
@@ -566,6 +577,7 @@ async def launch_worker_endpoint(request):
 
 
 @server.PromptServer.instance.routes.post("/distributed/stop_worker")
+@same_origin_only
 async def stop_worker_endpoint(request):
     """Stop a worker process that was launched from the UI."""
     try:
@@ -580,7 +592,9 @@ async def stop_worker_endpoint(request):
         if not validate_worker_id(worker_id, config):
             return await handle_api_error(request, f"Worker {worker_id} not found", 404)
 
-        success, message = wm.stop_worker(worker_id)
+        # Waiting for the process tree to exit can take seconds; keep the loop free.
+        loop = asyncio.get_running_loop()
+        success, message = await loop.run_in_executor(None, wm.stop_worker, worker_id)
         
         if success:
             return web.json_response({"status": "success", "message": message})
@@ -596,6 +610,7 @@ async def stop_worker_endpoint(request):
 
 
 @server.PromptServer.instance.routes.get("/distributed/managed_workers")
+@same_origin_only
 async def get_managed_workers_endpoint(request):
     """Get list of workers managed by this UI instance."""
     try:
@@ -608,13 +623,35 @@ async def get_managed_workers_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 
+async def _local_worker_status(worker):
+    """Probe one enabled local worker and return its status entry."""
+    offline = {"online": False, "enabled": True, "processing": False, "queue_count": 0}
+    try:
+        data = await probe_worker(build_worker_url(worker), timeout=2.0)
+    except asyncio.TimeoutError:
+        return {**offline, "error": "Timeout"}
+    except Exception as e:
+        return {**offline, "error": str(e)}
+    if data is None:
+        return {**offline, "error": "Unavailable"}
+    queue_remaining = data.get("exec_info", {}).get("queue_remaining", 0)
+    return {
+        "online": True,
+        "enabled": True,
+        "processing": queue_remaining > 0,
+        "queue_count": queue_remaining
+    }
+
+
 @server.PromptServer.instance.routes.get("/distributed/local-worker-status")
+@same_origin_only
 async def get_local_worker_status_endpoint(request):
     """Check status of all local workers (localhost/no host specified)."""
     try:
         config = load_config()
         worker_statuses = {}
-        
+        probes = []
+
         for worker in config.get("workers", []):
             # Serverless pools have no host, port, or local process.
             if worker.get("type") == "serverless":
@@ -623,8 +660,7 @@ async def get_local_worker_status_endpoint(request):
             host = normalize_host(worker.get("host")) or ""
             if not host or host in ["localhost", "127.0.0.1"]:
                 worker_id = worker["id"]
-                port = worker["port"]
-                
+
                 # Check if worker is enabled
                 if not worker.get("enabled", False):
                     worker_statuses[worker_id] = {
@@ -634,44 +670,17 @@ async def get_local_worker_status_endpoint(request):
                         "queue_count": 0
                     }
                     continue
-                
-                # Try to connect to worker
-                try:
-                    worker_url = build_worker_url(worker)
-                    data = await probe_worker(worker_url, timeout=2.0)
-                    if data is None:
-                        worker_statuses[worker_id] = {
-                            "online": False,
-                            "enabled": True,
-                            "processing": False,
-                            "queue_count": 0,
-                            "error": "Unavailable",
-                        }
-                        continue
-                    queue_remaining = data.get("exec_info", {}).get("queue_remaining", 0)
-                    worker_statuses[worker_id] = {
-                        "online": True,
-                        "enabled": True,
-                        "processing": queue_remaining > 0,
-                        "queue_count": queue_remaining
-                    }
-                except asyncio.TimeoutError:
-                    worker_statuses[worker_id] = {
-                        "online": False,
-                        "enabled": True,
-                        "processing": False,
-                        "queue_count": 0,
-                        "error": "Timeout"
-                    }
-                except Exception as e:
-                    worker_statuses[worker_id] = {
-                        "online": False,
-                        "enabled": True,
-                        "processing": False,
-                        "queue_count": 0,
-                        "error": str(e)
-                    }
-        
+                worker_statuses[worker_id] = None  # Keep config order.
+                probes.append((worker_id, worker))
+
+        # Probe all enabled local workers at once: one offline worker no longer
+        # adds its 2 s timeout to every other worker's status.
+        results = await asyncio.gather(
+            *(_local_worker_status(worker) for _worker_id, worker in probes)
+        )
+        for (worker_id, _worker), status in zip(probes, results):
+            worker_statuses[worker_id] = status
+
         return web.json_response({
             "status": "success",
             "worker_statuses": worker_statuses
@@ -682,6 +691,7 @@ async def get_local_worker_status_endpoint(request):
 
 
 @server.PromptServer.instance.routes.get("/distributed/worker_log/{worker_id}")
+@same_origin_only
 async def get_worker_log_endpoint(request):
     """Get log content for a specific worker."""
     try:
@@ -733,6 +743,7 @@ async def get_worker_log_endpoint(request):
 
 
 @server.PromptServer.instance.routes.get("/distributed/remote_worker_log/{worker_id}")
+@same_origin_only
 async def get_remote_worker_log_endpoint(request):
     """Proxy a remote worker log request to the worker's local in-memory log endpoint."""
     try:

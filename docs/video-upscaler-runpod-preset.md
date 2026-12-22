@@ -12,8 +12,8 @@
 	- PRESET_VIDEO_UPSCALER: set to true. This will download everything you need.
 5. Deploy your pod.
 6. Once pod setup is complete, connect to ComfyUI running on your pod.
-7. In ComfyUI, open the GPU panel on the left.
-> If you set SAGE_ATTENTION to true, add "--use-sage-attention" to Extra Args on the workers.
+7. In ComfyUI, open the **Distributed** panel on the left.
+> If you set SAGE_ATTENTION to true, add `--use-sage-attention` to **Extra arguments** on the workers.
 8. Launch the workers.
 9. [Load the workflow.](https://github.com/robertvoy/ComfyUI-Distributed/blob/main/workflows/distributed-upscale-video.json)
 10. Upload video, add prompt and run workflow.

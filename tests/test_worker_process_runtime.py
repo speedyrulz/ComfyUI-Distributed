@@ -2,6 +2,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 from argparse import Namespace
@@ -47,6 +48,9 @@ def _load_process_module(module_filename: str):
     process_module.get_python_executable = lambda: "/usr/bin/test-python"
     process_module.is_process_alive = lambda _pid: False
     process_module.terminate_process = lambda *_args, **_kwargs: None
+    process_module.get_process_create_time = lambda _pid: None
+    process_module.create_times_match = lambda actual, expected: actual == expected
+    process_module.open_verified_process = lambda *_args, **_kwargs: None
     sys.modules[f"{package_name}.utils.process"] = process_module
 
     config_module = types.ModuleType(f"{package_name}.utils.config")
@@ -78,17 +82,46 @@ launch_builder_module = _load_process_module("launch_builder.py")
 
 
 class ComfyRootDiscoveryTests(unittest.TestCase):
+    # Absolute on every OS (a drive letter on Windows), so abspath leaves them alone.
+    OPT_ROOT = os.path.abspath(os.path.join(os.sep, "opt", "ComfyUI"))
+    SRV_ROOT = os.path.abspath(os.path.join(os.sep, "srv", "ComfyUI"))
+
     def test_prefers_loaded_comfyui_module_path(self):
         discovery = root_discovery_module.ComfyRootDiscovery()
-        server_module = types.SimpleNamespace(__file__="/opt/ComfyUI/server.py")
+        server_module = types.SimpleNamespace(__file__=os.path.join(self.OPT_ROOT, "server.py"))
 
         def fake_exists(path):
-            return path == "/opt/ComfyUI/main.py"
+            return path == os.path.join(self.OPT_ROOT, "main.py")
 
         with patch.dict(sys.modules, {"server": server_module}, clear=False), \
              patch.object(root_discovery_module.os.path, "exists", side_effect=fake_exists), \
              patch.dict(root_discovery_module.os.environ, {}, clear=True):
-            self.assertEqual(discovery.find_comfy_root(), "/opt/ComfyUI")
+            self.assertEqual(discovery.find_comfy_root(), self.OPT_ROOT)
+
+    def _find_without_runtime_hints(self, exists):
+        discovery = root_discovery_module.ComfyRootDiscovery()
+        module_file = os.path.join(self.SRV_ROOT, "custom_nodes", "ComfyUI-Distributed",
+                                   "workers", "process", "root_discovery.py")
+        no_modules = {"server": None, "folder_paths": None, "main": None}
+        with patch.dict(sys.modules, no_modules, clear=False), \
+             patch.object(root_discovery_module, "__file__", module_file), \
+             patch.object(root_discovery_module.os.path, "exists", side_effect=exists), \
+             patch.dict(root_discovery_module.os.environ, {}, clear=True):
+            return discovery.find_comfy_root()
+
+    def test_custom_nodes_layout_finds_the_comfyui_folder_not_the_extension(self):
+        checked = []
+
+        def fake_exists(path):
+            checked.append(path)
+            return path == os.path.join(self.SRV_ROOT, "main.py")
+
+        self.assertEqual(self._find_without_runtime_hints(fake_exists), self.SRV_ROOT)
+        # Found by going up from custom_nodes, before the Docker paths are tried.
+        self.assertNotIn("/basedir", checked)
+
+    def test_last_resort_guess_is_the_comfyui_folder(self):
+        self.assertEqual(self._find_without_runtime_hints(lambda path: False), self.SRV_ROOT)
 
 
 class LaunchCommandBuilderTests(unittest.TestCase):
@@ -227,9 +260,23 @@ class LaunchCommandBuilderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "main.py").touch()
-            for extra in ["--port 8189", "--port=8189"]:
+            for extra in ["--port 8189", "--port=8189", "--por 8189", "--po=8189"]:
                 with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "configured worker port"):
                     self.build_command(root, {"id": "worker-a", "port": 8190, "extra_args": extra})
+
+    def test_extra_args_keep_windows_paths_and_shell_characters(self):
+        split = launch_builder_module._split_extra_args
+        self.assertEqual(
+            split(r'--output-directory D:\ComfyOut --temp-directory "C:\Program Files (x86)\Tmp"', windows=True),
+            ["--output-directory", r"D:\ComfyOut", "--temp-directory", r"C:\Program Files (x86)\Tmp"],
+        )
+        self.assertEqual(split(r'--input-directory="E:\In Put"', windows=True), [r"--input-directory=E:\In Put"])
+        self.assertEqual(split("--preview-method auto 'a b'", windows=False), ["--preview-method", "auto", "a b"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").touch()
+            cmd = self.build_command(root, {"id": "worker-a", "port": 8190, "extra_args": "--output-directory '/out (1)'"})
+            self.assertIn("/out (1)", cmd)
 
     def test_inherits_runtime_layout_args_for_desktop(self):
         builder = launch_builder_module.LaunchCommandBuilder()
@@ -332,6 +379,45 @@ class ProcessLaunchPortTests(unittest.TestCase):
                 lifecycle_module.ProcessLifecycle(manager).launch_worker({"id": "manual", "port": 8189})
         spawn.assert_not_called()
         self.assertEqual(manager.processes, {})
+
+    def test_concurrent_launches_of_one_worker_start_one_process(self):
+        import threading
+        lifecycle_module = _load_process_module("lifecycle.py")
+        with tempfile.TemporaryDirectory() as directory:
+            manager = types.SimpleNamespace(
+                find_comfy_root=lambda: directory,
+                build_launch_command=lambda _worker, _root: ["python", "main.py", "--port", "8190"],
+                processes={}, save_processes=lambda: None,
+            )
+            pids = iter([1000, 1001])
+            spawned, errors = [], []
+
+            def fake_popen(*_args, **_kwargs):
+                time.sleep(0.05)  # Widen the window between the check and the record.
+                pid = next(pids)
+                spawned.append(pid)
+                return types.SimpleNamespace(pid=pid, poll=lambda: None)
+
+            lifecycle = lifecycle_module.ProcessLifecycle(manager)
+
+            def launch():
+                try:
+                    lifecycle.launch_worker({"id": "manual", "port": 8190})
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+            with patch.object(lifecycle_module, "validate_worker_port"), \
+                 patch.object(lifecycle_module, "get_process_create_time", return_value=None, create=True), \
+                 patch.object(lifecycle_module.subprocess, "Popen", side_effect=fake_popen):
+                threads = [threading.Thread(target=launch) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+            self.assertEqual(spawned, [1000])
+            self.assertEqual(errors, ["Worker is already running"])
+            self.assertEqual(manager.processes["manual"]["pid"], 1000)
+            self.assertIn("_manual_", os.path.basename(manager.processes["manual"]["log_file"]))
 
     def test_available_port_reaches_existing_launch_path(self):
         lifecycle_module = _load_process_module("lifecycle.py")

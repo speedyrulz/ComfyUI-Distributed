@@ -371,6 +371,32 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queued["image_idx"], 2)
         self.assertIn("image", queued)
 
+    async def test_bad_numbers_and_images_are_rejected_with_400(self):
+        prompt_server = usdu_routes._prompt_server_holder["value"]
+        prompt_server.distributed_pending_tile_jobs["job-t"] = usdu_routes._TileJobState("job-t")
+        prompt_server.distributed_pending_tile_jobs["job-i"] = usdu_routes._ImageJobState("job-i")
+        cases = [
+            (usdu_routes.submit_tiles_endpoint,
+             {"multi_job_id": "job-t", "worker_id": "w", "batch_size": "two"}, {"content-length": "128"}),
+            (usdu_routes.submit_tiles_endpoint,
+             {"multi_job_id": "job-t", "worker_id": "w", "batch_size": "-1"}, {}),
+            (usdu_routes.submit_tiles_endpoint,
+             {"multi_job_id": "job-t", "worker_id": "w"}, {"content-length": "lots"}),
+            (usdu_routes.submit_image_endpoint,
+             {"multi_job_id": "job-i", "worker_id": "w", "image_idx": "x",
+              "full_image": _UploadField(_tiny_png_bytes())}, {}),
+            (usdu_routes.submit_image_endpoint,
+             {"multi_job_id": "job-i", "worker_id": "w", "image_idx": "0",
+              "full_image": _UploadField(b"not an image")}, {}),
+            (usdu_routes.submit_image_endpoint,
+             {"multi_job_id": "job-i", "worker_id": "w", "image_idx": "0",
+              "full_image": "plain text"}, {}),
+        ]
+        for endpoint, payload, headers in cases:
+            with self.subTest(endpoint=endpoint.__name__, payload=payload, headers=headers):
+                response = await endpoint(_FakeRequest(post_payload=payload, headers=headers))
+                self.assertEqual(response.status, 400)
+
     async def test_job_status_endpoint_reports_ready(self):
         prompt_server = usdu_routes._prompt_server_holder["value"]
         prompt_server.distributed_pending_tile_jobs["job-6"] = usdu_routes._TileJobState("job-6")

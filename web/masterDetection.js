@@ -8,6 +8,8 @@ export async function detectMasterIP(extension) {
         }
 
         const data = await extension.api.getNetworkInfo();
+        // The panel reads this once instead of on every redraw.
+        extension.networkInfoLoaded = true;
         extension.log("Network info: " + JSON.stringify(data), "debug");
 
         if (data.cuda_device !== null && data.cuda_device !== undefined) {
@@ -100,7 +102,7 @@ export async function detectMasterIP(extension) {
                     if (extension.app.extensionManager?.toast) {
                         extension.app.extensionManager.toast.add({
                             severity: "success",
-                            summary: "Workers Auto-populated",
+                            summary: "Workers added automatically",
                             detail: `Automatically created ${newWorkers.length} workers based on detected CUDA devices`,
                             life: 5000,
                         });
@@ -132,7 +134,7 @@ export async function detectMasterIP(extension) {
             if (extension.app.extensionManager?.toast) {
                 extension.app.extensionManager.toast.add({
                     severity: "info",
-                    summary: "Runpod Auto-Configuration",
+                    summary: "Runpod set up automatically",
                     detail: `Master host set to ${runpodHost} with --listen flag for workers`,
                     life: 5000,
                 });

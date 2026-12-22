@@ -1,5 +1,5 @@
 import { BUTTON_STYLES } from '../constants.js';
-import { cancelWorkerSettings, deleteWorker, isRemoteWorker, saveWorkerSettings, testServerlessWorker } from '../workerSettings.js';
+import { cancelWorkerSettings, deleteWorker, isRemoteWorker, savedWorkerType, saveWorkerSettings, testServerlessWorker } from '../workerSettings.js';
 
 export const IMAGES_PER_RUN_TOOLTIP =
     "Separate Runpod jobs submitted each run, all at once. Runpod's max workers decides how many GPUs actually run them.";
@@ -19,7 +19,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
 
     const typeLabel = document.createElement("label");
     typeLabel.htmlFor = `worker-type-${worker.id}`;
-    typeLabel.textContent = "Worker Type:";
+    typeLabel.textContent = "Worker type:";
     typeLabel.style.cssText = "font-size: 12px; color: var(--dist-label-text, #ccc);";
 
     const typeSelect = document.createElement("select");
@@ -52,7 +52,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     runpodText.id = `runpod-text-${worker.id}`;
     runpodText.href = "https://github.com/robertvoy/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md#cloud-workers";
     runpodText.target = "_blank";
-    runpodText.textContent = "Deploy Cloud Worker with Runpod";
+    runpodText.textContent = "Deploy a cloud worker with Runpod";
     runpodText.style.cssText = "font-size: 12px; color: #4a90e2; text-decoration: none; margin-top: 4px; display: none; cursor: pointer;";
 
     const updateWorkerType = (workerType, applyDefaults = false) => {
@@ -126,12 +126,12 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     portGroup.group.id = `port-group-${worker.id}`;
     form.appendChild(portGroup.group);
 
-    const cudaGroup = ui.createFormGroup("CUDA Device:", worker.cuda_device || 0, `cuda-${worker.id}`, "number");
+    const cudaGroup = ui.createFormGroup("CUDA device:", worker.cuda_device || 0, `cuda-${worker.id}`, "number");
     cudaGroup.group.id = `cuda-group-${worker.id}`;
     cudaGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "none" : "flex";
     form.appendChild(cudaGroup.group);
 
-    const argsGroup = ui.createFormGroup("Extra Args:", worker.extra_args || "", `args-${worker.id}`);
+    const argsGroup = ui.createFormGroup("Extra arguments:", worker.extra_args || "", `args-${worker.id}`);
     argsGroup.group.id = `args-group-${worker.id}`;
     argsGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "none" : "flex";
     form.appendChild(argsGroup.group);
@@ -167,7 +167,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     mediaProfileGroup.appendChild(mediaProfileSelect);
     form.appendChild(mediaProfileGroup);
 
-    const apiKeyGroup = ui.createFormGroup("Runpod API Key (write-only):", "", `api-key-${worker.id}`, "password", worker.api_key_configured ? "Leave blank to keep saved API key" : "Runpod API key");
+    const apiKeyGroup = ui.createFormGroup("Runpod API key (write-only):", "", `api-key-${worker.id}`, "password", worker.api_key_configured ? "Leave blank to keep saved API key" : "Runpod API key");
     apiKeyGroup.group.id = `api-key-group-${worker.id}`;
     apiKeyGroup.input.autocomplete = "new-password";
     apiKeyGroup.input.spellcheck = false;
@@ -192,7 +192,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
             : "";
     clearApiKeyInput.disabled = Boolean(clearApiKeyBlockedReason);
     clearApiKeyGroup.title = clearApiKeyBlockedReason || "Remove the saved Runpod API key when you save.";
-    clearApiKeyLabel.style.cssText = clearApiKeyBlockedReason ? "opacity: 0.5; cursor: not-allowed;" : "cursor: pointer;";
+    clearApiKeyLabel.style.cssText = clearApiKeyBlockedReason ? "opacity: 0.45; cursor: not-allowed;" : "cursor: pointer;";
     clearApiKeyGroup.appendChild(clearApiKeyInput);
     clearApiKeyGroup.appendChild(clearApiKeyLabel);
     clearApiKeyInput.onchange = () => {
@@ -219,7 +219,7 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     timeoutGroup.group.style.display = "none";
     form.appendChild(timeoutGroup.group);
 
-    const testServerlessButton = ui.createButton("Test Saved Endpoint", () => testServerlessWorker(extension, worker.id));
+    const testServerlessButton = ui.createButton("Test saved endpoint", () => testServerlessWorker(extension, worker.id));
     testServerlessButton.id = `test-serverless-${worker.id}`;
     testServerlessButton.title = "Test the saved Runpod endpoint without submitting inference";
     testServerlessButton.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.workerControl;
@@ -229,7 +229,18 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     testServerlessGroup.appendChild(testServerlessButton);
     form.appendChild(testServerlessGroup);
 
-    const saveBtn = ui.createButton("Save", () => saveWorkerSettings(extension, worker.id), "background-color: #4a7c4a;");
+    // Busy while saving, so a second press cannot send the settings twice.
+    const saveBtn = ui.createButton("Save", async () => {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving…";
+        try {
+            await saveWorkerSettings(extension, worker.id);
+        } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Save";
+        }
+    }, "background-color: #4a7c4a;");
     saveBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.success;
 
     const cancelBtn = ui.createButton("Cancel", () => cancelWorkerSettings(extension, worker.id), "background-color: #555;");
@@ -237,22 +248,16 @@ export function createWorkerSettingsForm(ui, extension, worker) {
 
     const deleteBtn = ui.createButton("Delete", () => deleteWorker(extension, worker.id), "background-color: #7c4a4a;");
     deleteBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.error + BUTTON_STYLES.marginLeftAuto;
+    deleteBtn.classList.add("dist-button--danger");
 
     const buttonGroup = ui.createButtonGroup([saveBtn, cancelBtn, deleteBtn], " margin-top: 8px;");
     form.appendChild(buttonGroup);
 
-    typeSelect.onchange = (event) => updateWorkerType(event.target.value, true);
+    // Cancel puts the saved type back with { resetting: true }: show its
+    // fields without applying the defaults of a newly picked type.
+    typeSelect.onchange = (event) => updateWorkerType(event.target.value, !event?.resetting);
 
-    if (worker.type === "serverless") {
-        typeSelect.value = "serverless";
-    } else if (worker.type === "cloud") {
-        typeSelect.value = "cloud";
-        runpodText.style.display = "block";
-    } else if (isRemoteWorker(extension, worker)) {
-        typeSelect.value = "remote";
-    } else {
-        typeSelect.value = "local";
-    }
+    typeSelect.value = savedWorkerType(extension, worker);
 
     updateWorkerType(typeSelect.value);
 

@@ -1,5 +1,6 @@
 """Managed worker PIDs are only adopted or killed when they are provably ours."""
 import atexit
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -46,6 +47,14 @@ def _load_modules():
 
 config_module, logging_module, manager_module, lifecycle_module = _load_modules()
 process_module = sys.modules[f"{_PACKAGE}.utils.process"]
+
+
+@contextmanager
+def _patch_start_id(**kwargs):
+    """Patch the start id where lifecycle saves it and where utils.process verifies it."""
+    with patch.object(lifecycle_module, "get_process_start_id", **kwargs), \
+         patch.object(process_module, "get_process_start_id", **kwargs):
+        yield
 
 
 class WorkerPidIdentityTests(unittest.TestCase):
@@ -134,7 +143,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
         entry = self._entry(child.pid, create_time - 13.0)
         entry["start_id"] = "boot-1:4242"
         self._save_managed({"w1": entry})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value="boot-1:4242"):
+        with _patch_start_id(return_value="boot-1:4242"):
             manager = manager_module.WorkerProcessManager()
             self.assertEqual(manager.processes["w1"]["pid"], child.pid)
             success, _message = manager.stop_worker("w1")
@@ -146,7 +155,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
         entry = self._entry(child.pid, create_time)
         entry["start_id"] = "boot-1:4242"
         self._save_managed({"w1": entry})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value="boot-1:9999"):
+        with _patch_start_id(return_value="boot-1:9999"):
             manager = manager_module.WorkerProcessManager()
         self.assertNotIn("w1", manager.processes)
         self.assertIsNone(child.poll())
@@ -155,7 +164,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
         # A reused PID that runs main.py --port 8199 must not be adopted (and later killed).
         child, create_time = self._spawn(os.path.join("ComfyUI", "main.py"), "--port", "8199")
         self._save_managed({"w1": self._entry(child.pid, create_time - 13.0)})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value=None):
+        with _patch_start_id(return_value=None):
             manager = manager_module.WorkerProcessManager()
         self.assertNotIn("w1", manager.processes)
         self.assertIsNone(child.poll())
@@ -165,7 +174,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
         entry = self._entry(child.pid, None)
         entry["start_id"] = "boot-1:4242"
         self._save_managed({"w1": entry})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value=None):
+        with _patch_start_id(return_value=None):
             manager = manager_module.WorkerProcessManager()
         self.assertNotIn("w1", manager.processes)
 
@@ -174,7 +183,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
         entry = self._entry(child.pid, create_time)
         entry["start_id"] = "boot-1:4242"
         self._save_managed({"w1": entry})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value=None):
+        with _patch_start_id(return_value=None):
             manager = manager_module.WorkerProcessManager()
         self.assertNotIn("w1", manager.processes)
         self.assertIsNone(child.poll())
@@ -184,7 +193,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
         replaced.is_running.return_value = False
         self._save_managed({"w1": self._entry(4242, 123.0)})
         with patch.object(lifecycle_module, "open_verified_process", return_value=replaced), \
-             patch.object(lifecycle_module, "get_process_start_id", return_value="boot-1:5"):
+             _patch_start_id(return_value="boot-1:5"):
             manager = manager_module.WorkerProcessManager()
         self.assertNotIn("w1", manager.processes)
         self.assertEqual(self._saved_managed(), {})
@@ -201,7 +210,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
     def test_entry_verified_by_creation_time_gains_and_persists_a_start_id(self):
         child, create_time = self._spawn()
         self._save_managed({"w1": self._entry(child.pid, create_time)})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value="boot-1:7"):
+        with _patch_start_id(return_value="boot-1:7"):
             manager = manager_module.WorkerProcessManager()
         self.assertEqual(manager.processes["w1"]["start_id"], "boot-1:7")
         # Saved right away, not only on a later save.
@@ -210,7 +219,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
     def test_legacy_entry_verified_by_port_gains_and_persists_a_start_id(self):
         child, _ = self._spawn(os.path.join("ComfyUI", "main.py"), "--port", "8199")
         self._save_managed({"w1": self._entry(child.pid, None)})
-        with patch.object(lifecycle_module, "get_process_start_id", return_value="boot-1:8"):
+        with _patch_start_id(return_value="boot-1:8"):
             manager = manager_module.WorkerProcessManager()
         self.assertEqual(manager.processes["w1"]["pid"], child.pid)
         self.assertEqual(self._saved_managed()["w1"]["start_id"], "boot-1:8")
@@ -354,14 +363,35 @@ class WorkerPidIdentityTests(unittest.TestCase):
         self.assertEqual(saved["master"]["host"], "from-transaction")
         self.assertIn("w1", saved["managed_processes"])
 
-    def test_cleanup_all_clears_managed_processes_under_the_lock(self):
+    def test_cleanup_all_clears_managed_processes(self):
         self._save_managed({"w1": self._entry(424242, 1.0)})
         manager = manager_module.WorkerProcessManager()
         manager.processes.clear()
-        with patch.object(lifecycle_module, "config_update", wraps=lifecycle_module.config_update) as update:
-            manager.cleanup_all()
-        update.assert_called_once()
+        manager.cleanup_all()
         self.assertEqual(self._saved_managed(), {})
+
+    def test_cleanup_all_keeps_a_worker_that_failed_to_stop(self):
+        child, create_time = self._spawn()
+        manager = manager_module.WorkerProcessManager()
+        manager.processes["w1"] = self._restored(child, create_time)
+        with patch.object(manager._lifecycle, "stop_worker", return_value=(False, "Failed to stop worker process")):
+            manager.cleanup_all()
+        self.assertIn("w1", self._saved_managed())
+
+
+
+class CudaDeviceValidationTests(unittest.TestCase):
+    def test_accepted_values(self):
+        cases = {None: "0", 0: "0", 3: "3", "1": "1", " 0, 1 ": "0,1", "": "",
+                 "GPU-8f2a1c3e-0000-1111": "GPU-8f2a1c3e-0000-1111"}
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(lifecycle_module.cuda_visible_devices(value), expected)
+
+    def test_rejected_values(self):
+        for value in (True, -1, 1.5, "cuda:0", "0;rm", "0,,1", "abc", [0]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                lifecycle_module.cuda_visible_devices(value)
 
 
 if __name__ == "__main__":

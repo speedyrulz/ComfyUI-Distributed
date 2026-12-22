@@ -182,6 +182,18 @@ def _encode_still(frame, fmt, quality, limit):
     return sink.getvalue()
 
 
+def _mux(container, packet):
+    """Mux one encoded packet; repair a decode time later than its display time.
+
+    libx265 returns an uninitialised DTS for streams of one or two frames, so
+    the Matroska muxer refuses some of them at random. Matroska stores no DTS,
+    and a valid stream never has DTS > PTS, so this changes nothing else.
+    """
+    if packet.pts is not None and packet.dts is not None and packet.dts > packet.pts:
+        packet.dts = packet.pts
+    container.mux(packet)
+
+
 def _encode_video(frames, fmt, quality, height, width, limit):
     import numpy as np
     av = _import_av()
@@ -209,10 +221,12 @@ def _encode_video(frames, fmt, quality, height, width, limit):
     try:
         with av.open(sink, mode="w", format="matroska") as container:
             stream = container.add_stream(encoder, rate=24)
-            stream.width, stream.height = width, height
-            stream.pix_fmt = pix_fmt
-            stream.codec_context.thread_count = 1
-            stream.options = options
+            # Set on the codec context: PyAV 19 deprecates these stream setters.
+            cctx = stream.codec_context
+            cctx.width, cctx.height = width, height
+            cctx.pix_fmt = pix_fmt
+            cctx.thread_count = 1
+            cctx.options = options
             for index, frame in enumerate(frames):
                 if frame.shape[-1] == 1:
                     frame = np.repeat(frame, 3, axis=-1)
@@ -222,9 +236,9 @@ def _encode_video(frames, fmt, quality, height, width, limit):
                 vf.pts = index
                 vf.time_base = Fraction(1, 24)
                 for packet in stream.encode(vf):
-                    container.mux(packet)
+                    _mux(container, packet)
             for packet in stream.encode():
-                container.mux(packet)
+                _mux(container, packet)
         data = sink.getvalue()
         if len(data) > limit:
             raise ValueError("Encoded IMAGE exceeds byte limit")
@@ -235,6 +249,33 @@ def _encode_video(frames, fmt, quality, height, width, limit):
         raise
     except Exception:
         raise ValueError("IMAGE software video encode failed (codec, dimensions or byte limit)") from None
+
+
+def _encode_preflight(shape, itemsize, fmt, limit):
+    """The size/shape checks encode_image (and the worker's decode_image) apply."""
+    codec._tensor_size("IMAGE", shape, itemsize, limit)
+    alpha_size = shape[0] * shape[1] * shape[2] * itemsize if shape[-1] == 4 else 0
+    return _shape_budget(shape, fmt, limit, itemsize, alpha_size)
+
+
+def can_encode_image(shape, itemsize, transfer_format, max_bytes=MAX_PAYLOAD_BYTES):
+    """True when encode_image would pass its limit checks for a tensor of this shape.
+
+    Lets callers choose another transport instead of hitting the codec's
+    ValueError. The worker's decode_image runs the same budget, so an input
+    accepted here also decodes there.
+    """
+    try:
+        fmt, _ = validate_options(transfer_format, DEFAULT_QUALITY)
+        limit = codec._byte_limit(max_bytes)
+        if fmt == "exact":
+            # encode_payload's own shape, channel and byte-limit checks.
+            codec._tensor_size("IMAGE", list(shape), itemsize, limit)
+        else:
+            _encode_preflight(list(shape), itemsize, fmt, limit)
+    except ValueError:
+        return False
+    return True
 
 
 def encode_image(value, *, transfer_format=DEFAULT_FORMAT, transfer_quality=DEFAULT_QUALITY,
@@ -251,11 +292,10 @@ def encode_image(value, *, transfer_format=DEFAULT_FORMAT, transfer_quality=DEFA
     if value.dtype not in codec._DTYPE_NAMES:
         raise ValueError("Unsupported IMAGE dtype")
     shape = list(value.shape)
-    codec._tensor_size("IMAGE", shape, value.element_size(), limit)
-    alpha_size = shape[0] * shape[1] * shape[2] * value.element_size() if shape[-1] == 4 else 0
     itemsize = value.element_size()
-    ph, pw = _shape_budget(shape, fmt, limit, itemsize, alpha_size)
-    if not torch.isfinite(value).all().item():
+    ph, pw = _encode_preflight(shape, itemsize, fmt, limit)
+    alpha_size = shape[0] * shape[1] * shape[2] * itemsize if shape[-1] == 4 else 0
+    if not codec._all_finite(value):
         raise ValueError("IMAGE values must be finite")
     value = value.detach().resolve_neg()
     alpha, alpha_payload = None, b""

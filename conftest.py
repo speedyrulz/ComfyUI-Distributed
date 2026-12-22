@@ -26,6 +26,4 @@ Package.setup = _patched_pkg_setup
 
 collect_ignore = [
     "__init__.py",
-    "distributed.py",
-    "distributed_upscale.py",
 ]

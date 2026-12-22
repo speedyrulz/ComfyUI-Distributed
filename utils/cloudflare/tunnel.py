@@ -32,6 +32,10 @@ def _is_cloudflared_name(name):
     return "cloudflared" in str(name or "").lower()
 
 
+def _is_tunnel_host(host):
+    return str(normalize_host(host) or "").lower().endswith((".trycloudflare.com", ".cloudflare.dev"))
+
+
 def _terminate_restored(restored, pid, timeout=5):
     """Stop a verified restored cloudflared (a psutil handle), escalating to kill
     like the subprocess path does."""
@@ -119,7 +123,13 @@ class CloudflareTunnelManager:
             # Only the master owns the shared tunnel state; a local worker (same
             # config file) must never rewrite the master's tunnel record.
             if not os.environ.get("COMFYUI_IS_WORKER"):
-                clear_tunnel_state(log_file=self.log_file, previous_host=self.previous_master_host)
+                clear_tunnel_state(
+                    log_file=self.log_file,
+                    previous_host=self.previous_master_host,
+                    # The tunnel's address no longer reaches this master: put back
+                    # the one it replaced, unless the user has changed it since.
+                    master_host=resolve_restore_master_host(self.previous_master_host),
+                )
             self.status = "stopped"
             self.pid = None
             self.pid_create_time = None
@@ -156,7 +166,8 @@ class CloudflareTunnelManager:
 
             state = load_tunnel_state()
             master_host = state.get("master_host") or ""
-            if state.get("previous_master_host"):
+            if state.get("previous_master_host") and _is_tunnel_host(master_host):
+                # Still the address of an earlier tunnel: keep the one that tunnel replaced.
                 self.previous_master_host = state.get("previous_master_host")
             else:
                 self.previous_master_host = master_host
@@ -258,10 +269,13 @@ class CloudflareTunnelManager:
     async def _stop_off_loop(self):
         """``_stop_locked`` in a worker thread; the caller holds ``self._lock``.
 
-        The thread is shielded and awaited even if this task is cancelled, so
-        the lock is never released while the stop is still mutating state.
-        If no thread can be started (interpreter shutdown, when the atexit
-        cleanup calls this) the stop runs inline, as it always did.
+        The thread is shielded and awaited until it finishes, however many
+        times this task is cancelled meanwhile, so the caller cannot release
+        the lock while the stop is still mutating state. A cancellation is
+        re-raised once the stop is done (the cancel count is left as it is,
+        so ``asyncio.timeout``/``wait_for`` still see it). If no thread can
+        be started (interpreter shutdown, when the atexit cleanup calls
+        this) the stop runs inline, as it always did.
         """
         started = threading.Event()
 
@@ -273,15 +287,33 @@ class CloudflareTunnelManager:
             task = asyncio.ensure_future(asyncio.to_thread(run))
         except RuntimeError:
             return self._stop_locked()
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if not task.done():
+                    cancelled = exc  # our caller was cancelled: keep waiting
+                elif not task.cancelled():
+                    cancelled = exc  # cancelled just as the thread finished
+            except Exception:
+                pass  # the outcome is read from the task below
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
-        except RuntimeError:
-            if started.is_set():
-                raise  # the stop itself failed
-            return self._stop_locked()  # to_thread could not start a thread
+            try:
+                result = task.result()
+            except RuntimeError:
+                if started.is_set():
+                    raise  # the stop itself failed
+                result = self._stop_locked()  # to_thread could not start a thread
+        except Exception as exc:
+            if cancelled is None:
+                raise
+            # The caller's cancellation wins; keep the stop failure visible.
+            debug_log(f"Tunnel stop failed while its caller was cancelled: {exc!r}")
+            raise cancelled from exc
+        if cancelled is not None:
+            raise cancelled
+        return result
 
     def _stop_locked(self):
         """Stop the tunnel; the caller must hold ``self._lock`` (or own the manager exclusively)."""

@@ -8,6 +8,7 @@ function formatFileSize(bytes) {
 
 export function createLogModal() {
     let _modalEl = null;
+    let _returnFocusEl = null;
     let _keydownHandler = null;
     let _refreshTimer = null;
     let _fetching = false;
@@ -61,18 +62,30 @@ export function createLogModal() {
         }
     };
 
+    // While the browser tab is hidden nobody reads the log, so skip polling
+    // and fetch once as soon as the tab is visible again.
+    const onVisibilityChange = () => {
+        if (!document.hidden) {
+            refreshLog();
+        }
+    };
+
     const stopRefresh = () => {
         if (_refreshTimer) {
             clearInterval(_refreshTimer);
             _refreshTimer = null;
+            document.removeEventListener?.('visibilitychange', onVisibilityChange);
         }
     };
 
     const startRefresh = () => {
         stopRefresh();
         _refreshTimer = setInterval(() => {
-            refreshLog();
+            if (!document.hidden) {
+                refreshLog();
+            }
         }, TIMEOUTS.LOG_REFRESH);
+        document.addEventListener?.('visibilitychange', onVisibilityChange);
     };
 
     const unmount = () => {
@@ -86,6 +99,13 @@ export function createLogModal() {
         if (_modalEl) {
             _modalEl.remove();
             _modalEl = null;
+        }
+
+        // Put keyboard focus back on the button that opened the log.
+        const returnFocusEl = _returnFocusEl;
+        _returnFocusEl = null;
+        if (returnFocusEl && typeof returnFocusEl.focus === 'function' && returnFocusEl.isConnected !== false) {
+            returnFocusEl.focus();
         }
 
         const onClose = _onClose;
@@ -102,6 +122,9 @@ export function createLogModal() {
         const modal = document.createElement('div');
         modal.id = 'distributed-log-modal';
         modal.className = 'log-modal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-labelledby', 'distributed-log-modal-title');
         if (themeClass) {
             modal.classList.add(themeClass);
         }
@@ -114,7 +137,8 @@ export function createLogModal() {
 
         const title = document.createElement('h3');
         title.className = 'log-modal__title';
-        title.textContent = `${workerName} - Log Viewer`;
+        title.id = 'distributed-log-modal-title';
+        title.textContent = `${workerName} log`;
 
         const headerButtons = document.createElement('div');
         headerButtons.className = 'log-modal__header-buttons';
@@ -139,6 +163,8 @@ export function createLogModal() {
         const closeBtn = document.createElement('button');
         closeBtn.className = 'distributed-button log-modal__close';
         closeBtn.textContent = '✕';
+        closeBtn.setAttribute('aria-label', 'Close log');
+        closeBtn.title = 'Close (Esc)';
 
         headerButtons.appendChild(refreshContainer);
         headerButtons.appendChild(closeBtn);
@@ -149,6 +175,9 @@ export function createLogModal() {
         const logContainer = document.createElement('div');
         logContainer.className = 'log-modal__body';
         logContainer.id = 'distributed-log-content';
+        // Focusable, so the log can be scrolled with the arrow and page keys.
+        logContainer.tabIndex = 0;
+        logContainer.setAttribute('aria-label', 'Log output');
 
         const statusBar = document.createElement('div');
         statusBar.className = 'log-modal__status';
@@ -165,9 +194,28 @@ export function createLogModal() {
             }
         });
 
+        // Tab and Shift+Tab stay inside the dialog while it is open.
+        const focusable = [refreshCheckbox, closeBtn, logContainer];
         _keydownHandler = (event) => {
             if (event.key === 'Escape') {
                 unmount();
+                return;
+            }
+            if (event.key !== 'Tab') {
+                return;
+            }
+            const index = focusable.indexOf(document.activeElement);
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (index === -1) {
+                event.preventDefault();
+                (event.shiftKey ? last : first).focus();
+            } else if (event.shiftKey && index === 0) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && index === focusable.length - 1) {
+                event.preventDefault();
+                first.focus();
             }
         };
         document.addEventListener('keydown', _keydownHandler);
@@ -183,7 +231,9 @@ export function createLogModal() {
             }
         });
 
+        _returnFocusEl = document.activeElement;
         container.appendChild(modal);
+        closeBtn.focus?.();
         updateLogView(logData);
 
         requestAnimationFrame(() => {

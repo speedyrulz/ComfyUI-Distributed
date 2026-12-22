@@ -2,9 +2,9 @@
 
 Process a list of images across the master, direct local or remote ComfyUI workers, and compatible Runpod serverless pools without assigning fixed chunks to each participant.
 
-The master evaluates the input list once. By default, the master and each selected direct worker receive one image job at a time; a serverless pool contributes bounded concurrent slots. All slots share the same queue: when a participant finishes, it gets the next unassigned image. Faster participants can therefore process more images. Each source frame is assigned once, and the master restores input order before running downstream nodes.
+The master evaluates the input list once. By default, the master and each selected direct worker receive one image job at a time; a serverless pool contributes one slot per **Images per run** (`jobs_per_run`). All slots share the same queue: when a participant's result is collected, it is handed the next unassigned image. Hand-offs (encoding, upload, submission) run in the background, so a slow upload to one worker does not delay collecting or refilling the others; the first images are handed out one participant at a time, and finished participants are refilled meanwhile. Faster participants can therefore process more images. Each source frame is assigned once, and the master restores input order before running downstream nodes.
 
-The existing **Orchestrator Only** setting (`settings.master_delegate_only`) excludes the master from per-image processing. The master still creates the input list and runs downstream nodes. API callers can override the setting for a run with `delegate_master`. There is no second image-list-specific toggle.
+Orchestrator-only mode (`settings.master_delegate_only`; uncheck the master's checkbox in the **Distributed** panel) excludes the master from per-image processing. The master still creates the input list and runs downstream nodes. API callers can override the setting for a run with `delegate_master`. There is no second image-list-specific toggle.
 
 ## Wiring
 
@@ -24,7 +24,7 @@ Distributed Image List Start -------- context ---------+
 ```
 
 1. Install the same feature-capable version of Distributed on the master and every selected direct worker. Direct workers on an older image-list protocol fail preflight before any work is sent. Restart those instances and refresh the frontend after installation. Serverless endpoints instead need the compatible media bridge and supervision described below.
-2. Enable Distributed and select direct workers and/or **Typed media v1** serverless pools. The master also participates unless **Orchestrator Only** is enabled. With the master participating, an empty worker selection runs locally through the same image-list scheduler; orchestrator-only mode requires at least one eligible direct worker or compatible serverless pool. Serverless-only selection is supported. The master must be reachable from direct remote workers at its configured callback address; serverless jobs do not use this callback.
+2. Enable Distributed and select direct workers and/or **Typed media v1** serverless pools. The master also participates unless orchestrator-only mode is on. With the master participating, an empty worker selection runs locally through the same image-list scheduler; orchestrator-only mode requires at least one eligible direct worker or compatible serverless pool. Serverless-only selection is supported. The master must be reachable from direct remote workers at its configured callback address; serverless jobs do not use this callback.
 3. Feed your image list or tensor batch into **Distributed Image List Start → images**.
 4. Connect its `image` output through the per-image processing nodes to **Distributed Image List End → images**.
 5. Connect Start's **context** directly to End's **context**. This is a dedicated `DISTRIBUTED_IMAGE_LIST_CONTEXT` socket, not editable text.
@@ -106,9 +106,10 @@ returned masks/text retain their exact existing transport.
 - The selected software encoder must be installed. Encoding failures stop the
   item; there is no silent format fallback. No hardware encoder is selected.
 
-Compression can reduce transfer size, but does **not** bypass decoded tensor,
-conservative codec scratch, or complete request limits. For details and codec
-limits, see [image return options](serverless-media.md#image-return-format-and-quality).
+Compression reduces transfer size. Direct-worker non-exact returns are bounded by
+the 50 MiB encoded cap, a 256 MiB decode budget (including conservative codec
+scratch) and the complete request limit, not by the 50 MiB raw-tensor limit.
+For details and codec limits, see [image return options](serverless-media.md#image-return-format-and-quality).
 Mixed local/remote results may have different color fidelity when compression is
 selected, because local images are deliberately not quantized.
 
@@ -124,13 +125,16 @@ prompt is queued; it is not silently skipped in favor of local execution.
 Provider health/authentication probing does not verify bridge/model installation.
 
 - Each pool is selected once by its configured pool ID. **Images per run
-  (`jobs_per_run`) does not multiply input images or set image-list parallelism.**
-  An assigned cloud job processes exactly one source item and its paired values.
-- Cloud slots are bounded by the existing **16 outstanding jobs per pool** cap,
-  available manager capacity (**64 pending jobs** across pools), reservations,
-  and the source item count. Unresolved submissions and unconfirmed cancellations
-  still consume capacity. Selecting more items does not enqueue all of them as
-  provider jobs at once. Endpoint-side worker limits can reduce actual concurrency.
+  (`jobs_per_run`, 1–16) sets how many cloud slots the pool gets**, as it sets
+  how many jobs a Collector run submits at once; it does not multiply input
+  images. An assigned cloud job processes exactly one source item and its paired
+  values. Match it to the endpoint's max workers: extra slots only queue images
+  at Runpod that idle participants could otherwise take.
+- Cloud slots are also bounded by available manager capacity (**64 pending
+  jobs** across pools), reservations, and the source item count. Unresolved
+  submissions and unconfirmed cancellations still consume capacity. Selecting
+  more items does not enqueue all of them as provider jobs at once.
+  Endpoint-side worker limits can reduce actual concurrency.
 - Cloud slots, direct workers and the optional master pull from the same queue;
   no region is cloned once per Images-per-run setting. Results are restored to
   source order even when participants finish out of order.
@@ -174,15 +178,15 @@ Repeated items can reuse **ComfyUI's native processing cache** on the same parti
 
 - This version supports master, direct workers and `comfy-media-v1` serverless pools in one image-list region. Direct capability/idle HTTP probes are never sent to serverless pools; pool probing uses the existing serverless health/authentication path.
 - Queue submission checks reachability and feature compatibility without freezing direct-worker selection to that moment's idle snapshot. A selected direct worker busy with an earlier prompt remains a candidate for the queued run. At region start, saved direct candidates are checked again and only idle, compatible workers receive items; transiently unreachable workers are excluded. Malformed capability/queue responses and incompatible versions fail explicitly. Workers excluded by initial reachability or selected later are not added to the queued run, and workers becoming free after region start are not added mid-region.
-- **Orchestrator Only** can queue while selected direct workers are busy. At region start it requires an idle compatible direct worker or a compatible selected serverless pool; it never falls back to master processing. The queue response's `worker_count` counts saved remote candidates, not guaranteed execution-time participants.
-- Omitted worker IDs select enabled direct workers and compatible serverless pools. Explicit IDs select the named configured workers/pools, including disabled ones; an empty list stays empty and unknown IDs fail. Pool IDs are retained in Start's hidden selection metadata, not expanded participant IDs. Local direct workers use the master's loopback callback; remote direct workers use its configured public address.
+- Orchestrator-only mode can queue while selected direct workers are busy. At region start it requires an idle compatible direct worker or a compatible selected serverless pool; it never falls back to master processing. The queue response's `worker_count` counts saved remote candidates, not guaranteed execution-time participants.
+- `/distributed/queue` requires `enabled_worker_ids` (or the older `workers` list); the panel sends the enabled workers and pools. Explicit IDs select the named configured workers/pools, including disabled ones; an empty list stays empty and unknown IDs fail. Pool IDs are retained in Start's hidden selection metadata, not expanded participant IDs. Local direct workers use the master's loopback callback; remote direct workers use its configured public address.
 - Only the enclosed processing is distributed. List creation and downstream saving run on the master in both modes. With participation enabled, the master is a normal scheduler participant and can run alone when no workers are selected or reachable. **Orchestrator-only mode never silently falls back to master processing.** Failed items are not reassigned automatically.
 - Local items execute while the enclosing master prompt waits; they are not queued behind that prompt on the master's `/prompt` queue. The enclosed branch is not also evaluated as a full list by the outer prompt.
 - Start/End regions may be chained sequentially and share model-loader dependencies. Nested/overlapping per-image regions and data escaping a region without End are rejected. Collector and distributed-upscaler nodes cannot be mixed into the same prompt in this first version.
 - Queue preparation works on an execution copy, leaving the saved canvas unchanged. Unused per-item preview/save branches are pruned by dependency reachability, not node names. Required computational utilities marked `OUTPUT_NODE` stay in the graph; explicit `partial_execution_targets` prevent them from also becoming independent outer-master roots. End and legitimate post-End or unrelated outputs are retained. Bypass/rejoin branches still fail boundary validation rather than being silently removed.
 - Every selected direct worker must advertise `execution_targets: true` as well as the existing image-list protocol. Older workers fail preflight before dispatch. Both HTTP and WebSocket item submissions target End only; the participating master uses its existing End-only local executor. Cloud jobs use explicit media exporter roots. Submit through `/distributed/queue`: an ordinary all-output `/prompt` request does not receive this relaxation.
 - **Target selection is not a sandbox.** A required utility still runs its own save, preview or other side effects when it executes for an item. Keep intentional final saving after End.
-- The entire input list is materialized before scheduling; this is not streaming input. The limit is 4,096 frames. Direct-worker input transport and default exact returns preserve floating-point tensor dtype and values. Opt-in image return encoding does not relax decoded-size limits. Each direct-worker tensor is limited to 50 MiB, and the complete JSON/base64 HTTP request to 101 MiB; image/mask/value combinations can hit the aggregate request limit first. Serverless inline limits are smaller, as described above. In-process master items use tensors directly and are not subject to those HTTP limits.
+- The entire input list is materialized before scheduling; this is not streaming input. The limit is 4,096 frames. Direct-worker input transport and default exact returns preserve floating-point tensor dtype and values. Each raw direct-worker tensor (float32 Start images, `exact` returns, masks and values) is limited to 50 MiB, and the complete JSON/base64 HTTP request to 101 MiB; image/mask/value combinations can hit the aggregate request limit first. Compressed images (8-bit Start images sent as PNG, non-exact End returns) are limited to 50 MiB encoded and to a 256 MiB decode budget that includes codec scratch, about 9.5 MP RGB. Serverless inline limits are smaller, as described above. In-process master items use tensors directly and are not subject to those HTTP limits.
 - Results are accepted once per item using assignment tokens. Missing, duplicate, malformed and wrong-index results fail rather than silently returning a partial list. No failed or ambiguous submission is retried automatically.
 - Worker errors fail the region. For direct workers, the worker timeout measures loss of evidence for the owned prompt ID, not maximum render duration. Pending/running evidence refreshes liveness; unrelated busy jobs and failed polls do not. Healthy cold loads and long renders can continue. Serverless jobs instead use their configured serverless timeout and durable manager lifecycle; they are excluded from direct-history/liveness polling.
 - User interruption is checked during submission and result waiting. Cleanup targets only this region's acknowledged prompt IDs and staged input tokens. Submission may wait briefly for an acknowledgement before cancellation; remote transport and cleanup have finite time limits. Local cleanup stops at node/progress boundaries and waits for its execution thread to finish before the parent prompt can resume. A synchronous node that does not cooperate with cancellation can delay this beyond the configured deadline. Lost acknowledgements are ambiguous, never retried automatically. Unreachable cleanup is logged as unconfirmed and may require checking the worker manually; cancellation does not guarantee remote termination through a broken network.
@@ -190,11 +194,11 @@ Repeated items can reuse **ComfyUI's native processing cache** on the same parti
 
 ### Time and size limits
 
-`settings.image_list_job_timeout_seconds` defaults to `0` (no arbitrary total-run cap). A positive finite number opts into an overall deadline with owned-work cleanup; negative, non-finite or malformed settings fail explicitly. There is no fixed one-hour region deadline. The setting is separate from the existing worker liveness timeout.
+`settings.image_list_job_timeout_seconds` defaults to `0` (no arbitrary total-run cap). A positive finite number opts into an overall deadline with owned-work cleanup; negative, non-finite or malformed settings fail explicitly. There is no fixed one-hour region deadline. The setting is separate from the existing worker liveness timeout. There is no panel control, and `/distributed/config/update_setting` does not accept this key; set it in `gpu_config.json` under `settings`.
 
 Uploads, media preparation and submission acknowledgements are independently bounded. WebSocket acknowledgement waiting includes connect/send/receive and is not extended by heartbeats or unrelated messages. A user interrupt allows up to one second for a late acknowledgement; cleanup requests use five-second bounds each.
 
-**4K float32 RGB outputs cannot be returned by direct workers under these transport limits.** A 3840×2160 RGB float32 tensor exceeds 50 MiB before base64 encoding. Mixed master/worker 1080p-to-4K upscaling therefore cannot use this configuration; master-only execution does not use the HTTP transport. Dtypes/values are never silently reduced to fit. Complete encoded input requests are checked before upload, including image/mask/value combinations; output limits are checked when the worker has computed the result. Reverse proxies may impose lower HTTP limits.
+**4K RGB images cross the direct-worker transport only as 8-bit images.** A 3840×2160 RGB float32 tensor exceeds 50 MiB before base64 encoding, so float32 Start images and `exact` returns of that size fail; raw float32 carries about 4.3 MP RGB. Start images whose values are exact 8-bit levels (as LoadImage produces) are sent as lossless PNG automatically, and End returns 4K RGB results with `transfer_format=png` or another non-exact format. Both need this version on the master and the worker; older workers advertise no `item_decoded_bytes` and keep the 50 MiB budget. 4K RGBA and 8K images do not fit. Master-only execution does not use the HTTP transport. Dtypes/values are never silently reduced to fit. Complete encoded input requests are checked before upload, including image/mask/value combinations; output limits are checked when the worker has computed the result. Reverse proxies may impose lower HTTP limits.
 
 Use trusted workers and trusted workflows, as with the existing ComfyUI API. Capability tokens protect assignment/result matching; they are not a replacement for network access control.
 

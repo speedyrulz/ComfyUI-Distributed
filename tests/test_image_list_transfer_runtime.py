@@ -127,13 +127,14 @@ def test_single_frame_and_image_list_not_bridge_budgets(monkeypatch):
         rt.encode_result({"image": torch.zeros(2, 17, 19, 3)}, transfer_format="png")
     with patch.object(image_codec, "encode_image", wraps=image_codec.encode_image) as encode:
         encoded = rt.encode_result(result(), transfer_format="png")
-    assert encode.call_args.kwargs["max_bytes"] == rt.MAX_PAYLOAD_BYTES
+    assert encode.call_args.kwargs["max_bytes"] == rt.MAX_DECODED_IMAGE_BYTES
     with patch.object(image_codec, "decode_image", wraps=image_codec.decode_image) as decode:
         rt.decode_result(encoded)
-    assert decode.call_args.kwargs["max_bytes"] == rt.MAX_PAYLOAD_BYTES
-    monkeypatch.setattr(rt, "MAX_PAYLOAD_BYTES", 64)
+    assert decode.call_args.kwargs["max_bytes"] == rt.MAX_DECODED_IMAGE_BYTES
+    monkeypatch.setattr(rt, "MAX_DECODED_IMAGE_BYTES", 64)
     with pytest.raises(ValueError, match="limit"):
         rt.encode_result({"image": torch.empty(1, 4, 4, 3, device="meta")}, transfer_format="png")
+    monkeypatch.setattr(rt, "MAX_PAYLOAD_BYTES", 64)
     with patch.object(image_codec, "decode_image", side_effect=AssertionError("oversize reached codec")):
         with pytest.raises(ValueError, match="limit"):
             rt.decode_result(encoded)
@@ -368,11 +369,11 @@ def test_worker_capability_advertises_png_items():
 
 
 @pytest.mark.parametrize("payload,expected", [
-    ({"item_image_formats": ["png"]}, "png"),
-    ({"item_image_formats": ["jpeg"]}, None),
-    ({"item_image_formats": "png"}, None),
-    ({}, None),   # a worker that predates the capability
-    ([], None),
+    ({"item_image_formats": ["png"]}, ("png", rt.MAX_PAYLOAD_BYTES)),
+    ({"item_image_formats": ["jpeg"]}, (None, rt.MAX_PAYLOAD_BYTES)),
+    ({"item_image_formats": "png"}, (None, rt.MAX_PAYLOAD_BYTES)),
+    ({}, (None, rt.MAX_PAYLOAD_BYTES)),   # a worker that predates the capability
+    ([], (None, rt.MAX_PAYLOAD_BYTES)),
 ])
 def test_master_picks_the_item_format_from_the_workers_capabilities(payload, expected):
     class Response:
@@ -384,7 +385,7 @@ def test_master_picks_the_item_format_from_the_workers_capabilities(payload, exp
     session = Mock()
     session.get = Mock(return_value=Response())
     with patch.dict(sys.modules, {"utils.network": types.SimpleNamespace(build_worker_url=lambda *_a: "http://w/caps")}):
-        found = asyncio.run(rt._worker_item_image_format(session, {"id": "w1"}))
+        found = asyncio.run(rt._worker_item_image_capability(session, {"id": "w1"}))
     assert found == expected
 
 
@@ -392,4 +393,4 @@ def test_master_falls_back_to_float32_when_the_capability_check_fails():
     session = Mock()
     session.get = Mock(side_effect=OSError("down"))
     with patch.dict(sys.modules, {"utils.network": types.SimpleNamespace(build_worker_url=lambda *_a: "http://w/caps")}):
-        assert asyncio.run(rt._worker_item_image_format(session, {"id": "w1"})) is None
+        assert asyncio.run(rt._worker_item_image_capability(session, {"id": "w1"})) == (None, rt.MAX_PAYLOAD_BYTES)

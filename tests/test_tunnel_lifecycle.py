@@ -453,5 +453,74 @@ class ProcessReaderShutdownTests(unittest.TestCase):
         self.assertEqual(loop.call_soon_threadsafe.call_count, 2)  # URL, then EOF
 
 
+    def test_quick_tunnel_request_error_is_not_taken_as_the_public_url(self):
+        reader_module = __import__(f"{_PACKAGE}.utils.cloudflare.process_reader", fromlist=["*"])
+        lines = iter([
+            'ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp: lookup failed',
+            "",
+        ])
+        process = types.SimpleNamespace(stdout=types.SimpleNamespace(readline=lambda: next(lines)))
+        reader = reader_module.ProcessReader()
+        reader._process = process
+        reader._loop = MagicMock()
+        reader._url_event = MagicMock()
+        reader._reader()
+        self.assertIsNone(reader.get_url())
+        self.assertIn("failed to request quick Tunnel", reader._last_error)
+
+
+class CloudflaredDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.binary = __import__(f"{_PACKAGE}.utils.cloudflare.binary", fromlist=["*"])
+        self.bin_dir = tempfile.mkdtemp(prefix="cloudflared-test-")
+        self.addCleanup(shutil.rmtree, self.bin_dir, True)
+
+    def _download(self, payload, asset="cloudflared-linux-amd64"):
+        class _Response:
+            def __init__(self):
+                self._chunks = [payload] if isinstance(payload, bytes) else payload
+
+            def read(self, _size=-1):
+                if not self._chunks:
+                    return b""
+                chunk = self._chunks.pop(0)
+                if isinstance(chunk, Exception):
+                    raise chunk
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        with patch.object(self.binary, "_get_cloudflared_dir", return_value=self.bin_dir), \
+             patch.object(self.binary, "_get_platform_binary_name", return_value=asset), \
+             patch.object(self.binary.request, "urlopen", return_value=_Response()):
+            return self.binary._download_cloudflared()
+
+    def test_interrupted_download_leaves_no_binary_to_reuse(self):
+        with self.assertRaisesRegex(RuntimeError, "Failed to download cloudflared"):
+            self._download([b"partial", TimeoutError("read timed out")])
+        self.assertEqual(os.listdir(self.bin_dir), [])
+
+    def test_complete_download_is_executable(self):
+        path = self._download(b"binary")
+        self.assertEqual(Path(path).read_bytes(), b"binary")
+        self.assertTrue(os.access(path, os.X_OK) or os.name == "nt")
+        self.assertEqual(os.listdir(self.bin_dir), [os.path.basename(path)])
+
+    def test_macos_archive_is_unpacked(self):
+        import io
+        import tarfile
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            info = tarfile.TarInfo("cloudflared")
+            info.size = 3
+            archive.addfile(info, io.BytesIO(b"mac"))
+        path = self._download(buffer.getvalue(), asset="cloudflared-darwin-arm64.tgz")
+        self.assertEqual(Path(path).read_bytes(), b"mac")
+
+
 if __name__ == "__main__":
     unittest.main()

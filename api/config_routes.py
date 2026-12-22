@@ -27,10 +27,12 @@ from ..utils.logging import debug_log, log
 from ..utils.network import handle_api_error, normalize_host
 from ..utils.secret_fields import is_secret_field_name
 from ..utils.serverless_config import (
+    SecretStoreError,
     ServerlessSecretChanges,
     public_config,
     validate_serverless_worker,
 )
+from .request_guard import same_origin_only
 
 
 def _positive_int(value):
@@ -203,6 +205,35 @@ def _clean_serverless_worker(worker):
     return clean
 
 
+def _worker_id_error(worker_id, field="worker_id"):
+    """Worker ids are strings or integers; anything else breaks later lookups."""
+    if worker_id is None:
+        return f"{field} is missing"
+    if isinstance(worker_id, bool) or not isinstance(worker_id, (str, int)):
+        return f"{field} must be a string or a whole number"
+    if isinstance(worker_id, str) and not worker_id.strip():
+        return f"{field} must not be empty"
+    return None
+
+
+def _bulk_worker_errors(workers):
+    errors = []
+    seen = set()
+    for index, worker in enumerate(workers):
+        if not isinstance(worker, dict):
+            errors.append(f"workers[{index}]: each worker must be an object")
+            continue
+        id_error = _worker_id_error(worker.get("id"), "id")
+        if id_error:
+            errors.append(f"workers[{index}]: worker {id_error}")
+            continue
+        key = str(worker["id"]).strip()
+        if key in seen:
+            errors.append(f"workers[{index}]: worker id {key} is used by more than one worker")
+        seen.add(key)
+    return errors
+
+
 def _validate_bulk_workers(workers):
     validated = []
     for worker in workers:
@@ -256,6 +287,7 @@ def _bulk_serverless_changes(old_workers, new_workers):
 
 
 @server.PromptServer.instance.routes.get("/distributed/config")
+@same_origin_only
 async def get_config_endpoint(request):
     try:
         config = load_config()
@@ -265,6 +297,7 @@ async def get_config_endpoint(request):
 
 
 @server.PromptServer.instance.routes.post("/distributed/config")
+@same_origin_only
 async def update_config_endpoint(request):
     """Bulk config update with schema validation and credential redaction."""
     try:
@@ -308,6 +341,10 @@ async def update_config_endpoint(request):
                 continue
 
         if key == "workers":
+            worker_errors = _bulk_worker_errors(value)
+            if worker_errors:
+                errors.extend(worker_errors)
+                continue
             try:
                 value = _validate_bulk_workers(value)
             except (TypeError, ValueError):
@@ -348,16 +385,20 @@ async def update_config_endpoint(request):
                             if prior_secret is not None:
                                 secret_changes.delete(store, worker_id)
 
-                settings = config.setdefault("settings", {})
-                settings.update(validated_settings)
                 for key, value in validated_root.items():
                     config[key] = value
+                # Apply top-level setting shortcuts after any whole "settings"
+                # object, so the replacement does not drop them.
+                settings = config.setdefault("settings", {})
+                settings.update(validated_settings)
                 response_config = public_config(config, store or _serverless_secret_store())
             response = web.json_response({"status": "success", "config": response_config})
             secret_changes.commit()
             return response
     except _ActivePoolCheckError:
         return _error_response("Finish or reconcile unresolved serverless jobs before changing this worker", 409)
+    except SecretStoreError as e:
+        return _error_response(str(e), 400)
     except Exception:
         return _error_response("Unable to update config", 500)
 
@@ -381,6 +422,7 @@ async def queue_status_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 @server.PromptServer.instance.routes.post("/distributed/config/update_worker")
+@same_origin_only
 async def update_worker_endpoint(request):
     return await _run_with_serverless_secret_changes(_update_worker_endpoint, request)
 
@@ -407,6 +449,9 @@ async def _update_worker_endpoint(request, secret_changes):
         worker_id = data.get("worker_id")
         if worker_id is None:
             return _error_response("Missing worker_id", 400)
+        id_error = _worker_id_error(worker_id)
+        if id_error:
+            return _error_response(id_error, 400)
 
         if _contains_secret_fields(data, allow_root_serverless_secrets=True):
             return _error_response("Invalid worker credentials", 400)
@@ -534,11 +579,14 @@ async def _update_worker_endpoint(request, secret_changes):
         return _error_response("Finish or reconcile unresolved serverless jobs before changing this worker", 409)
     except ValueError:
         return _error_response("Invalid worker configuration", 400)
+    except SecretStoreError as e:
+        return _error_response(str(e), 400)
     except Exception:
         return _error_response("Unable to update worker configuration", 500)
 
 
 @server.PromptServer.instance.routes.post("/distributed/config/delete_worker")
+@same_origin_only
 async def delete_worker_endpoint(request):
     return await _run_with_serverless_secret_changes(_delete_worker_endpoint, request)
 
@@ -580,10 +628,13 @@ async def _delete_worker_endpoint(request, secret_changes):
         return web.json_response(result)
     except _ActivePoolCheckError:
         return _error_response("Finish or reconcile unresolved serverless jobs before changing this worker", 409)
+    except SecretStoreError as e:
+        return _error_response(str(e), 400)
     except Exception:
         return _error_response("Unable to delete worker", 500)
 
 @server.PromptServer.instance.routes.post("/distributed/config/update_setting")
+@same_origin_only
 async def update_setting_endpoint(request):
     """Updates a specific key in the settings object."""
     try:
@@ -610,6 +661,7 @@ async def update_setting_endpoint(request):
         return await handle_api_error(request, e, 400)
 
 @server.PromptServer.instance.routes.post("/distributed/config/update_master")
+@same_origin_only
 async def update_master_endpoint(request):
     """Updates master configuration."""
     try:

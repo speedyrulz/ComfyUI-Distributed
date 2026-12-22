@@ -38,25 +38,46 @@ except ImportError:
     WORKER_CHECK_INTERVAL = 2.0
     PROCESS_TERMINATION_TIMEOUT = 5.0
 
+def master_alive_check(master_pid):
+    """Return a callable that turns False for good once the master has exited.
+
+    A bare PID check stays True if the OS hands the master's PID to a new
+    process, which would leave the worker running with no master. psutil's
+    handle compares the creation time, so it notices the reuse. On POSIX the
+    monitor is the master's child, so a changed parent PID also means the
+    master is gone (the monitor was re-parented).
+    """
+    watch_parent = platform.system() != "Windows" and os.getppid() == master_pid
+    try:
+        import psutil
+
+        handle = psutil.Process(master_pid)
+    except Exception:
+        handle = None
+
+    def alive():
+        if watch_parent and os.getppid() != master_pid:
+            return False
+        if handle is not None:
+            try:
+                return handle.is_running()
+            except Exception:
+                return False
+        return is_process_alive(master_pid)
+
+    return alive
+
+
 def monitor_and_run(master_pid, command):
     """Run command and monitor master process."""
+    # Capture the master's identity before anything else can take time.
+    master_alive = master_alive_check(master_pid)
     # Start the actual worker process
     print(f"[Distributed] Launching worker command: {' '.join(command)}")
     worker_process = subprocess.Popen(command)
     
     print(f"[Distributed] Started worker PID: {worker_process.pid}")
     print(f"[Distributed] Monitoring master PID: {master_pid}")
-    
-    # Write worker PID to a file so parent can track it
-    monitor_pid = os.getpid()
-    pid_info_file = os.environ.get('WORKER_PID_FILE')
-    if pid_info_file:
-        try:
-            with open(pid_info_file, 'w') as f:
-                f.write(f"{monitor_pid},{worker_process.pid}")
-            print(f"[Distributed] Wrote PID info to {pid_info_file}")
-        except Exception as e:
-            print(f"[Distributed] Could not write PID file: {e}")
     
     # Define cleanup function
     def cleanup_worker(signum=None, frame=None):
@@ -99,7 +120,7 @@ def monitor_and_run(master_pid, command):
                 sys.exit(worker_process.returncode)
             
             # Check if master is still alive
-            if not is_process_alive(master_pid):
+            if not master_alive():
                 print(f"[Distributed] Master process {master_pid} is no longer running. Terminating worker...")
                 cleanup_worker()
             

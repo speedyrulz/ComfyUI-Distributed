@@ -102,6 +102,27 @@ def test_image_formats_split_chunks_by_byte_cap_and_keep_order():
     assert np.array_equal(np.stack(decoded), frames)
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_short_h265_chunks_always_encode(count):
+    # libx265 gave one- and two-frame streams a random DTS, often after the PTS,
+    # and the Matroska muxer refused those at random (about 1 encode in 400 here).
+    if not tc.video_codec_available("h265"):
+        pytest.skip("h265 encoder not available")
+    frames = tc.tensor_batch_to_uint8(_smooth_frames(count=count, height=64, width=64))
+    for _ in range(150):
+        chunks = list(tc.encode_chunks(frames, "h265", 90, 50 * 1024 * 1024))
+    assert [chunk["count"] for chunk in chunks] == [count]
+
+
+def test_mux_repairs_a_decode_time_after_the_display_time():
+    import types
+    muxed = []
+    writer = types.SimpleNamespace(container=types.SimpleNamespace(mux=lambda packet: muxed.append((packet.pts, packet.dts))))
+    for pts, dts in ((0, 9187201950435737472), (1, 2), (0, -2), (6, 0), (None, 5), (3, None)):
+        tc._VideoChunkWriter._mux(writer, types.SimpleNamespace(pts=pts, dts=dts))
+    assert muxed == [(0, 0), (1, 1), (0, -2), (6, 0), (None, 5), (3, None)]
+
+
 def test_video_formats_split_chunks_by_frame_cap(monkeypatch):
     monkeypatch.setattr(tc, "MAX_VIDEO_CHUNK_FRAMES", 2)
     frames = tc.tensor_batch_to_uint8(_smooth_frames(count=5))
@@ -272,3 +293,46 @@ def test_opaque_png_still_decodes_as_rgb():
     assert frames.shape[-1] == 3
     chunk = next(tc.encode_chunks(frames, "png", 100, 10_000_000))
     assert tc.decode_chunk(chunk, chunk.pop("parts"))[0].shape[-1] == 3
+
+
+def _png(width, height):
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_image_part_larger_than_its_envelope_is_refused_before_decoding(monkeypatch):
+    decoded = []
+    original_convert = Image.Image.convert
+    monkeypatch.setattr(Image.Image, "convert", lambda self, *a, **k: decoded.append(self.size) or original_convert(self, *a, **k))
+    envelope = {"format": "png", "count": 1, "width": 16, "height": 16}
+    with pytest.raises(tc.TransferCodecError, match="expected 16x16"):
+        tc.decode_chunk(envelope, [_png(4000, 4000)])
+    assert decoded == []
+
+
+def test_video_chunk_larger_than_its_envelope_stops_at_the_first_frame():
+    frames = tc.tensor_batch_to_uint8(_smooth_frames(count=6, height=256, width=256))
+    chunk = next(iter(tc.encode_chunks(frames, "ffv1", 90, 10**9)))
+    with pytest.raises(tc.TransferCodecError, match="expected 16x16"):
+        tc.decode_chunk({"format": "ffv1", "count": 6, "width": 16, "height": 16}, chunk["parts"])
+    with pytest.raises(tc.TransferCodecError, match="more than the expected 2 frames"):
+        tc.decode_chunk({"format": "ffv1", "count": 2, "width": 256, "height": 256}, chunk["parts"])
+
+
+def test_envelopes_that_would_decode_to_too_much_are_refused(monkeypatch):
+    with pytest.raises(tc.TransferCodecError, match="16384px limit"):
+        tc.decode_chunk({"format": "png", "count": 1, "width": 20000, "height": 8}, [b"x"])
+    with pytest.raises(tc.TransferCodecError, match="frame limit"):
+        tc.decode_chunk({"format": "h264", "count": tc.MAX_VIDEO_CHUNK_FRAMES + 1, "width": 8, "height": 8}, [b"x"])
+    monkeypatch.setenv("COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES", "1000")
+    with pytest.raises(tc.TransferCodecError, match="1000-byte limit"):
+        tc.decode_chunk({"format": "png", "count": 2, "width": 16, "height": 16}, [b"x", b"x"])
+
+
+def test_tensor_batch_to_uint8_matches_the_reference_and_leaves_input_alone():
+    batch = torch.linspace(-0.5, 1.5, 2 * 5 * 7 * 3).reshape(2, 5, 7, 3)
+    before = batch.clone()
+    expected = np.ascontiguousarray(np.clip(255.0 * batch.numpy(), 0, 255).astype(np.uint8))
+    assert np.array_equal(tc.tensor_batch_to_uint8(batch), expected)
+    assert torch.equal(batch, before)

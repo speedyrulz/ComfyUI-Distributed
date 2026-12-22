@@ -285,8 +285,11 @@ class ServerlessSlots:
         # The manager remains the atomic authority at start(). Bound this local
         # scheduler too, including other callers' currently pending tasks.
         available = max(0, 64 - sum(not task.done() for task in manager.tasks.values())) if manager else 0
+        # Images per run is the pool's parallelism, as for Collector runs: more
+        # slots would only queue items at Runpod that idle peers could process.
         self.slots = [("serverless", worker["id"], index)
-                      for index in range(PER_WORKER_JOB_LIMIT) for worker in workers][:available]
+                      for index in range(PER_WORKER_JOB_LIMIT) for worker in workers
+                      if index < worker.get("jobs_per_run", 1)][:available]
         if workers and not self.slots:
             raise ValueError("Distributed already has too many pending serverless jobs (limit 64)")
         digest = hashlib.sha256(state.context_id.encode()).hexdigest()
@@ -399,6 +402,8 @@ class ServerlessSlots:
                 raise ValueError("Serverless image-list result mask is not paired with the image grid")
             self._remove_queue(handle["job_id"])
             del self._active[slot]
+            # Finished: close() must not re-read the ledger to cancel it.
+            self._executions.discard(handle["execution_id"])
             return slot, handle["index"], result
         return None
 

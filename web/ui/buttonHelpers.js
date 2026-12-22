@@ -1,3 +1,28 @@
+/**
+ * Let keyboard users reach and use an element that acts on click: Tab to
+ * focus it, Enter or Space to activate it. Keys pressed on controls inside
+ * it (buttons, inputs) are left to those controls.
+ */
+export function makeKeyboardActivatable(element, label) {
+    element.setAttribute("role", "button");
+    element.tabIndex = 0;
+    if (label) {
+        element.setAttribute("aria-label", label);
+    }
+    element.addEventListener("keydown", (event) => {
+        if (event.target !== element || (event.key !== "Enter" && event.key !== " ")) {
+            return;
+        }
+        event.preventDefault();
+        // A held key repeats; act once per press.
+        if (event.repeat) {
+            return;
+        }
+        element.click();
+    });
+    return element;
+}
+
 export function createButtonHelper(ui, text, onClick, style) {
     return ui.createButton(text, onClick, style);
 }

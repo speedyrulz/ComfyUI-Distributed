@@ -1,8 +1,10 @@
 import asyncio, time, torch
+import concurrent.futures
+import numpy as np
 from PIL import Image
 import comfy.model_management
 from ...utils.logging import debug_log, log
-from ...utils.image import tensor_to_pil, pil_to_tensor
+from ...utils.image import tensor_to_pil
 from ...utils.async_helpers import run_async_in_server_loop
 from ...utils.config import get_worker_timeout_seconds, load_config
 from .. import speculative
@@ -21,6 +23,57 @@ from ..job_store import (
 from ..job_models import TileJobState
 
 
+def _canvases_to_tensor(images):
+    """PIL canvases -> IMAGE tensor [B,H,W,C], bit-identical to concatenating pil_to_tensor().
+
+    Fills one preallocated float32 batch instead of building a float copy of every
+    canvas and then a second, concatenated copy of the whole batch.
+    """
+    first = np.asarray(images[0])
+    channels = first.shape[2] if first.ndim == 3 else 1
+    result = torch.empty((len(images), first.shape[0], first.shape[1], channels), dtype=torch.float32)
+    pixels = result.numpy()  # shares memory with ``result``
+    for index, image in enumerate(images):
+        pixels[index] = (first if index == 0 else np.asarray(image)).reshape(pixels.shape[1:])
+    return result.div_(255.0)
+
+
+def _intermediate_device():
+    """Where ComfyUI keeps IMAGE outputs: the CPU unless it runs with --gpu-only."""
+    get_device = getattr(comfy.model_management, "intermediate_device", None)
+    return get_device() if get_device is not None else torch.device("cpu")
+
+
+async def _requeue_unfinished_tiles(multi_job_id):
+    """Put back every tile id that is not done for the whole batch and not already queued.
+
+    Used once no worker is active: a tile whose assignment never reached its
+    worker (lost reply, worker retried and got another tile) belongs to nobody
+    and would otherwise be waited for forever. Returns the requeued ids.
+    """
+    prompt_server = ensure_tile_jobs_initialized()
+    async with prompt_server.distributed_tile_jobs_lock:
+        job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
+        if not isinstance(job_data, TileJobState):
+            return []
+        queued = []
+        while not job_data.pending_tasks.empty():
+            queued.append(job_data.pending_tasks.get_nowait())
+        completed = job_data.completed_tasks
+        if job_data.batched_static:
+            tiles_per_image = int(job_data.num_tiles_per_image or 0)
+            batch = int(job_data.batch_size or 1)
+            task_ids = range(tiles_per_image)
+            done = lambda task: all(b * tiles_per_image + task in completed for b in range(batch))
+        else:
+            task_ids = range(int(job_data.batch_size or 0) * int(job_data.num_tiles_per_image or 0))
+            done = lambda task: task in completed
+        missing = [task for task in task_ids if task not in queued and not done(task)]
+        for task in queued + missing:
+            job_data.pending_tasks.put_nowait(task)
+        return missing
+
+
 class StaticModeMixin:
     """
     Static (tile-queue) USDU mode behaviors for master and worker roles.
@@ -34,10 +87,17 @@ class StaticModeMixin:
     def _poll_job_ready(self, multi_job_id, master_url, worker_id=None, max_attempts=JOB_POLL_MAX_ATTEMPTS):
         """Poll master for job readiness to avoid worker/master initialization race."""
         for attempt in range(max_attempts):
-            ready = run_async_in_server_loop(
-                self._check_job_status(multi_job_id, master_url),
-                timeout=5.0
-            )
+            try:
+                ready = run_async_in_server_loop(
+                    self._check_job_status(multi_job_id, master_url),
+                    timeout=5.0,
+                    cancel_on_timeout=True,
+                )
+            except (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError):
+                # A slow reply (cold tunnel, busy master) is "not ready yet", not a failure.
+                # (Before Python 3.11 the three timeout classes are distinct.)
+                debug_log(f"Job {multi_job_id} status check timed out (attempt {attempt + 1}/{max_attempts})")
+                ready = False
             if ready:
                 if worker_id:
                     debug_log(f"Worker[{worker_id[:8]}] job {multi_job_id} ready after {attempt} attempts")
@@ -181,7 +241,8 @@ class StaticModeMixin:
             tile_pil = tensor_to_pil(processed_batch, b)
             if tile_pil.size != (ew, eh):
                 tile_pil = tile_pil.resize((ew, eh), Image.LANCZOS)
-            result_images[b] = self.blend_tile(result_images[b], tile_pil, x1, y1, (ew, eh), tile_mask, padding)
+            result_images[b] = self.blend_tile(result_images[b], tile_pil, x1, y1, (ew, eh), tile_mask, padding,
+                                               in_place=True)
             global_idx = b * num_tiles_per_image + tile_id
             run_async_in_server_loop(
                 _mark_task_completed(multi_job_id, global_idx, {'batch_idx': b, 'tile_idx': tile_id}),
@@ -209,8 +270,7 @@ class StaticModeMixin:
         processed_tiles = []
         working_images = []
         for b in range(batch_size):
-            image_pil = tensor_to_pil(upscaled_image[b:b+1], 0)
-            working_images.append(image_pil.copy())
+            working_images.append(tensor_to_pil(upscaled_image[b:b+1], 0))
         tile_masks = []
         for tx, ty in all_tiles:
             tile_masks.append(self.create_tile_mask(width, height, tx, ty, tile_width, tile_height, mask_blur))
@@ -277,6 +337,7 @@ class StaticModeMixin:
                     (ew, eh),
                     tile_masks[tile_id],
                     padding,
+                    in_place=True,
                 )
                 processed_tiles.append({
                     'tile': processed_batch[b:b+1],
@@ -357,16 +418,19 @@ class StaticModeMixin:
                 debug_log(f"All {expected_total} tasks completed")
                 break
             
-            # If no active workers remain and there are pending tasks, return for local processing
+            # Once no worker is active nothing else will arrive: requeue every unfinished
+            # tile (including ones whose assignment never reached a worker) and return
+            # for local processing.
             prompt_server = ensure_tile_jobs_initialized()
             async with prompt_server.distributed_tile_jobs_lock:
                 job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
-                if isinstance(job_data, TileJobState):
-                    pending_queue = job_data.pending_tasks
-                    active_workers = list(job_data.worker_status.keys())
-                    if pending_queue and not pending_queue.empty() and len(active_workers) == 0:
-                        log(f"No active workers remaining with {expected_total - completed_count} tasks pending. Returning for local processing.")
-                        break
+                no_active_workers = isinstance(job_data, TileJobState) and not job_data.worker_status
+            if no_active_workers:
+                lost = await _requeue_unfinished_tiles(multi_job_id)
+                if lost:
+                    log(f"Requeued tiles {lost} that no worker delivered")
+                log(f"No active workers remaining with {expected_total - completed_count} tasks pending. Returning for local processing.")
+                break
             
             if speculate_as is not None:
                 claimed = None
@@ -412,8 +476,7 @@ class StaticModeMixin:
         # Convert batch to PIL list for processing
         result_images = []
         for b in range(batch_size):
-            image_pil = tensor_to_pil(upscaled_image[b:b+1], 0)
-            result_images.append(image_pil.copy())
+            result_images.append(tensor_to_pil(upscaled_image[b:b+1], 0))
         
         # Initialize queue: pending queue holds tile ids (batched per tile)
         log("USDU Dist: Using tile queue distribution")
@@ -601,17 +664,12 @@ class StaticModeMixin:
                 extracted_width = tile_data.get('extracted_width', tile_width + 2 * padding)
                 extracted_height = tile_data.get('extracted_height', tile_height + 2 * padding)
                 result_images[batch_idx] = self.blend_tile(result_images[batch_idx], tile_pil,
-                                                          x, y, (extracted_width, extracted_height), tile_mask, padding)
+                                                          x, y, (extracted_width, extracted_height), tile_mask, padding,
+                                                          in_place=True)
         
-            # Convert back to tensor
-            if batch_size == 1:
-                result_tensor = pil_to_tensor(result_images[0])
-            else:
-                result_tensors = [pil_to_tensor(img) for img in result_images]
-                result_tensor = torch.cat(result_tensors, dim=0)
-            
-            if upscaled_image.is_cuda:
-                result_tensor = result_tensor.cuda()
+            # Convert back to tensor, on ComfyUI's IMAGE device like upstream USDU's
+            # CPU output (never the whole result on the GPU).
+            result_tensor = _canvases_to_tensor(result_images).to(_intermediate_device())
             
             log(f"UltimateSDUpscale Master - Job {multi_job_id} complete")
             return (result_tensor,)

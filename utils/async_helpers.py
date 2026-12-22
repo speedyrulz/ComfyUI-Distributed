@@ -2,6 +2,7 @@
 Async helper utilities for ComfyUI-Distributed.
 """
 import asyncio
+import concurrent.futures
 import contextlib
 import time
 import uuid
@@ -41,7 +42,8 @@ def run_async_in_server_loop(coro: Coroutine, timeout: Optional[float] = None, *
     future = asyncio.run_coroutine_threadsafe(coro, loop)
     try:
         return future.result(timeout)
-    except TimeoutError:
+    # Python 3.10's concurrent.futures.TimeoutError is not the builtin one.
+    except (TimeoutError, concurrent.futures.TimeoutError):
         if not future.done() and not cancel_on_timeout:
             # Leave it running to completion; the caller only stops waiting.
             raise TimeoutError(f"Async operation timed out after {timeout} seconds") from None
@@ -232,10 +234,13 @@ async def queue_prompt_payload(
         prompt_queue.put(prompt_queue_item)
 
     if include_queue_metadata:
+        # Like ComfyUI's /prompt: a queued prompt still reports the output
+        # branches that failed validation and were left out.
+        node_errors = valid[3] if len(valid) > 3 and isinstance(valid[3], dict) else {}
         return {
             "prompt_id": prompt_id,
             "number": number,
-            "node_errors": {},
+            "node_errors": node_errors,
         }
 
     return prompt_id

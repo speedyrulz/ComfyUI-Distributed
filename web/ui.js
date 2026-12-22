@@ -1,11 +1,12 @@
 import { BUTTON_STYLES, UI_STYLES, STATUS_COLORS, UI_COLORS, TIMEOUTS } from './constants.js';
-import { createButtonHelper as createButtonHelperFn } from './ui/buttonHelpers.js';
+import { createButtonHelper as createButtonHelperFn, makeKeyboardActivatable } from './ui/buttonHelpers.js';
 import { showCloudflareWarning as showCloudflareWarningFn } from './ui/cloudflareWarning.js';
 import { createWorkerSettingsForm as createWorkerSettingsFormFn } from './ui/settingsForm.js';
 import { renderEntityCard as renderEntityCardFn } from './ui/entityCard.js';
 import { createLogModal } from './ui/logModal.js';
 import { launchWorker, stopWorker, updateWorkerControls, viewWorkerLog } from './workerLifecycle.js';
 import { isRemoteWorker } from './workerSettings.js';
+import { setStatusLabel } from './ui/statusLabel.js';
 
 const escapeWorkerInfo = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({
     "&": "&amp;",
@@ -60,8 +61,9 @@ const cardConfigs = {
         },
         statusDot: { 
             dynamic: true,
-            initialColor: (data) => data.enabled ? STATUS_COLORS.OFFLINE_RED : STATUS_COLORS.DISABLED_GRAY,
-            initialTitle: (data) => data.enabled ? "Checking status..." : "Disabled",
+            // Neutral until the first check answers: red would say "offline".
+            initialColor: () => STATUS_COLORS.DISABLED_GRAY,
+            initialTitle: (data) => data.enabled ? "Checking…" : "Disabled",
             id: (data) => `status-${data.id}`
         },
         infoText: (data, extension) => {
@@ -106,18 +108,15 @@ const cardConfigs = {
             type: 'icon', 
             content: '+', 
             width: 42,
-            style: `border-right: 2px dashed ${UI_COLORS.BORDER_LIGHT}; color: ${UI_COLORS.ACCENT_COLOR}; font-size: 24px; font-weight: 500;` 
+            style: `border-right: 2px dashed var(--dist-placeholder-blueprint-border, ${UI_COLORS.BORDER_LIGHT}); font-size: 24px; font-weight: 500;` 
         },
         statusDot: { 
             color: 'transparent', 
-            border: `1px solid ${UI_COLORS.BORDER_LIGHT}` 
+            border: `1px solid var(--dist-placeholder-blueprint-border, ${UI_COLORS.BORDER_LIGHT})` 
         },
-        infoText: () => `<strong style="color: #aaa; font-size: 16px;">Add New Worker</strong><br><small style="color: ${UI_COLORS.BORDER_LIGHT};">[CUDA] • [Port]</small>`,
-        controls: { 
-            type: 'ghost', 
-            text: 'Configure', 
-            style: `border: 1px solid ${UI_COLORS.BORDER_DARK}; background: transparent; color: ${UI_COLORS.BORDER_LIGHT};` 
-        },
+        // Colours come from the theme classes in distributed.css, so they work in light mode too.
+        infoText: () => `<strong class="dist-placeholder__title dist-placeholder__title--large">Add worker</strong><br><small class="dist-placeholder__hint">Use another GPU on this PC or a remote machine</small>`,
+        controls: null,
         hover: 'placeholder',
         expand: false,
         border: 'dashed'
@@ -127,13 +126,13 @@ const cardConfigs = {
             type: 'icon', 
             content: '+',
             width: 43,
-            style: `border-right: 1px dashed ${UI_COLORS.BORDER_DARK}; color: ${UI_COLORS.BORDER_LIGHT}; font-size: 18px;` 
+            style: `border-right: 1px dashed var(--dist-placeholder-add-border, ${UI_COLORS.BORDER_DARK}); font-size: 18px;` 
         },
         statusDot: { 
             color: 'transparent', 
-            border: `1px solid ${UI_COLORS.BORDER_LIGHT}` 
+            border: `1px solid var(--dist-placeholder-add-border, ${UI_COLORS.BORDER_LIGHT})` 
         },
-        infoText: () => `<span style="color: ${UI_COLORS.ICON_COLOR}; font-weight: bold; font-size: 13px;">Add New Worker</span>`,
+        infoText: () => `<span class="dist-placeholder__title">Add worker</span>`,
         controls: null,
         hover: 'placeholder',
         expand: false,
@@ -153,6 +152,9 @@ export class DistributedUI {
         if (id) dot.id = id;
         dot.style.cssText = this.styles.statusDot + ` background-color: ${color};`;
         dot.title = title;
+        // Screen readers get the status as words, not only a colour.
+        dot.setAttribute("role", "img");
+        dot.setAttribute("aria-label", title);
         return dot;
     }
 
@@ -194,7 +196,7 @@ export class DistributedUI {
         }
         
         if (handlers.viewLog) {
-            const logBtn = this.createButton('View Log', handlers.viewLog);
+            const logBtn = this.createButton('View log', handlers.viewLog);
             logBtn.id = `log-${workerId}`;
             logBtn.title = "View worker log file";
             buttons.push(logBtn);
@@ -252,13 +254,19 @@ export class DistributedUI {
             case 'blueprint':
                 card.classList.add('dist-card--blueprint');
                 card.style.cssText = this.styles.cardBase + this.styles.cardBlueprint;
-                if (options.onClick) card.onclick = options.onClick;
+                if (options.onClick) {
+                    card.onclick = options.onClick;
+                    makeKeyboardActivatable(card, options.label || options.title);
+                }
                 if (options.title) card.title = options.title;
                 break;
             case 'add':
                 card.classList.add('dist-card--add');
                 card.style.cssText = this.styles.cardBase + this.styles.cardAdd;
-                if (options.onClick) card.onclick = options.onClick;
+                if (options.onClick) {
+                    card.onclick = options.onClick;
+                    makeKeyboardActivatable(card, options.label || options.title);
+                }
                 if (options.title) card.title = options.title;
                 break;
         }
@@ -404,7 +412,7 @@ export class DistributedUI {
         const statusClass = colorClassMap[color] || "worker-status--unknown";
         statusDot.classList.add(statusClass);
         statusDot.style.backgroundColor = "";
-        statusDot.title = title;
+        setStatusLabel(statusDot, title);
         statusDot.classList.toggle('status-pulsing', pulsing);
     }
 
@@ -481,6 +489,7 @@ export class DistributedUI {
             checkbox.id = `gpu-${data?.id || 'master'}`;
             checkbox.checked = config?.checked !== undefined ? config.checked : data?.enabled;
             checkbox.disabled = config?.disabled || false;
+            checkbox.setAttribute("aria-label", data?.id ? `Use ${data?.name || "worker"}` : "Use master for generation");
             checkbox.style.cssText = `cursor: ${config?.disabled ? 'default' : 'pointer'}; width: 16px; height: 16px;`;
             
             if (config?.opacity) checkbox.style.opacity = config.opacity;
@@ -518,8 +527,12 @@ export class DistributedUI {
             } else if (config?.enabled && !config?.disabled && data?.id) {
                 checkbox.style.pointerEvents = "none";
                 column.style.cursor = "pointer";
-                column.onclick = async () => {
-                    checkbox.checked = !checkbox.checked;
+                column.onclick = async (event) => {
+                    // Space on the focused checkbox has already flipped it; a
+                    // click on the column has not.
+                    if (event?.target !== checkbox) {
+                        checkbox.checked = !checkbox.checked;
+                    }
                     await extension.updateWorkerEnabled(data.id, checkbox.checked);
                 };
             }
@@ -568,10 +581,9 @@ export class DistributedUI {
             extension.state.isWorkerExpanded(expandedId(extension)) : 
             (expandedId === 'master' ? false : extension.state.isWorkerExpanded(expandedId));
             
-        if (isExpanded) {
-            arrow.style.transform = "rotate(90deg)";
-        }
-        
+        // The class alone sets the rotation, so toggleWorkerExpanded can undo it.
+        arrow.classList.toggle("settings-arrow--expanded", Boolean(isExpanded));
+
         return arrow;
     }
 
@@ -617,7 +629,7 @@ export class DistributedUI {
                 workerTypeBadge.title = "Worker is externally hosted";
                 controlsWrapper.appendChild(workerTypeBadge);
 
-                const logBtn = this.createButton('View Log', () => viewWorkerLog(extension, data.id, true));
+                const logBtn = this.createButton('View log', () => viewWorkerLog(extension, data.id, true));
                 logBtn.id = `log-${data.id}`;
                 logBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.workerControl;
                 logBtn.classList.add("btn--log");
@@ -673,7 +685,10 @@ export class DistributedUI {
         settingsDiv.className = "worker-settings";
         
         const expandedId = typeof config.expandedId === 'function' ? config.expandedId(data) : config.expandedId;
-        const isExpanded = expandedId === 'master-settings' ? false : extension.state.isWorkerExpanded(expandedId);
+        // Open sections stay open when the panel is drawn again.
+        const isExpanded = config.formType === 'master'
+            ? Boolean(extension.masterSettingsExpanded)
+            : extension.state.isWorkerExpanded(expandedId);
         
         settingsDiv.style.cssText = this.styles.workerSettings;
         
@@ -709,7 +724,7 @@ export class DistributedUI {
         settingsForm.appendChild(hostResult.group);
 
         // Cloudflare tunnel toggle (simple button inside master settings)
-        const tunnelBtn = this.createButton("Enable Cloudflare Tunnel", (e) => extension.handleTunnelToggle(e.target));
+        const tunnelBtn = this.createButton("Enable Cloudflare tunnel", (e) => extension.handleTunnelToggle(e.target));
         tunnelBtn.id = "cloudflare-tunnel-button";
         tunnelBtn.style.cssText = BUTTON_STYLES.base + " margin: 4px 0 -5px 0;";
         tunnelBtn.classList.add("tunnel-button", "tunnel-button--enable");
@@ -725,12 +740,27 @@ export class DistributedUI {
             extension.config.master.name = nameInput.value.trim() || "Master";
             
             const hostValue = hostInput.value.trim();
-            
-            await extension.api.updateMaster({
-                host: hostValue,
-                name: extension.config.master.name
-            });
-            
+
+            saveBtn.disabled = true;
+            try {
+                await extension.api.updateMaster({
+                    host: hostValue,
+                    name: extension.config.master.name
+                });
+            } catch (error) {
+                extension.log("Error saving master settings: " + error.message, "error");
+                extension.app?.extensionManager?.toast?.add({
+                    severity: "error",
+                    summary: "Master settings not saved",
+                    detail: error.message,
+                    life: 5000
+                });
+                await extension.loadConfig();
+                return;
+            } finally {
+                saveBtn.disabled = false;
+            }
+
             // Reload config to refresh any updated values
             await extension.loadConfig();
             
@@ -754,13 +784,13 @@ export class DistributedUI {
                     "Master settings saved successfully";
                 extension.app.extensionManager.toast.add({
                     severity: "success",
-                    summary: "Master Updated",
+                    summary: "Master updated",
                     detail: message,
                     life: 3000
                 });
             }
             
-            saveBtn.textContent = "Saved!";
+            saveBtn.textContent = "Saved";
             setTimeout(() => { saveBtn.textContent = "Save"; }, TIMEOUTS.FLASH_LONG);
         }, "background-color: #4a7c4a;");
         saveBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.success;

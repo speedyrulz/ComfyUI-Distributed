@@ -4,7 +4,7 @@ import { DistributedUI } from './ui.js';
 
 import { createStateManager } from './stateManager.js';
 import { createApiClient } from './apiClient.js';
-import { renderSidebarContent, updateWorkerCard } from './sidebarRenderer.js';
+import { refreshEntityCards, renderSidebarContent, updateWorkerCard } from './sidebarRenderer.js';
 import { handleInterruptWorkers, handleClearMemory } from './workerUtils.js';
 import { setupInterceptor } from './executionUtils.js';
 import { PULSE_ANIMATION_CSS, TIMEOUTS, STATUS_COLORS } from './constants.js';
@@ -14,6 +14,14 @@ import { detectMasterIP } from './masterDetection.js';
 import { parseHostInput, getMasterUrl as buildMasterUrl } from './urlUtils.js';
 
 const WORKERS_CHANGED_EVENT = "distributed:workers-changed";
+
+// Names shown in "setting updated" messages, matching the panel's labels.
+const SETTING_LABELS = {
+    debug: "Debug mode",
+    auto_launch_workers: "Auto-launch of local workers",
+    stop_workers_on_master_exit: "Stop local workers on master exit",
+    master_delegate_only: "Orchestrator-only master",
+};
 
 // Exported for tests; ComfyUI only uses the registerExtension side effect below.
 export class DistributedExtension {
@@ -128,7 +136,7 @@ export class DistributedExtension {
 
         await this._updateSetting('master_delegate_only', delegateOnly);
 
-        if (this.panelElement) {
+        if (this.panelElement && !refreshEntityCards(this, { master: true })) {
             renderSidebarContent(this, this.panelElement);
         }
     }
@@ -136,6 +144,7 @@ export class DistributedExtension {
     async loadConfig() {
         try {
             this.config = await this.api.getConfig();
+            this.configLoadError = null;
             this.log("Loaded config: " + JSON.stringify(this.config), "debug");
             
             // Ensure default flag values
@@ -158,7 +167,12 @@ export class DistributedExtension {
             this._emitWorkersChanged();
         } catch (error) {
             this.log("Failed to load config: " + error.message, "error");
-            this.config = { workers: [], settings: { has_auto_populated_workers: false } };
+            // Keep the last loaded config: an empty worker list would hide every
+            // worker and quietly send the next run to the master alone.
+            this.configLoadError = error.message || String(error);
+            if (!this.config) {
+                this.config = { workers: [], settings: { has_auto_populated_workers: false } };
+            }
         }
     }
 
@@ -208,14 +222,7 @@ export class DistributedExtension {
             // Immediately update status dot based on enabled state
             const statusDot = document.getElementById(`status-${workerId}`);
             if (statusDot) {
-                if (enabled) {
-                    // Enabled: Start with checking state and trigger check
-                    this.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Checking status...", false);
-                    setTimeout(() => checkWorkerStatus(this, worker), TIMEOUTS.STATUS_CHECK_DELAY);
-                } else {
-                    // Disabled: Set to gray
-                    this.ui.updateStatusDot(workerId, STATUS_COLORS.DISABLED_GRAY, "Disabled", false);
-                }
+                this.ui.updateStatusDot(workerId, STATUS_COLORS.DISABLED_GRAY, enabled ? "Checking…" : "Disabled", false);
             }
         }
         
@@ -239,7 +246,15 @@ export class DistributedExtension {
         }
 
         if (this.panelElement) {
-            await renderSidebarContent(this, this.panelElement);
+            // Redraw this worker's card (and the master card, whose fallback note
+            // depends on the enabled workers) in place; fall back to a full render.
+            const master = Boolean(this.config?.settings?.master_delegate_only);
+            if (!refreshEntityCards(this, { workerId, master })) {
+                await renderSidebarContent(this, this.panelElement);
+            }
+        }
+        if (worker?.enabled) {
+            setTimeout(() => checkWorkerStatus(this, worker), TIMEOUTS.STATUS_CHECK_DELAY);
         }
     }
 
@@ -248,16 +263,19 @@ export class DistributedExtension {
         if (!this.config.settings) {
             this.config.settings = {};
         }
+        const hadPrevious = Object.prototype.hasOwnProperty.call(this.config.settings, key);
+        const previous = this.config.settings[key];
         this.config.settings[key] = value;
         
         try {
             await this.api.updateSetting(key, value);
 
-            const prettyKey = key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+            const prettyKey = SETTING_LABELS[key]
+                || key.replace(/_/g, ' ').replace(/^\w/, l => l.toUpperCase());
             let detail;
             if (key === 'worker_timeout_seconds') {
                 const secs = parseInt(value, 10);
-                detail = `Worker Timeout set to ${Number.isFinite(secs) ? secs : value}s`;
+                detail = `Worker timeout set to ${Number.isFinite(secs) ? secs : value} s`;
             } else if (typeof value === 'boolean') {
                 detail = `${prettyKey} ${value ? 'enabled' : 'disabled'}`;
             } else {
@@ -266,15 +284,24 @@ export class DistributedExtension {
 
             app.extensionManager.toast.add({
                 severity: "success",
-                summary: "Setting Updated",
+                summary: "Setting updated",
                 detail,
                 life: 2000
             });
         } catch (error) {
+            // The server kept the old value; keep the panel in step with it.
+            if (hadPrevious) {
+                this.config.settings[key] = previous;
+            } else {
+                delete this.config.settings[key];
+            }
             this.log(`Error updating setting '${key}': ${error.message}`, "error");
+            if (this.panelElement) {
+                renderSidebarContent(this, this.panelElement);
+            }
             app.extensionManager.toast.add({
                 severity: "error",
-                summary: "Setting Update Failed",
+                summary: "Setting not saved",
                 detail: error.message,
                 life: 3000
             });
@@ -288,7 +315,7 @@ export class DistributedExtension {
             id: "distributed",
             icon: "pi pi-server",
             title: "Distributed",
-            tooltip: "Distributed Control Panel",
+            tooltip: "Distributed control panel",
             type: "custom",
             render: (el) => {
                 this.panelElement = el;
