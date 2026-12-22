@@ -33,6 +33,10 @@ class WorkerRunTracker:
             self._runs[str(job_id)] = list(runs)
             self._started[str(job_id)] = started
 
+    def started_at(self, job_id):
+        """When the run was dispatched (monotonic), if known."""
+        return self._started.get(str(job_id))
+
     def forget(self, job_id):
         """The Collector finished: its workers are done too. Returns when the run was dispatched, if known."""
         self._runs.pop(str(job_id), None)

@@ -8,13 +8,14 @@ each has recently been, so they finish together.
 Speed is measured from real runs: images a worker returned divided by the
 seconds from dispatch to its result reaching the master, smoothed with an
 exponential moving average. It lives in memory only; after a restart the
-first run splits evenly. The master's own speed is not measured, so it is
-assumed to match the average of the measured workers.
+first run splits evenly. The master is measured the same way, up to its images
+reaching the Collector; anyone not measured yet counts as average.
 """
 import math
 import threading
 
 EMA_ALPHA = 0.4
+MASTER = "master"
 _lock = threading.Lock()
 _rates = {}  # worker id -> smoothed images per second
 
@@ -48,15 +49,15 @@ def clear():
         _rates.clear()
 
 
-def weights(participants, master_id="master"):
+def weights(participants):
     """Relative weight per participant; equal when nothing has been measured yet."""
     measured = snapshot()
-    known = [measured[p] for p in participants if p != master_id and p in measured]
+    known = [measured[p] for p in participants if p in measured]
     fallback = sum(known) / len(known) if known else 1.0
-    return {p: (measured.get(p) if p != master_id and measured.get(p) else fallback) for p in participants}
+    return {p: measured.get(p) or fallback for p in participants}
 
 
-def split(total, participants, mode="speed", master_id="master"):
+def split(total, participants, mode="speed"):
     """``{participant: batch size}`` summing to ``total`` (each gets at least 1).
 
     ``mode`` "even" splits evenly; "speed" weights by measured throughput. When
@@ -68,7 +69,7 @@ def split(total, participants, mode="speed", master_id="master"):
         return {}
     if total <= len(participants):
         return {p: 1 for p in participants}
-    weight = weights(participants, master_id) if mode == "speed" else {p: 1.0 for p in participants}
+    weight = weights(participants) if mode == "speed" else {p: 1.0 for p in participants}
     weight_sum = sum(weight.values())
     ideal = {p: total * weight[p] / weight_sum for p in participants}
     shares = {p: max(1, math.floor(ideal[p])) for p in participants}

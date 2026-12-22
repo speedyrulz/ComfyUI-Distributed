@@ -95,6 +95,22 @@ def _forget_worker_runs(job_id):
     return get_tracker().forget(job_id)
 
 
+MIN_MASTER_SECONDS = 1.0
+
+
+def _record_master_speed(job_id, images, reached_at):
+    """The master's own images-per-second: from dispatch until its images reached the Collector."""
+    try:
+        from ..api.orchestration.worker_runs import get_tracker
+        from ..utils import worker_speed
+    except ImportError:
+        return
+    started = get_tracker().started_at(job_id)
+    # Next to no time means the images came from ComfyUI's cache: that says nothing about the GPU.
+    if started is not None and reached_at - started >= MIN_MASTER_SECONDS:
+        worker_speed.record(worker_speed.MASTER, images, reached_at - started)
+
+
 def _record_worker_speeds(started, done_at, worker_images):
     """Feed each regular worker's images-per-second into the speed model used by Distributed Batch Size."""
     if started is None:
@@ -983,6 +999,7 @@ class DistributedCollectorNode:
                 self.participant_images = {"master": images}
             return (images, audio if audio is not None else self.EMPTY_AUDIO)
 
+        reached_at = time.monotonic()  # the master's own images are ready
         # Create the queue before any expensive local work to avoid job_complete race.
         async with prompt_server.distributed_jobs_lock:
             if multi_job_id not in prompt_server.distributed_pending_jobs:
@@ -1007,6 +1024,9 @@ class DistributedCollectorNode:
             master_audio = audio  # Keep master's audio for later
             debug_log(f"Master - Job {multi_job_id}: Master has {master_batch_size} images, collecting from {num_workers} workers...")
 
+
+        if master_batch_size:
+            _record_master_speed(multi_job_id, master_batch_size, reached_at)
 
         # Initialize storage for collected images and audio
         worker_images = {}  # Dict to store images by worker_id and index
