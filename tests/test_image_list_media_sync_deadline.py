@@ -76,8 +76,22 @@ class _Form:
 
 class ImageListMediaSyncDeadlineTest(unittest.TestCase):
     def test_upload_happens_inside_the_image_list_budget_when_check_is_slow(self):
-        with asyncio.Runner(loop_factory=lambda: AcceleratedLoop(SCALE)) as runner:
-            runner.run(self._scenario())
+        # What asyncio.Runner(loop_factory=...) does; Runner itself needs Python 3.11.
+        loop = AcceleratedLoop(SCALE)
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._scenario())
+        finally:
+            try:
+                leftover = asyncio.all_tasks(loop)
+                for task in leftover:
+                    task.cancel()
+                loop.run_until_complete(asyncio.gather(*leftover, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
 
     async def _scenario(self):
         import tempfile

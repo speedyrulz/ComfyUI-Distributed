@@ -175,6 +175,9 @@ export function createLogModal() {
         const logContainer = document.createElement('div');
         logContainer.className = 'log-modal__body';
         logContainer.id = 'distributed-log-content';
+        // Focusable, so the log can be scrolled with the arrow and page keys.
+        logContainer.tabIndex = 0;
+        logContainer.setAttribute('aria-label', 'Log output');
 
         const statusBar = document.createElement('div');
         statusBar.className = 'log-modal__status';
@@ -191,9 +194,28 @@ export function createLogModal() {
             }
         });
 
+        // Tab and Shift+Tab stay inside the dialog while it is open.
+        const focusable = [refreshCheckbox, closeBtn, logContainer];
         _keydownHandler = (event) => {
             if (event.key === 'Escape') {
                 unmount();
+                return;
+            }
+            if (event.key !== 'Tab') {
+                return;
+            }
+            const index = focusable.indexOf(document.activeElement);
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (index === -1) {
+                event.preventDefault();
+                (event.shiftKey ? last : first).focus();
+            } else if (event.shiftKey && index === 0) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && index === focusable.length - 1) {
+                event.preventDefault();
+                first.focus();
             }
         };
         document.addEventListener('keydown', _keydownHandler);

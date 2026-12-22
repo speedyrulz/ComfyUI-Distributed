@@ -409,7 +409,8 @@ def decode_value(data: Any, expected_kind: str) -> Any:
         if len(raw) != expected_bytes:
             raise ValueError("Tensor byte length does not match shape and dtype")
         dtype = getattr(torch, dtype_name)
-        return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(dtype).reshape(shape).clone()
+        # The tensor keeps this private, writable copy alive; no clone needed.
+        return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(dtype).reshape(shape)
     value = data.get("value")
     return encode_value(value, expected_kind) and value
 
@@ -484,7 +485,8 @@ def encode_item(item: dict[str, Any], image_format: str | None = None,
             "index": int(item["index"])}
 
 
-def decode_item(data: Any) -> dict[str, Any]:
+def decode_item(data: Any, *, body_bounded: bool = False) -> dict[str, Any]:
+    """body_bounded: the caller already capped the whole request at MAX_REQUEST_BYTES."""
     if not isinstance(data, dict):
         raise ValueError("item must be an object")
     index = data.get("index")
@@ -497,7 +499,8 @@ def decode_item(data: Any) -> dict[str, Any]:
         descriptor = image_data.get("descriptor")
         if not isinstance(descriptor, dict) or descriptor.get("format") not in ITEM_IMAGE_FORMATS:
             raise ValueError("Compressed item images must be lossless PNG")
-        encode_request_payload(data)  # Bound combined JSON/base64 before codec allocation.
+        if not body_bounded:
+            encode_request_payload(data)  # Bound combined JSON/base64 before codec allocation.
         image = _decode_return_image(image_data)
     else:
         image = decode_value(image_data, "IMAGE")
@@ -529,10 +532,10 @@ def _sweep_worker_items() -> None:
                 del _WORKER_ITEMS[token]
 
 
-def store_worker_item(token: str, item: dict[str, Any]) -> str:
+def store_worker_item(token: str, item: dict[str, Any], *, body_bounded: bool = False) -> str:
     if not isinstance(token, str) or len(token) < 32 or len(token) > 128:
         raise ValueError("token must be a 32-128 character capability")
-    clean = decode_item(item)
+    clean = decode_item(item, body_bounded=body_bounded)
     # Never trust a master-supplied digest; hash the decoded worker-owned item.
     identity = item_content_identity(clean)
     _sweep_worker_items()
@@ -557,6 +560,7 @@ def _pop_worker_item(token: str) -> tuple[float, dict[str, Any]]:
 def _check_worker_item_identity(item: dict[str, Any], identity: str, index: int) -> None:
     if not is_valid_item_identity(identity):
         raise ValueError("Invalid worker item identity")
+    # Re-hash staged content (never under _LOCK) so a changed item cannot pass.
     actual = item_content_identity(item) if "image" in item else item.get("item_identity")
     if actual != identity:
         raise ValueError("Worker item identity does not match the staged item")
@@ -566,17 +570,18 @@ def _check_worker_item_identity(item: dict[str, Any], identity: str, index: int)
 
 def consume_worker_item(token: str, *, item_identity: str | None = None,
                         item_index: int | None = None) -> dict[str, Any]:
-    with _LOCK:
-        expires, item = _pop_worker_item(token)
-        if "image" not in item:
-            raise RuntimeError("Image-list item is already consumed")
-        if item_identity is not None:
-            _check_worker_item_identity(item, item_identity, item_index)
-            if expires <= time.monotonic():
-                raise RuntimeError("Image-list item is expired")
-            # Start misses release staged tensors, but retain a tiny per-token
-            # receipt until End. This is NOT a completed-result/content cache.
-            # Keeping the original deadline prevents cache hits bypassing TTL.
+    # The pop is atomic; hashing happens outside _LOCK, which the server loop shares.
+    expires, item = _pop_worker_item(token)
+    if "image" not in item:
+        raise RuntimeError("Image-list item is already consumed")
+    if item_identity is not None:
+        _check_worker_item_identity(item, item_identity, item_index)
+        if expires <= time.monotonic():
+            raise RuntimeError("Image-list item is expired")
+        # Start misses release staged tensors, but retain a tiny per-token
+        # receipt until End. This is NOT a completed-result/content cache.
+        # Keeping the original deadline prevents cache hits bypassing TTL.
+        with _LOCK:
             _WORKER_ITEMS[token] = (expires, {"item_identity": item_identity, "index": item["index"]})
     return item
 
@@ -848,14 +853,21 @@ def create_worker_task_token() -> str:
 
 async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_next,
                            cleanup, interrupted=None):
-    """One in-flight job per worker; completed workers immediately take next item."""
+    """One in-flight job per worker; a worker that finishes takes the next item.
+
+    Hand-offs (encode, upload, submit) run as background refills, so one slow
+    hand-off never delays collecting or refilling the other workers.
+    """
     if item_count <= 0:
         raise ValueError("Dynamic image-list queue has no items")
     if not workers:
         raise RuntimeError("No free, reachable, feature-compatible direct workers are available")
     pending_index = 0
     inflight: dict[Any, Any] = {}
+    refills: dict[Any, Any] = {}  # Background hand-off tasks.
     results: dict[int, Any] = {}
+    waiter = None
+    watched: set[Any] = set()
 
     def check_interrupted():
         if interrupted is not None and interrupted():
@@ -863,19 +875,44 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
 
     async def next_result():
         # Keep one waiter alive while checking ComfyUI's thread-safe interrupt flag.
-        # Restarting wait_next on a timeout can lose a result it already consumed.
-        waiter = asyncio.create_task(wait_next(inflight))
-        try:
-            while True:
-                check_interrupted()
-                done, _ = await asyncio.wait({waiter}, timeout=0.1)
-                check_interrupted()
-                if done:
-                    return waiter.result()
-        finally:
-            if not waiter.done():
-                waiter.cancel()
+        # Restart it only when a hand-off changed inflight: a wait_next that has
+        # not returned has consumed nothing. None means no result is ready yet.
+        nonlocal waiter, watched
+        check_interrupted()
+        if waiter is not None and not waiter.done() and set(inflight) != watched:
+            waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
+            if waiter.cancelled():
+                waiter = None
+        if waiter is None and inflight:
+            watched = set(inflight)
+            waiter = asyncio.create_task(wait_next(inflight))
+        await asyncio.wait({waiter, *refills.values()} - {None}, timeout=0.1,
+                           return_when=asyncio.FIRST_COMPLETED)
+        check_interrupted()
+        for key, task in list(refills.items()):
+            if task.done():
+                del refills[key]
+                task.result()  # A failed hand-off fails the region, as before.
+        if waiter is None or not waiter.done():
+            return None
+        done, waiter = waiter, None
+        return done.result()
+
+    def refill(worker):
+        nonlocal pending_index
+        refills[worker] = asyncio.create_task(submit(worker, pending_index))
+        pending_index += 1
+
+    async def first_wave():
+        # One at a time, as before, so a failed first hand-off stops the wave;
+        # workers that finish meanwhile are already collected and refilled.
+        nonlocal pending_index
+        for worker in workers:
+            if pending_index >= item_count:
+                return
+            pending_index += 1
+            await submit(worker, pending_index - 1)
 
     async def submit(worker, index):
         # Bound the shield itself, and inspect the real Comfy interrupt flag while
@@ -904,15 +941,13 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
             await asyncio.gather(task, return_exceptions=True)
 
     try:
-        for worker in workers:
-            check_interrupted()
-            if pending_index >= item_count:
-                break
-            inflight[worker] = await submit(worker, pending_index)
-            pending_index += 1
-        while inflight:
-            check_interrupted()
-            worker, index, result = await next_result()
+        check_interrupted()
+        refills[object()] = asyncio.create_task(first_wave())
+        while inflight or refills:
+            completed = await next_result()
+            if completed is None:
+                continue
+            worker, index, result = completed
             if worker not in inflight:
                 raise RuntimeError(f"Unexpected completion from unassigned worker {worker}")
             if isinstance(index, bool) or not isinstance(index, int) or index != inflight[worker].get("index"):
@@ -922,13 +957,17 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
             results[index] = result
             del inflight[worker]
             if pending_index < item_count:
-                inflight[worker] = await submit(worker, pending_index)
-                pending_index += 1
+                refill(worker)
         missing = sorted(set(range(item_count)) - set(results))
         if missing:
             raise RuntimeError(f"Image-list results are incomplete; missing indexes {missing}")
         return [results[i] for i in range(item_count)]
     except BaseException:
+        # Cancelled refills keep a late acknowledged handle in inflight for cleanup.
+        pending = [task for task in (waiter, *refills.values()) if task is not None]
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         if inflight:
             await asyncio.gather(*(asyncio.wait_for(cleanup(worker, handle), CLEANUP_TIMEOUT_SECONDS)
                                    for worker, handle in inflight.items()), return_exceptions=True)
@@ -950,9 +989,11 @@ def authorize_master_result(context_id: str, item_index: int, token: str) -> Ima
 
 
 def set_master_result(context_id: str, item_index: int, token: str, result: dict[str, Any]) -> None:
+    state = authorize_master_result(context_id, item_index, token)
+    # Finite checks scan override tensors: keep them outside the shared lock.
+    _checked_overrides(result, end_override_names(state.original_prompt[state.end_id].get("inputs", {})))
     with _LOCK:
         state = authorize_master_result(context_id, item_index, token)
-        _checked_overrides(result, end_override_names(state.original_prompt[state.end_id].get("inputs", {})))
         state.received_indexes.add(item_index)
         state.results[item_index] = result
         event = state.event
@@ -1043,12 +1084,14 @@ def _decode_return_image(data: Any) -> Any:
     return _image_codec().decode_image(descriptor, raw, max_bytes=MAX_DECODED_IMAGE_BYTES)
 
 
-def decode_result(result: Any) -> dict[str, Any]:
+def decode_result(result: Any, *, body_bounded: bool = False) -> dict[str, Any]:
+    """body_bounded: the caller already capped the whole request at MAX_REQUEST_BYTES."""
     if not isinstance(result, dict):
         raise ValueError("result must be an object")
     image_data = result.get("image")
     if isinstance(image_data, dict) and ("encoding" in image_data or "descriptor" in image_data):
-        encode_request_payload(result)  # Bound combined JSON/base64 before codec allocation.
+        if not body_bounded:
+            encode_request_payload(result)  # Bound combined JSON/base64 before codec allocation.
         image = _decode_return_image(image_data)
     else:
         image = decode_value(image_data, "IMAGE")
@@ -1176,14 +1219,26 @@ async def run_image_list_job(context_id: str, *, model_callback=None,
     try:
         from ..utils.config import get_image_list_job_timeout_seconds
         deadline = get_image_list_job_timeout_seconds()
-        timer = asyncio.timeout(deadline if deadline > 0 else None)
+        # Not asyncio.timeout (3.11+). Like it, the deadline cancels the run and
+        # waits for its cleanup; the flag tells it apart from other cancellation.
+        run = asyncio.ensure_future(_run_image_list_job(state, include_values=include_values))
+        expired = False
+
+        def expire():
+            nonlocal expired
+            expired = True
+            run.cancel()
+
+        timer = asyncio.get_running_loop().call_later(deadline, expire) if deadline > 0 else None
         try:
-            async with timer:
-                return await _run_image_list_job(state, include_values=include_values)
-        except TimeoutError:
-            if timer.expired():
+            return await run
+        except asyncio.CancelledError:
+            if expired:
                 raise TimeoutError(f"Image-list total deadline exceeded ({deadline:g}s); cleanup attempted") from None
             raise
+        finally:
+            if timer is not None:
+                timer.cancel()
     except asyncio.CancelledError as exc:
         # The synchronous End bridge catches Exception, not BaseException.
         # Cleanup (including the local thread join) has finished at this point.
@@ -1285,6 +1340,9 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
             return await controller.dispatch(worker_id, index)
         if worker_id is master_slot:
             assert local_executor is not None
+            # Hashing a large item takes hundreds of ms: keep it off the server loop.
+            identity = await asyncio.get_running_loop().run_in_executor(
+                None, item_content_identity, state.items[index])
             token = create_worker_task_token()
             register_assignment(context_id, index, "in-process-master", token)
             local_tokens.add(token)
@@ -1293,7 +1351,7 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
             with _LOCK:
                 _WORKER_ITEMS[token] = (time.monotonic() + _WORKER_ITEM_TTL_SECONDS, state.items[index])
             prompt = build_worker_prompt(state.original_prompt, region, token, context_id, index, "",
-                                         item_identity=item_content_identity(state.items[index]))
+                                         item_identity=identity)
             prompt[state.start_id]["inputs"]["image_list_local_execution"] = True
             prompt[state.end_id]["inputs"]["image_list_local_execution"] = True
             future = local_executor.submit(prompt, f"{context_id}:{index}", state.end_id, state.workflow_meta)
@@ -1319,11 +1377,11 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
         register_assignment(context_id, index, worker_id, token)
         if worker_id not in item_image_capabilities:
             item_image_capabilities[worker_id] = await _worker_item_image_capability(session, worker)
-        # Float32 -> PNG (or base64) is CPU work: keep it off the server loop.
-        encoded_item = await asyncio.get_running_loop().run_in_executor(
-            None, encode_item, state.items[index], *item_image_capabilities[worker_id])
-        item_payload = {"context_id": context_id, "item": encoded_item}
-        body = encode_request_payload({"token": token, **item_payload})
+        # Float32 -> PNG (or base64) and JSON are CPU work: keep them off the server loop.
+        def encode_body():
+            encoded_item = encode_item(state.items[index], *item_image_capabilities[worker_id])
+            return encode_request_payload({"token": token, "context_id": context_id, "item": encoded_item})
+        body = await asyncio.get_running_loop().run_in_executor(None, encode_body)
         handle = {"prompt_id": None, "token": token, "index": index, "worker": worker,
                   "submission_pending": False}
         # Own even a lost upload response; DELETE is idempotent.
@@ -1397,12 +1455,16 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
             # Treat worker-side execution errors as failures even when End never posts a result.
             async def history_status(worker_id, handle):
                 assert session is not None
+                malformed = (f"Worker {worker_id} returned a malformed /history response "
+                             f"for image-list item {handle['index']}")
                 url = build_worker_url(handle["worker"], f"/history/{handle['prompt_id']}")
                 try:
                     async with session.get(url, timeout=aiohttp.ClientTimeout(total=3)) as response:
                         if response.status >= 400:
                             return None
                         data = await response.json()
+                    if not isinstance(data, dict):
+                        return malformed
                     entry = data.get(handle["prompt_id"])
                     if not isinstance(entry, dict):
                         async with session.get(build_worker_url(handle["worker"], "/queue"),
@@ -1417,6 +1479,8 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                             handle["last_seen"] = time.monotonic()
                         return None
                     status = entry.get("status", {}) or {}
+                    if not isinstance(status, dict):
+                        return malformed
                     if status.get("status_str") == "error":
                         return f"Worker {worker_id} failed image-list item {handle['index']}: {status.get('messages', status)}"
                     if status.get("completed") and status.get("status_str") not in (None, "success"):
@@ -1429,6 +1493,8 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                         return worker_id, handle["index"], result
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     return None
+                except ValueError:  # Invalid JSON from /history or /queue.
+                    return malformed
                 return None
             errors = await asyncio.gather(*(history_status(wid, handle) for wid, handle in inflight.items()
                                             if wid is not master_slot and wid not in serverless_slots))
@@ -1456,7 +1522,7 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                 raise TimeoutError(f"Image-list owned-prompt liveness timeout after {timeout_seconds:.1f}s: {', '.join(expired)}")
             try:
                 await asyncio.wait_for(state.event.wait(), timeout=0.25)
-            except TimeoutError:
+            except asyncio.TimeoutError:  # Not the builtin TimeoutError on 3.10.
                 pass
 
     async def cleanup(worker_id: Any, handle: dict[str, Any]) -> None:

@@ -41,9 +41,14 @@ def auto_launch_workers():
                     worker_id = worker.get('id')
                     worker_name = worker.get('name', f'Worker {worker_id}')
                     
-                    # Skip remote workers
+                    # Skip remote workers. As in the panel, an explicit type wins;
+                    # only workers saved without one are judged by their host.
+                    worker_type = str(worker.get('type') or '').lower()
+                    if worker_type in ('remote', 'cloud'):
+                        debug_log(f"Skipping {worker_type} worker {worker_name}")
+                        continue
                     host = (normalize_host(worker.get('host', 'localhost')) or 'localhost').lower()
-                    if host not in ['localhost', '127.0.0.1', '', None]:
+                    if worker_type != 'local' and host not in ['localhost', '127.0.0.1', '', None]:
                         debug_log(f"Skipping remote worker {worker_name} (host: {host})")
                         continue
                     
@@ -111,9 +116,16 @@ async def async_cleanup_and_exit(signum=None):
         # Force exit on Windows
         sys.exit(0)
     else:
-        # On Unix, stop the event loop gracefully
-        loop = asyncio.get_running_loop()
-        loop.stop()
+        # On Unix, leave ComfyUI's run_until_complete the way it expects a stop:
+        # loop.stop() made it raise RuntimeError and skip its own clean stop.
+        # Raised from a loop callback, not this task, so nothing is left unretrieved.
+        asyncio.get_running_loop().call_soon(_raise_shutdown, signum)
+
+
+def _raise_shutdown(signum):
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(0)
 
 def register_async_signals():
     """Register async signal handlers for graceful shutdown."""

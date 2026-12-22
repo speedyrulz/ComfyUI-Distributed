@@ -550,7 +550,9 @@ def test_uncertain_exports_and_inputs_retained_without_interrupt(tmp_path, monke
     run(check())
 
 
-@pytest.mark.parametrize("component", ["root", "namespace", "request", "file"])
+# The trusted temp_dir root itself is resolved once (it may be a volume symlink);
+# see test_serverless_media_hardening.py. Nothing below it is followed.
+@pytest.mark.parametrize("component", ["namespace", "request", "file"])
 def test_export_cleanup_never_traverses_symlinks(tmp_path, component):
     async def check():
         temp = tmp_path / "temp"

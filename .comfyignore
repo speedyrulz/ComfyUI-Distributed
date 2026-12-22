@@ -1,4 +1,11 @@
 # Keep both test suites in Git, not in the installed custom node.
 /tests/
-/web/tests/
 /conftest.py
+
+# Development tooling and CI; a registry install does not need them.
+/package.json
+/package-lock.json
+/vitest.config.js
+/.nvmrc
+/scripts/
+/.github/

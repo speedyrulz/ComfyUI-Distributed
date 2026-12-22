@@ -14,6 +14,10 @@ export function makeKeyboardActivatable(element, label) {
             return;
         }
         event.preventDefault();
+        // A held key repeats; act once per press.
+        if (event.repeat) {
+            return;
+        }
         element.click();
     });
     return element;

@@ -290,12 +290,14 @@ class _Staging:
 class _OwnedExports:
     """Best-effort retirement of validated terminal-history files, never a sweep.
 
-    Walk every directory component with openat/O_NOFOLLOW, then pin the directory
-    fd and each regular file's identity. Missing, linked, replaced, or unidentifiable
-    files stay with the endpoint lifecycle. Never use history-supplied path strings.
+    The trusted temp_dir is resolved once (it may sit under a volume symlink such
+    as /workspace), then every directory component below the resolved path is
+    walked with openat/O_NOFOLLOW, and the directory fd and each regular file's
+    identity are pinned. Missing, linked, replaced, or unidentifiable files stay
+    with the endpoint lifecycle. Never use history-supplied path strings.
     """
     def __init__(self, temp_dir, request_id):
-        self.root = Path(temp_dir).absolute() if temp_dir is not None else None
+        self.root = Path(temp_dir).resolve() if temp_dir is not None else None
         self.key = hashlib.sha256(request_id.encode()).hexdigest()
         self.fd = None
         self.files = {}
@@ -751,9 +753,13 @@ async def execute_media_request(input_data, *, comfy_url, input_dir, temp_dir=No
     execution = _Execution(session, comfy_url.rstrip("/"), stage, media, targets, deadline, exports)
     work = None
     try:
-        remaining = execution.remaining()
-        work = asyncio.create_task(_run(execution, workflow, legacy, download, publish))
-        return await asyncio.wait_for(asyncio.shield(work), remaining)
+        try:
+            remaining = execution.remaining()
+            work = asyncio.create_task(_run(execution, workflow, legacy, download, publish))
+            return await asyncio.wait_for(asyncio.shield(work), remaining)
+        except asyncio.TimeoutError:
+            # The builtin type on every Python; asyncio's is distinct before 3.11.
+            raise TimeoutError("Media execution timed out") from None
     except BaseException as exc:
         # Retire files only after readers unwind. Cooperative async callbacks
         # normally drain immediately; an uncooperative one requires quarantine.

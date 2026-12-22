@@ -12,8 +12,10 @@
     --master-badge-fallback-border: #335533;
     --master-badge-delegate-bg: #3a3a3a;
     --master-badge-delegate-text: #ffcc66;
+    --dist-focus-ring: #ED000D;
     --dist-divider: #444;
-    --dist-muted-text: #888;
+    /* Text colours below reach 4.5:1 on the card and on ComfyUI's dark menu background. */
+    --dist-muted-text: #a3a3a3;
     --dist-label-text: #ccc;
     --dist-settings-arrow: #888;
     --dist-settings-arrow-hover: #fff;
@@ -24,7 +26,7 @@
     --dist-left-col-border: #3a3a3a;
     --dist-left-col-bg: rgba(0, 0, 0, 0.1);
     --dist-info-box-bg: #333;
-    --dist-info-box-text: #999;
+    --dist-info-box-text: #a6a6a6;
     --dist-input-bg: #2a2a2a;
     --dist-input-border: #444;
     --dist-input-text: #fff;
@@ -38,10 +40,10 @@
     --dist-placeholder-blueprint-bg: rgba(255, 255, 255, 0.02);
     --dist-placeholder-blueprint-hover-bg: rgba(255, 255, 255, 0.05);
     --dist-placeholder-add-hover-bg: rgba(255, 255, 255, 0.02);
-    --dist-placeholder-blueprint-color: #777;
-    --dist-placeholder-blueprint-hover-color: #999;
-    --dist-placeholder-add-color: #555;
-    --dist-placeholder-add-hover-color: #888;
+    --dist-placeholder-blueprint-color: #999;
+    --dist-placeholder-blueprint-hover-color: #b3b3b3;
+    --dist-placeholder-add-color: #a3a3a3;
+    --dist-placeholder-add-hover-color: #c4c4c4;
     --dist-log-modal-bg: #1e1e1e;
     --dist-log-modal-border: #444;
     --dist-log-modal-header-border: #444;
@@ -81,7 +83,7 @@
     --dist-placeholder-add-hover-bg: rgba(80, 100, 140, 0.05);
     --dist-placeholder-blueprint-color: #5f6c82;
     --dist-placeholder-blueprint-hover-color: #47556e;
-    --dist-placeholder-add-color: #6a7588;
+    --dist-placeholder-add-color: #5f6b7e;
     --dist-placeholder-add-hover-color: #4c586f;
     --master-badge-delegate-bg: #efe7ce;
     --master-badge-delegate-text: #6a4f00;
@@ -257,6 +259,37 @@
     font-size: 0.88em;
 }
 
+/* Placeholder ("Add worker") cards take their colours from the theme. */
+.dist-placeholder__title {
+    color: var(--dist-card-placeholder-title);
+    font-weight: 600;
+    font-size: 13px;
+}
+
+.dist-placeholder__title--large {
+    font-size: 16px;
+}
+
+.dist-placeholder__hint {
+    color: var(--dist-muted-text);
+}
+
+/* The short status word under a worker's name, next to its status dot. */
+.dist-worker-status {
+    display: block;
+    margin-top: 2px;
+}
+
+.dist-panel-alert {
+    margin-bottom: 12px;
+    padding: 8px 12px;
+    border-left: 3px solid var(--dist-focus-ring);
+    background: var(--dist-info-box-bg);
+    color: var(--dist-card-title);
+    font-size: 12px;
+    line-height: 1.4;
+}
+
 .dist-worker-info__fallback {
     color: var(--master-badge-fallback-text) !important;
     font-size: 0.86em;
@@ -427,13 +460,31 @@
 }
 
 /* A visible keyboard focus ring on every control in the panel and log window. */
-.distributed-button:focus-visible,
-.dist-card:focus-visible,
-.dist-card [role="button"]:focus-visible,
-.dist-card input:focus-visible,
-.dist-card select:focus-visible,
-[role="button"][tabindex="0"]:focus-visible,
+.distributed-panel :focus-visible,
 #distributed-log-modal :focus-visible {
-    outline: 2px solid var(--p-primary-color, #4a90e2);
+    outline: 2px solid var(--dist-focus-ring);
     outline-offset: 2px;
+}
+
+/* On red fills the ring turns white. */
+.distributed-panel .btn--stop:focus-visible,
+.distributed-panel .btn--error:focus-visible,
+.distributed-panel .tunnel-button--disable:focus-visible,
+.distributed-panel .dist-button--danger:focus-visible,
+#distributed-log-modal .log-modal__close:focus-visible {
+    outline-color: #fff;
+}
+
+/* The Cloudflare banner is orange: a dark ring stays visible on it. */
+#cloudflare-warning-banner button:focus-visible {
+    outline: 2px solid #1a1a1a;
+    outline-offset: 2px;
+}
+
+.distributed-panel input:disabled,
+.distributed-panel select:disabled,
+.distributed-panel button:disabled,
+#cloudflare-warning-banner button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
 }

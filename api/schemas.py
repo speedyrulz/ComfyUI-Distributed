@@ -1,3 +1,6 @@
+import math
+
+
 def require_fields(data: dict, *fields) -> list[str]:
     """Return field names that are missing or empty in a JSON object."""
     if not isinstance(data, dict):
@@ -46,9 +49,17 @@ def parse_positive_int(value, default: int) -> int:
 
 
 def parse_positive_float(value, default: float) -> float:
-    """Parse value as positive float, returning default on failure."""
+    """Parse value as a positive, finite float, returning default otherwise.
+
+    Zero, negative, NaN and infinite values fall back to the default: these
+    are timeouts, and 0 or NaN would expire at once.
+    """
+    if isinstance(value, bool):
+        return float(default)
     try:
         parsed = float(value)
     except (TypeError, ValueError):
-        return max(0.0, float(default))
-    return max(0.0, parsed)
+        return float(default)
+    if not math.isfinite(parsed) or parsed <= 0:
+        return float(default)
+    return parsed

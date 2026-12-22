@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 from torchvision.transforms import GaussianBlur
 import math
+import weakref
 
 if (not hasattr(Image, 'Resampling')):  # For older versions of Pillow
     Image.Resampling = Image
@@ -348,13 +349,26 @@ def crop_area(cond_dict, region, init_size, canvas_size, tile_size, w_pad, h_pad
         return
 
     # Resize the area conditioning to the canvas size and confine it to the tile region
-    h, w, y, x = cond_dict["area"]
+    area = cond_dict["area"]
+    if len(area) == 5 and area[0] == "percentage":
+        # ConditioningSetAreaPercentage: fractions of the whole image. Resolve them
+        # in latent units the way ComfyUI's sampler does for the full image.
+        latent_w, latent_h = init_size[0] // 8, init_size[1] // 8
+        h, w, y, x = area[1:]
+        area = (max(1, round(h * latent_h)), max(1, round(w * latent_w)), round(y * latent_h), round(x * latent_w))
+    if len(area) != 4 or isinstance(area[0], str):
+        raise ValueError(
+            f"Ultimate SD Upscale cannot crop area conditioning of the form {area!r} to tiles; "
+            "only 2D areas (Conditioning Set Area / Set Area with Percentage) are supported."
+        )
+    h, w, y, x = area
     w, h, x, y = 8 * w, 8 * h, 8 * x, 8 * y
     x1, y1, x2, y2 = resize_region((x, y, x + w, y + h), init_size, canvas_size)
     intersection = region_intersection((x1, y1, x2, y2), region)
     if intersection is None:
         del cond_dict["area"]
-        del cond_dict["strength"]
+        # ComfyUI treats a missing strength as 1.0, so it may not be there.
+        cond_dict.pop("strength", None)
         return
     x1, y1, x2, y2 = intersection
 
@@ -377,17 +391,43 @@ def crop_area(cond_dict, region, init_size, canvas_size, tile_size, w_pad, h_pad
     cond_dict["area"] = (h, w, y, x)
 
 
+# Canvas-sized masks for crop_mask, keyed by (id(mask tensor), batch index,
+# canvas size). Every tile of a job crops the same conditioning mask, and the
+# resize to the canvas was most of crop_mask's time. An entry is used only for
+# the same live tensor with unchanged values (inference tensors have no version
+# counter, so the source frame is compared), and is dropped when the tensor is
+# freed. Each entry holds one byte per canvas pixel.
+_CANVAS_MASK_CACHE = {}
+_CANVAS_MASK_CACHE_SIZE = 8
+
+
+def _forget_canvas_masks(ref):
+    for key, entry in list(_CANVAS_MASK_CACHE.items()):
+        if entry[0] is ref:
+            _CANVAS_MASK_CACHE.pop(key, None)
+
+
+def _canvas_mask(mask_tensor, index, canvas_size):
+    key = (id(mask_tensor), index, tuple(canvas_size))
+    frame = mask_tensor[index].detach().cpu()  # the kept copy never holds VRAM
+    entry = _CANVAS_MASK_CACHE.get(key)
+    if entry is not None and entry[0]() is mask_tensor and torch.equal(entry[1], frame):
+        return entry[2]
+    mask = tensor_to_pil(mask_tensor, index).resize(canvas_size, Image.Resampling.BICUBIC)
+    while len(_CANVAS_MASK_CACHE) >= _CANVAS_MASK_CACHE_SIZE:
+        _CANVAS_MASK_CACHE.pop(next(iter(_CANVAS_MASK_CACHE)))
+    _CANVAS_MASK_CACHE[key] = (weakref.ref(mask_tensor, _forget_canvas_masks), frame.clone(), mask)
+    return mask
+
+
 def crop_mask(cond_dict, region, init_size, canvas_size, tile_size, w_pad, h_pad):
     if "mask" not in cond_dict:
         return
     mask_tensor = cond_dict["mask"]  # (B, H, W)
     masks = []
     for i in range(mask_tensor.shape[0]):
-        # Convert to PIL image
-        mask = tensor_to_pil(mask_tensor, i)  # W x H
-
-        # Resize the mask to the canvas size
-        mask = mask.resize(canvas_size, Image.Resampling.BICUBIC)
+        # The mask resized to the canvas size (shared by every tile; crop() copies)
+        mask = _canvas_mask(mask_tensor, i, canvas_size)
 
         # Crop the mask to the region
         mask = mask.crop(region)

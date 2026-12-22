@@ -2,10 +2,16 @@ import { TIMEOUTS, STATUS_COLORS } from './constants.js';
 import { buildWorkerUrl, normalizeWorkerUrl } from './urlUtils.js';
 import { isRemoteWorker } from './workerSettings.js';
 import { applyProbeResultToWorkerDot } from './workerUtils.js';
+import { setStatusLabel } from './ui/statusLabel.js';
 
 export { normalizeWorkerUrl };
 
 let _statusCheckRunning = false;
+// Set when a check is asked for while one is running: it runs again right after.
+let _statusCheckRequested = false;
+// Per worker: the timer that ends the launch grace period, and launches in flight.
+const launchTimers = new Map();
+const launchesInFlight = new Set();
 
 function setStatusDotClass(dot, statusClass) {
     if (!dot) {
@@ -110,9 +116,33 @@ export function installVisibilityPolling(extension) {
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
 }
 
+/**
+ * Schedule the next status check, replacing any check already scheduled, so
+ * there is only ever one polling loop however many callers ask for a check.
+ */
+export function scheduleStatusCheck(extension, delay) {
+    if (extension.statusCheckTimeout) {
+        clearTimeout(extension.statusCheckTimeout);
+    }
+    extension.statusCheckTimeout = setTimeout(() => {
+        extension.statusCheckTimeout = null;
+        checkAllWorkerStatuses(extension);
+    }, delay);
+}
+
 export async function checkAllWorkerStatuses(extension) {
-    if (_statusCheckRunning || !extension.panelElement) {
+    if (!extension.panelElement) {
         return;
+    }
+    if (_statusCheckRunning) {
+        // The running check may have started before the cards were drawn.
+        _statusCheckRequested = true;
+        return;
+    }
+    // This check replaces the one that was scheduled; the loop continues below.
+    if (extension.statusCheckTimeout) {
+        clearTimeout(extension.statusCheckTimeout);
+        extension.statusCheckTimeout = null;
     }
     if (isDocumentHidden()) {
         // Nobody is looking: probe nothing and leave no timer, so a hidden
@@ -150,8 +180,10 @@ export async function checkAllWorkerStatuses(extension) {
         nextInterval = isActive ? 1000 : 5000;
     } finally {
         _statusCheckRunning = false;
+        const rerun = _statusCheckRequested;
+        _statusCheckRequested = false;
         if (extension.panelElement && !isDocumentHidden()) {
-            extension.statusCheckTimeout = setTimeout(() => checkAllWorkerStatuses(extension), nextInterval);
+            scheduleStatusCheck(extension, rerun ? 0 : nextInterval);
         } else {
             extension.statusCheckTimeout = null;
         }
@@ -182,17 +214,17 @@ export async function checkMasterStatus(extension) {
             if (!extension.isMasterParticipating()) {
                 if (isProcessing) {
                     setStatusDotClass(statusDot, "worker-status--processing");
-                    statusDot.title = `Orchestrating (${queueRemaining} in queue)`;
+                    setStatusLabel(statusDot, `Orchestrating (${queueRemaining} in queue)`);
                 } else {
                     setStatusDotClass(statusDot, "worker-status--unknown");
-                    statusDot.title = "Master orchestrator only";
+                    setStatusLabel(statusDot, "Master orchestrator only");
                 }
             } else if (isProcessing) {
                 setStatusDotClass(statusDot, "worker-status--processing");
-                statusDot.title = `Processing (${queueRemaining} in queue)`;
+                setStatusLabel(statusDot, `Processing (${queueRemaining} in queue)`);
             } else {
                 setStatusDotClass(statusDot, "worker-status--online");
-                statusDot.title = "Online";
+                setStatusLabel(statusDot, "Online");
             }
         }
     } catch (error) {
@@ -206,7 +238,7 @@ export async function checkMasterStatus(extension) {
                 statusDot,
                 extension.isMasterParticipating() ? "worker-status--online" : "worker-status--unknown"
             );
-            statusDot.title = extension.isMasterParticipating() ? "Online" : "Master orchestrator only";
+            setStatusLabel(statusDot, extension.isMasterParticipating() ? "Online" : "Master orchestrator only");
         }
     }
 }
@@ -313,7 +345,7 @@ export async function checkWorkerStatus(extension, worker) {
 
         // Check if worker is launching
         if (extension.state.isWorkerLaunching(worker.id)) {
-            extension.ui.updateStatusDot(worker.id, STATUS_COLORS.PROCESSING_YELLOW, "Launching...", true);
+            extension.ui.updateStatusDot(worker.id, STATUS_COLORS.PROCESSING_YELLOW, "Launching…", true);
         } else if (worker.enabled) {
             // Only update to red if not currently launching AND still enabled.
             applyProbeResultToWorkerDot(worker.id, { ok: false });
@@ -335,68 +367,90 @@ export async function launchWorker(extension, workerId) {
     if (!worker || worker.type === "serverless") {
         return;
     }
-
-    // If worker is disabled, enable it first
-    if (!worker.enabled) {
-        await extension.updateWorkerEnabled(workerId, true);
-
-        // Update the checkbox UI
-        const checkbox = document.getElementById(`gpu-${workerId}`);
-        if (checkbox) {
-            checkbox.checked = true;
-        }
-    }
-
-    // Re-query button AFTER updateWorkerEnabled (which may re-render sidebar)
-    const launchBtn = document.getElementById(`launch-${workerId}`);
-
-    extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, "Launching...", true);
-    extension.state.setWorkerLaunching(workerId, true);
-
-    // Allow 90 seconds for worker to launch (model loading can take time)
-    setTimeout(() => {
-        extension.state.setWorkerLaunching(workerId, false);
-    }, TIMEOUTS.LAUNCH);
-
-    if (!launchBtn) {
+    // A second press while the first launch request is out does nothing.
+    if (launchesInFlight.has(workerId)) {
         return;
     }
+    launchesInFlight.add(workerId);
 
     try {
-        // Disable button immediately
-        launchBtn.disabled = true;
+        // If worker is disabled, enable it first
+        if (!worker.enabled) {
+            await extension.updateWorkerEnabled(workerId, true);
 
-        const result = await extension.api.launchWorker(workerId);
-        if (result) {
-            extension.log(`Launched ${worker.name} (PID: ${result.pid})`, "info");
-            if (result.log_file) {
-                extension.log(`Log file: ${result.log_file}`, "debug");
-            }
-
-            extension.state.setWorkerManaged(workerId, {
-                pid: result.pid,
-                log_file: result.log_file,
-                started_at: Date.now(),
-            });
-
-            // Update controls immediately to hide launch button and show stop/log buttons
-            updateWorkerControls(extension, workerId);
-            setTimeout(() => checkWorkerStatus(extension, worker), TIMEOUTS.STATUS_CHECK);
-        }
-    } catch (error) {
-        // Check if worker was already running
-        if (error.message && error.message.includes("already running")) {
-            extension.log(`Worker ${worker.name} is already running`, "info");
-            updateWorkerControls(extension, workerId);
-            setTimeout(() => checkWorkerStatus(extension, worker), TIMEOUTS.STATUS_CHECK_DELAY);
-        } else {
-            extension.log(`Error launching worker: ${error.message || error}`, "error");
-
-            // Re-enable button on error
-            if (launchBtn) {
-                launchBtn.disabled = false;
+            // Update the checkbox UI
+            const checkbox = document.getElementById(`gpu-${workerId}`);
+            if (checkbox) {
+                checkbox.checked = true;
             }
         }
+
+        // Re-query button AFTER updateWorkerEnabled (which may redraw the card)
+        const launchBtn = document.getElementById(`launch-${workerId}`);
+
+        extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, "Launching…", true);
+        extension.state.setWorkerLaunching(workerId, true);
+
+        // Allow 90 seconds for worker to launch (model loading can take time).
+        // A newer launch replaces the timer of an earlier one.
+        clearTimeout(launchTimers.get(workerId));
+        launchTimers.set(workerId, setTimeout(() => {
+            launchTimers.delete(workerId);
+            extension.state.setWorkerLaunching(workerId, false);
+        }, TIMEOUTS.LAUNCH));
+
+        if (launchBtn) {
+            launchBtn.disabled = true;
+        }
+
+        try {
+            const result = await extension.api.launchWorker(workerId);
+            if (result) {
+                extension.log(`Launched ${worker.name} (PID: ${result.pid})`, "info");
+                if (result.log_file) {
+                    extension.log(`Log file: ${result.log_file}`, "debug");
+                }
+
+                extension.state.setWorkerManaged(workerId, {
+                    pid: result.pid,
+                    log_file: result.log_file,
+                    started_at: Date.now(),
+                });
+
+                // Update controls immediately to hide launch button and show stop/log buttons
+                updateWorkerControls(extension, workerId);
+                setTimeout(() => checkWorkerStatus(extension, worker), TIMEOUTS.STATUS_CHECK);
+            }
+        } catch (error) {
+            // Check if worker was already running
+            if (error.message && error.message.includes("already running")) {
+                extension.log(`Worker ${worker.name} is already running`, "info");
+                updateWorkerControls(extension, workerId);
+                setTimeout(() => checkWorkerStatus(extension, worker), TIMEOUTS.STATUS_CHECK_DELAY);
+            } else {
+                const reason = error?.message || String(error);
+                extension.log(`Error launching worker: ${reason}`, "error");
+
+                // Nothing is starting, so stop showing (and fast-polling) a launch.
+                clearTimeout(launchTimers.get(workerId));
+                launchTimers.delete(workerId);
+                extension.state.setWorkerLaunching(workerId, false);
+                extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Not started", false);
+                extension.app?.extensionManager?.toast?.add({
+                    severity: "error",
+                    summary: "Worker not started",
+                    detail: `${worker.name} did not start: ${reason}. Check its port, CUDA device and extra arguments, then try again.`,
+                    life: 8000,
+                });
+
+                // Re-enable button on error
+                if (launchBtn) {
+                    launchBtn.disabled = false;
+                }
+            }
+        }
+    } finally {
+        launchesInFlight.delete(workerId);
     }
 }
 
@@ -410,7 +464,7 @@ export async function stopWorker(extension, workerId) {
     // Provide immediate feedback
     if (stopBtn) {
         stopBtn.disabled = true;
-        stopBtn.textContent = "Stopping...";
+        stopBtn.textContent = "Stopping…";
         setButtonClass(stopBtn, "btn--working");
     }
 
@@ -426,7 +480,7 @@ export async function stopWorker(extension, workerId) {
         // Flash success feedback
         if (stopBtn) {
             setButtonClass(stopBtn, "btn--success");
-            stopBtn.textContent = "Stopped!";
+            stopBtn.textContent = "Stopped";
             setTimeout(() => {
                 updateWorkerControls(extension, workerId);
             }, TIMEOUTS.FLASH_SHORT);
@@ -454,13 +508,19 @@ export async function stopWorker(extension, workerId) {
             setTimeout(() => checkWorkerStatus(extension, worker), TIMEOUTS.STATUS_CHECK);
         } else {
             extension.log(`Error stopping worker: ${message}`, "error");
+            extension.app?.extensionManager?.toast?.add({
+                severity: "error",
+                summary: "Worker not stopped",
+                detail: `${worker.name} could not be stopped: ${message}. Try again. If it keeps failing, end the process in your system's task manager.`,
+                life: 8000,
+            });
         }
 
         if (stopBtn) {
             // Nothing is wrong when the worker is simply not running: no red error style.
             const notRunning = alreadyStopped || notManaged;
             setButtonClass(stopBtn, notRunning ? null : "btn--error");
-            stopBtn.textContent = notRunning ? "Not running" : "Error";
+            stopBtn.textContent = notRunning ? "Not running" : "Not stopped";
             setTimeout(() => {
                 updateWorkerControls(extension, workerId);
             }, TIMEOUTS.FLASH_MEDIUM);
@@ -595,7 +655,7 @@ export async function viewWorkerLog(extension, workerId, isRemote = false) {
     // Provide immediate feedback
     if (logBtn) {
         logBtn.disabled = true;
-        logBtn.textContent = "Loading...";
+        logBtn.textContent = "Loading…";
         setButtonClass(logBtn, "btn--working");
     }
 
@@ -616,17 +676,17 @@ export async function viewWorkerLog(extension, workerId, isRemote = false) {
         }
     } catch (error) {
         extension.log("Error viewing log: " + error.message, "error");
-        extension.app.extensionManager.toast.add({
+        extension.app?.extensionManager?.toast?.add({
             severity: "error",
-            summary: "Error",
-            detail: `Failed to load log: ${error.message}`,
-            life: 5000,
+            summary: "Log not loaded",
+            detail: `Could not load the log for ${worker?.name || `worker ${workerId}`}: ${error.message}. Check that the worker is running, then try again.`,
+            life: 6000,
         });
 
         // Flash error and restore button
         if (logBtn) {
             setButtonClass(logBtn, "btn--error");
-            logBtn.textContent = "Error";
+            logBtn.textContent = "Not loaded";
             setTimeout(() => {
                 logBtn.disabled = false;
                 logBtn.textContent = "View log";
@@ -707,7 +767,9 @@ export function toggleWorkerExpanded(extension, workerId) {
         return;
     }
 
-    if (extension.state.isWorkerExpanded(workerId)) {
+    const expanding = !extension.state.isWorkerExpanded(workerId);
+    gpuDiv?.querySelector("[aria-expanded]")?.setAttribute("aria-expanded", String(expanding));
+    if (!expanding) {
         extension.state.setWorkerExpanded(workerId, false);
         settingsDiv.classList.remove("expanded");
         settingsDiv.style.padding = "0 12px";

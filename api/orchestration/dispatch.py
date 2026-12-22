@@ -10,6 +10,9 @@ from ...utils.network import build_worker_url, get_client_session, probe_worker
 # stays importable without the image-list runtime; a test pins them equal).
 IMAGE_LIST_PROTOCOL_VERSION = 2
 WS_PROBE_TIMEOUT_SECONDS = 3.0
+# How much of a worker's error response is read into the raised error.
+ERROR_BODY_READ_LIMIT = 16 * 1024
+ERROR_DETAIL_MAX_CHARS = 1000
 try:
     from ...utils.trace_logger import trace_debug, trace_info
 except ImportError:
@@ -41,6 +44,77 @@ class AmbiguousDispatchError(RuntimeError):
     """
 
 
+class WorkerRejectedError(RuntimeError):
+    """The worker answered and refused the prompt; nothing was queued there.
+
+    Sending the same prompt to that worker again would be refused again.
+    """
+
+    worker_rejected = True
+
+
+def _summarize_error_body(raw):
+    """Short text for a worker's error response: ComfyUI's error and node errors, or the raw text."""
+    text = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and ("error" in data or "node_errors" in data):
+        parts = []
+        error = data.get("error")
+        if isinstance(error, dict):
+            message = str(error.get("message") or "").strip()
+            details = str(error.get("details") or "").strip()
+            parts.append(f"{message}: {details}" if message and details else message or details)
+        elif error:
+            parts.append(str(error))
+        node_errors = data.get("node_errors")
+        if isinstance(node_errors, dict):
+            for node_id, entry in node_errors.items():
+                if not isinstance(entry, dict):
+                    continue
+                messages = []
+                for item in entry.get("errors") or []:
+                    if isinstance(item, dict):
+                        message = str(item.get("message") or "").strip()
+                        details = str(item.get("details") or "").strip()
+                        messages.append(f"{message} ({details})" if message and details else message or details)
+                parts.append(f"node {node_id} ({entry.get('class_type', '?')}): {'; '.join(m for m in messages if m)}")
+        text = " | ".join(part for part in parts if part) or text
+    if len(text) > ERROR_DETAIL_MAX_CHARS:
+        text = text[:ERROR_DETAIL_MAX_CHARS] + "..."
+    return text
+
+
+async def _raise_worker_http_error(resp):
+    """Raise the worker's HTTP error status with the start of its error body in the message."""
+    response_error = getattr(aiohttp, "ClientResponseError", None)
+    if response_error is None:
+        resp.raise_for_status()
+        return
+    detail = ""
+    try:
+        chunks, remaining = [], ERROR_BODY_READ_LIMIT
+        while remaining > 0:
+            chunk = await resp.content.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        detail = _summarize_error_body(b"".join(chunks))
+    except Exception as exc:  # the status alone is still a definite rejection
+        debug_log(f"[Distributed] Could not read worker error body: {exc}")
+    reason = getattr(resp, "reason", None) or "HTTP error"
+    raise response_error(
+        resp.request_info,
+        resp.history,
+        status=resp.status,
+        message=f"{reason}: {detail}" if detail else reason,
+        headers=resp.headers,
+    )
+
+
 async def worker_is_active(worker):
     """Ping worker's /prompt endpoint to confirm it's reachable."""
     url = build_worker_url(worker)
@@ -55,9 +129,12 @@ async def worker_ws_is_active(worker):
         # ws_connect's own timeout only covers closing; connecting falls back
         # to the session defaults (30 s connect, 300 s total), which would stall
         # worker selection on an unreachable host. Bound the whole probe.
-        async with asyncio.timeout(WS_PROBE_TIMEOUT_SECONDS):
+        # (asyncio.wait_for, not asyncio.timeout: ComfyUI still runs on 3.10.)
+        async def connect_and_close():
             ws = await session.ws_connect(url, heartbeat=20)
             await ws.close()
+
+        await asyncio.wait_for(connect_and_close(), WS_PROBE_TIMEOUT_SECONDS)
         return True
     except asyncio.TimeoutError:
         debug_log(f"[Distributed] Worker WS probe timed out: {url}")
@@ -109,40 +186,45 @@ async def _dispatch_via_websocket(worker_url, payload, client_id, timeout=60.0):
     deadline = loop.time() + timeout
     ws = None
 
+    def remaining(until=None):
+        return max(0.0, (deadline if until is None else until) - loop.time())
+
+    # asyncio.wait_for rather than asyncio.timeout_at, which needs Python 3.11.
     try:
-        async with asyncio.timeout_at(deadline):
-            ws = await session.ws_connect(ws_url, heartbeat=20)
+        ws = await asyncio.wait_for(session.ws_connect(ws_url, heartbeat=20), remaining())
     except asyncio.TimeoutError as exc:
         # Nothing was sent: a definite failure the caller may retry elsewhere.
         raise RuntimeError("Worker websocket connect timed out before dispatch; nothing was sent") from exc
 
+    async def exchange():
+        await ws.send_json(ws_payload)
+        while True:
+            msg = await ws.receive()
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                data = json.loads(msg.data or "{}")
+                if data.get("type") == "dispatch_ack" and data.get("request_id") == request_id:
+                    if data.get("ok"):
+                        return data.get("prompt_id")
+                    error_text = data.get("error") or "Worker rejected websocket dispatch."
+                    validation_error = data.get("validation_error")
+                    node_errors = data.get("node_errors")
+                    if validation_error:
+                        error_text = f"{error_text} | validation_error={validation_error}"
+                    if node_errors:
+                        error_text = f"{error_text} | node_errors={node_errors}"
+                    raise WorkerRejectedError(error_text)
+            elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                if msg.type == aiohttp.WSMsgType.CLOSE and msg.data == aiohttp.WSCloseCode.MESSAGE_TOO_BIG:
+                    # The worker refused the frame while reading it, before
+                    # any handler ran: a definite rejection, not ambiguous.
+                    raise WorkerRejectedError(
+                        "Worker rejected the websocket dispatch: prompt message exceeds the worker's "
+                        "websocket size limit (close code 1009); nothing was queued"
+                    )
+                raise AmbiguousDispatchError(f"Worker websocket closed before acknowledgement: {msg.type}; submission status is ambiguous")
+
     try:
-        async with asyncio.timeout_at(deadline):
-            await ws.send_json(ws_payload)
-            while True:
-                msg = await ws.receive()
-                if msg.type == aiohttp.WSMsgType.TEXT:
-                    data = json.loads(msg.data or "{}")
-                    if data.get("type") == "dispatch_ack" and data.get("request_id") == request_id:
-                        if data.get("ok"):
-                            return data.get("prompt_id")
-                        error_text = data.get("error") or "Worker rejected websocket dispatch."
-                        validation_error = data.get("validation_error")
-                        node_errors = data.get("node_errors")
-                        if validation_error:
-                            error_text = f"{error_text} | validation_error={validation_error}"
-                        if node_errors:
-                            error_text = f"{error_text} | node_errors={node_errors}"
-                        raise RuntimeError(error_text)
-                elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
-                    if msg.type == aiohttp.WSMsgType.CLOSE and msg.data == aiohttp.WSCloseCode.MESSAGE_TOO_BIG:
-                        # The worker refused the frame while reading it, before
-                        # any handler ran: a definite rejection, not ambiguous.
-                        raise RuntimeError(
-                            "Worker rejected the websocket dispatch: prompt message exceeds the worker's "
-                            "websocket size limit (close code 1009); nothing was queued"
-                        )
-                    raise AmbiguousDispatchError(f"Worker websocket closed before acknowledgement: {msg.type}; submission status is ambiguous")
+        return await asyncio.wait_for(exchange(), remaining())
     except asyncio.TimeoutError as exc:
         raise AmbiguousDispatchError(
             "Worker websocket dispatch timed out before dispatch_ack; submission status is ambiguous."
@@ -151,9 +233,10 @@ async def _dispatch_via_websocket(worker_url, payload, client_id, timeout=60.0):
         if ws is not None:
             # Closing must not discard an already acknowledged prompt ID or
             # replace a definite rejection with an ambiguous timeout.
+            # A small floor makes sure the close starts even past the deadline:
+            # cancelling a started close still aborts the connection.
             try:
-                async with asyncio.timeout_at(min(deadline, loop.time() + 1.0)):
-                    await ws.close()
+                await asyncio.wait_for(ws.close(), max(0.05, remaining(min(deadline, loop.time() + 1.0))))
             except (asyncio.TimeoutError, aiohttp.ClientError):
                 pass
 
@@ -212,6 +295,11 @@ async def dispatch_worker_prompt(
             json=payload,
             timeout=aiohttp.ClientTimeout(total=60),
         ) as resp:
+            status = getattr(resp, "status", None)
+            if isinstance(status, int) and status >= 400:
+                # Read the error before raising: ComfyUI explains a rejected
+                # prompt (missing model, bad input) only in the body.
+                await _raise_worker_http_error(resp)
             resp.raise_for_status()
             if not return_prompt_id:
                 return None
@@ -442,6 +530,9 @@ async def _statuses_with_known_depths(workers, semaphore, probe_timeout, known_d
         worker_id = str(worker.get("id"))
         if worker_id in known:
             return {"worker": worker, "queue_remaining": known[worker_id]}
+        if isinstance(worker.get("local_queue_remaining"), int):
+            # The master candidate carries its own, locally read depth.
+            return {"worker": worker, "queue_remaining": worker["local_queue_remaining"]}
         return await _probe_worker_queue(worker, semaphore, probe_timeout)
 
     statuses = await asyncio.gather(*[status_for(worker) for worker in workers])

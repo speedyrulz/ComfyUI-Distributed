@@ -227,8 +227,8 @@ class TileOpsMixin:
         # Clone conditioning per tile, sharing models and ControlNet hints:
         # crop_cond puts a new cropped hint on a ControlNet copy, and ComfyUI
         # only reads cond_hint_original, so the original hint is never written.
-        positive_tile = clone_conditioning(positive, clone_hints=False)
-        negative_tile = clone_conditioning(negative, clone_hints=False)
+        positive_tile = clone_conditioning(positive, clone_hints=False, clone_masks=False)
+        negative_tile = clone_conditioning(negative, clone_hints=False, clone_masks=False)
         
         # Crop conditioning to tile region if provided (assumes hints at image resolution)
         if region is not None and image_size is not None:
@@ -297,8 +297,8 @@ class TileOpsMixin:
             clean = clean.cuda().detach()
 
         # Clone/crop conditioning once for the region (hints shared, see process_tile)
-        positive_tile = clone_conditioning(positive, clone_hints=False)
-        negative_tile = clone_conditioning(negative, clone_hints=False)
+        positive_tile = clone_conditioning(positive, clone_hints=False, clone_masks=False)
+        negative_tile = clone_conditioning(negative, clone_hints=False, clone_masks=False)
 
         init_size = image_size
         canvas_size = image_size
@@ -334,13 +334,13 @@ class TileOpsMixin:
 
     def blend_tile(self, base_image: Image.Image, tile_image: Image.Image,
                   x: int, y: int, extracted_size: Tuple[int, int],
-                  mask, padding: int) -> Image.Image:
+                  mask, padding: int, in_place: bool = False) -> Image.Image:
         """Blend a processed tile back into the base image using Ultimate SD Upscale's exact approach.
 
         This follows the method from ComfyUI_UltimateSDUpscale/modules/processing.py,
         run only on the box the tile and its mask can change.
         """
-        return blend_tile(base_image, tile_image, x, y, extracted_size, mask)
+        return blend_tile(base_image, tile_image, x, y, extracted_size, mask, in_place=in_place)
 
     def _slice_conditioning(self, positive, negative, batch_idx):
         """Helper to slice conditioning for a specific batch index."""

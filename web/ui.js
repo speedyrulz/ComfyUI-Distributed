@@ -6,6 +6,7 @@ import { renderEntityCard as renderEntityCardFn } from './ui/entityCard.js';
 import { createLogModal } from './ui/logModal.js';
 import { launchWorker, stopWorker, updateWorkerControls, viewWorkerLog } from './workerLifecycle.js';
 import { isRemoteWorker } from './workerSettings.js';
+import { setStatusLabel } from './ui/statusLabel.js';
 
 const escapeWorkerInfo = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({
     "&": "&amp;",
@@ -60,8 +61,9 @@ const cardConfigs = {
         },
         statusDot: { 
             dynamic: true,
-            initialColor: (data) => data.enabled ? STATUS_COLORS.OFFLINE_RED : STATUS_COLORS.DISABLED_GRAY,
-            initialTitle: (data) => data.enabled ? "Checking status..." : "Disabled",
+            // Neutral until the first check answers: red would say "offline".
+            initialColor: () => STATUS_COLORS.DISABLED_GRAY,
+            initialTitle: (data) => data.enabled ? "Checking…" : "Disabled",
             id: (data) => `status-${data.id}`
         },
         infoText: (data, extension) => {
@@ -106,18 +108,15 @@ const cardConfigs = {
             type: 'icon', 
             content: '+', 
             width: 42,
-            style: `border-right: 2px dashed ${UI_COLORS.BORDER_LIGHT}; color: ${UI_COLORS.ACCENT_COLOR}; font-size: 24px; font-weight: 500;` 
+            style: `border-right: 2px dashed var(--dist-placeholder-blueprint-border, ${UI_COLORS.BORDER_LIGHT}); font-size: 24px; font-weight: 500;` 
         },
         statusDot: { 
             color: 'transparent', 
-            border: `1px solid ${UI_COLORS.BORDER_LIGHT}` 
+            border: `1px solid var(--dist-placeholder-blueprint-border, ${UI_COLORS.BORDER_LIGHT})` 
         },
-        infoText: () => `<strong style="color: #aaa; font-size: 16px;">Add worker</strong><br><small style="color: ${UI_COLORS.BORDER_LIGHT};">[CUDA] • [Port]</small>`,
-        controls: { 
-            type: 'ghost', 
-            text: 'Configure', 
-            style: `border: 1px solid ${UI_COLORS.BORDER_DARK}; background: transparent; color: ${UI_COLORS.BORDER_LIGHT};` 
-        },
+        // Colours come from the theme classes in distributed.css, so they work in light mode too.
+        infoText: () => `<strong class="dist-placeholder__title dist-placeholder__title--large">Add worker</strong><br><small class="dist-placeholder__hint">Use another GPU on this PC or a remote machine</small>`,
+        controls: null,
         hover: 'placeholder',
         expand: false,
         border: 'dashed'
@@ -127,13 +126,13 @@ const cardConfigs = {
             type: 'icon', 
             content: '+',
             width: 43,
-            style: `border-right: 1px dashed ${UI_COLORS.BORDER_DARK}; color: ${UI_COLORS.BORDER_LIGHT}; font-size: 18px;` 
+            style: `border-right: 1px dashed var(--dist-placeholder-add-border, ${UI_COLORS.BORDER_DARK}); font-size: 18px;` 
         },
         statusDot: { 
             color: 'transparent', 
-            border: `1px solid ${UI_COLORS.BORDER_LIGHT}` 
+            border: `1px solid var(--dist-placeholder-add-border, ${UI_COLORS.BORDER_LIGHT})` 
         },
-        infoText: () => `<span style="color: ${UI_COLORS.ICON_COLOR}; font-weight: bold; font-size: 13px;">Add worker</span>`,
+        infoText: () => `<span class="dist-placeholder__title">Add worker</span>`,
         controls: null,
         hover: 'placeholder',
         expand: false,
@@ -257,7 +256,7 @@ export class DistributedUI {
                 card.style.cssText = this.styles.cardBase + this.styles.cardBlueprint;
                 if (options.onClick) {
                     card.onclick = options.onClick;
-                    makeKeyboardActivatable(card, options.title);
+                    makeKeyboardActivatable(card, options.label || options.title);
                 }
                 if (options.title) card.title = options.title;
                 break;
@@ -266,7 +265,7 @@ export class DistributedUI {
                 card.style.cssText = this.styles.cardBase + this.styles.cardAdd;
                 if (options.onClick) {
                     card.onclick = options.onClick;
-                    makeKeyboardActivatable(card, options.title);
+                    makeKeyboardActivatable(card, options.label || options.title);
                 }
                 if (options.title) card.title = options.title;
                 break;
@@ -413,8 +412,7 @@ export class DistributedUI {
         const statusClass = colorClassMap[color] || "worker-status--unknown";
         statusDot.classList.add(statusClass);
         statusDot.style.backgroundColor = "";
-        statusDot.title = title;
-        statusDot.setAttribute("aria-label", title);
+        setStatusLabel(statusDot, title);
         statusDot.classList.toggle('status-pulsing', pulsing);
     }
 
@@ -687,7 +685,10 @@ export class DistributedUI {
         settingsDiv.className = "worker-settings";
         
         const expandedId = typeof config.expandedId === 'function' ? config.expandedId(data) : config.expandedId;
-        const isExpanded = expandedId === 'master-settings' ? false : extension.state.isWorkerExpanded(expandedId);
+        // Open sections stay open when the panel is drawn again.
+        const isExpanded = config.formType === 'master'
+            ? Boolean(extension.masterSettingsExpanded)
+            : extension.state.isWorkerExpanded(expandedId);
         
         settingsDiv.style.cssText = this.styles.workerSettings;
         

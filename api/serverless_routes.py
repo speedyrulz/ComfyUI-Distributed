@@ -5,6 +5,7 @@ import server
 from ..utils.config import load_config
 from .orchestration.serverless_runtime import get_manager
 from .orchestration.runpod_client import RunpodError
+from .request_guard import same_origin_only
 
 
 def _pool(worker_id):
@@ -28,6 +29,7 @@ async def _status(worker_id, fresh=False):
 
 
 @server.PromptServer.instance.routes.post("/distributed/serverless/test")
+@same_origin_only
 async def test_serverless_endpoint(request):
     try:
         data = await request.json()
@@ -38,11 +40,13 @@ async def test_serverless_endpoint(request):
 
 
 @server.PromptServer.instance.routes.get("/distributed/serverless/status/{worker_id}")
+@same_origin_only
 async def serverless_status_endpoint(request):
     return await _status(request.match_info["worker_id"])
 
 
 @server.PromptServer.instance.routes.post("/distributed/serverless/cancel")
+@same_origin_only
 async def cancel_serverless_endpoint(request):
     try:
         data = await request.json()
@@ -89,10 +93,12 @@ async def _recover(request, *, acknowledge=False):
 
 
 @server.PromptServer.instance.routes.post("/distributed/serverless/reconcile")
+@same_origin_only
 async def reconcile_serverless_endpoint(request):
     return await _recover(request)
 
 
 @server.PromptServer.instance.routes.post("/distributed/serverless/resolve")
+@same_origin_only
 async def resolve_serverless_endpoint(request):
     return await _recover(request, acknowledge=True)

@@ -18,6 +18,10 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_ARTIFACTS = 128
 MAX_ITEMS = 64
 MAX_DESCRIPTOR_BYTES = 128 * 1024
+# Compression shrinks wire bytes, never the memory a response may claim: decoded
+# tensors share the aggregate artifact ceiling and are counted from descriptors.
+MAX_DECODED_BYTES = MAX_TOTAL_BYTES
+_ITEM_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8}
 SOCKET_KINDS = {"images": "IMAGE", "audio": "AUDIO", "masks": "MASK", "texts": "STRING", "video": "VIDEO"}
 # Internal End slots do not extend the public Collector or legacy media sockets.
 VALUE_SOCKETS = tuple(f"value_{i}" for i in range(1, 11))
@@ -232,8 +236,38 @@ def validate_response(response, *, request_id, bindings, max_total_bytes=MAX_TOT
     return ordered
 
 
-async def decode_response(response, *, request_id, bindings, download=None, max_total_bytes=MAX_TOTAL_BYTES):
+def declared_decoded_bytes(artifact, *, maximum=MAX_DECODED_BYTES):
+    """Decoded size from a validated artifact's descriptor, before any download.
+
+    Only compressed IMAGE expands; every other representation decodes 1:1.
+    """
+    descriptor = artifact["descriptor"]
+    if artifact["kind"] != "IMAGE" or descriptor.get("encoding") != "image-transfer-v1":
+        return artifact["byte_length"]
+    shape, dtype = descriptor.get("shape"), descriptor.get("dtype")
+    if type(shape) is not list or not shape or type(dtype) is not str or dtype not in _ITEM_BYTES:
+        raise ValueError("Invalid compressed IMAGE descriptor")
+    size = _ITEM_BYTES[dtype]
+    for dimension in shape:
+        if type(dimension) is not int or dimension <= 0:
+            raise ValueError("Invalid compressed IMAGE descriptor")
+        size *= dimension
+        if size > maximum:
+            raise ValueError("Media response exceeds decoded byte limit")
+    return size
+
+
+async def decode_response(response, *, request_id, bindings, download=None, max_total_bytes=MAX_TOTAL_BYTES,
+                          max_decoded_bytes=MAX_DECODED_BYTES):
     ordered = validate_response(response, request_id=request_id, bindings=bindings, max_total_bytes=max_total_bytes)
+    # A few KB of PNG can claim hundreds of MB each: budget every unique
+    # artifact's decoded size before downloading or decoding any of them.
+    unique = {artifact["id"]: artifact for artifacts in ordered.values() for artifact in artifacts}
+    decoded_total = 0
+    for artifact in unique.values():
+        decoded_total += declared_decoded_bytes(artifact, maximum=max_decoded_bytes)
+        if decoded_total > max_decoded_bytes:
+            raise ValueError("Media response exceeds decoded byte limit")
     # Resolve and decode before exposing a single result to the collector queue.
     from .codec import decode_payload
     cache = {}

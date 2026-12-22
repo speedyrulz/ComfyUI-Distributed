@@ -1,0 +1,75 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # ComfyUI supports Python 3.10 and later.
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install CPU-only test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install aiohttp numpy pillow av psutil sqlalchemy pytest
+      - name: Run the tests
+        run: python -m pytest -q tests
+
+  web:
+    name: Web panel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run
+
+  comfyui:
+    # The tests skipped above because they load the extension into a real
+    # ComfyUI. They run on the CPU, with no models and no GPU.
+    name: Real ComfyUI ${{ matrix.comfyui }} (CPU)
+    runs-on: ubuntu-latest
+    # ComfyUI master moves daily: report a break there without blocking a PR.
+    continue-on-error: ${{ matrix.comfyui == 'master' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        comfyui: ["v0.49.3", "master"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: comfyanonymous/ComfyUI
+          ref: ${{ matrix.comfyui }}
+          path: comfyui-core
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ComfyUI on the CPU
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r comfyui-core/requirements.txt pytest
+      - name: Run the tests, including the real-ComfyUI ones
+        env:
+          COMFYUI_SOURCE_ROOT: ${{ github.workspace }}/comfyui-core
+        run: python -m pytest -q tests

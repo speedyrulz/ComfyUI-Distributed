@@ -144,25 +144,29 @@ def tensor_batch_to_uint8(images, keep_alpha=False):
     lossless formats reproduce the legacy transfer exactly, but clips first so
     out-of-range values no longer wrap around.
     """
-    arr = images.detach().cpu().float().numpy()
-    if arr.ndim == 3:
-        arr = arr[None, ...]
-    if arr.ndim != 4:
-        raise TransferCodecError(f"Expected IMAGE tensor [B,H,W,C], got shape {tuple(arr.shape)}")
-    channels = arr.shape[-1]
-    if channels == 1:
-        arr = np.repeat(arr, 3, axis=-1)
-    elif channels == 4 and keep_alpha:
-        pass
+    if images.ndim == 3:
+        images = images[None, ...]
+    if images.ndim != 4:
+        raise TransferCodecError(f"Expected IMAGE tensor [B,H,W,C], got shape {tuple(images.shape)}")
+    channels = images.shape[-1]
+    if channels == 1 or (channels == 4 and keep_alpha):
+        keep = channels
     elif channels >= 3:
-        arr = arr[..., :3]
+        keep = 3
     else:
         raise TransferCodecError(f"Unsupported channel count {channels}")
-    # Clip the scaled copy in place: one float temporary instead of two. Never
-    # clip ``arr`` itself, which can share memory with the caller's tensor.
-    scaled = np.multiply(arr, 255.0)
-    np.clip(scaled, 0, 255, out=scaled)
-    return np.ascontiguousarray(scaled.astype(np.uint8))
+    # Quantise frame by frame into one uint8 batch: the float copies (CPU
+    # transfer, float32 cast, scaled values) are one frame each, never the
+    # whole batch. Never clip the CPU frame itself, which can share memory
+    # with the caller's tensor. A single channel broadcasts to RGB on copy.
+    batch, height, width = images.shape[:3]
+    out = np.empty((batch, height, width, 3 if keep == 1 else keep), dtype=np.uint8)
+    for index in range(batch):
+        frame = images[index, ..., :keep].detach().cpu().float().numpy()
+        scaled = np.multiply(frame, 255.0)
+        np.clip(scaled, 0, 255, out=scaled)
+        np.copyto(out[index], scaled, casting="unsafe")
+    return out
 
 
 def uint8_frame_to_tensor_array(frame):
@@ -266,9 +270,11 @@ class _VideoChunkWriter:
         self.buffer = io.BytesIO()
         self.container = av.open(self.buffer, mode="w", format="matroska")
         self.stream = self.container.add_stream(codec_name, rate=_VIDEO_RATE)
-        self.stream.width = self.width
-        self.stream.height = self.height
-        self.stream.pix_fmt = pix_fmt
+        # Set on the codec context: PyAV 19 deprecates these stream setters.
+        cctx = self.stream.codec_context
+        cctx.width = self.width
+        cctx.height = self.height
+        cctx.pix_fmt = pix_fmt
         options = {}
         if max_crf is not None:
             options["crf"] = str(quality_to_crf(quality, max_crf))
@@ -286,22 +292,30 @@ class _VideoChunkWriter:
         elif fmt == "ffv1":
             options["level"] = "3"
             options["slicecrc"] = "0"
-        self.stream.options = options
+        cctx.options = options
         self.count = 0
 
     def add(self, frame):
         frame = _pad_to(frame, self.width, self.height)
         vf = self._av.VideoFrame.from_ndarray(frame, format="rgb24")
         for packet in self.stream.encode(vf):
-            self.container.mux(packet)
+            self._mux(packet)
         self.count += 1
+
+    def _mux(self, packet):
+        # libx265 returns an uninitialised DTS for streams of one or two frames,
+        # so the Matroska muxer refuses some of them at random. Matroska stores
+        # no DTS, and a valid stream never has DTS > PTS.
+        if packet.pts is not None and packet.dts is not None and packet.dts > packet.pts:
+            packet.dts = packet.pts
+        self.container.mux(packet)
 
     def bytes_so_far(self):
         return self.buffer.tell()
 
     def close(self):
         for packet in self.stream.encode():
-            self.container.mux(packet)
+            self._mux(packet)
         self.container.close()
         return self.buffer.getvalue()
 

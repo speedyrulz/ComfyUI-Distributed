@@ -48,7 +48,7 @@ ComfyUI Distributed supports four types of workers:
 - **Local Workers** - Additional GPUs on the same machine (auto-configured on first launch)
 - **Remote Workers** - GPUs on other computers in your network
 - **Cloud Workers** - GPUs hosted on a cloud service like Runpod, accessible via secure tunnels
-- **Serverless (Runpod)** - Queue-based endpoints for image Collector jobs; no Distributed install or inbound tunnel on the endpoint. [Setup, endpoint contract, and preview limitations](/docs/serverless-workers.md).
+- **Serverless (Runpod)** - Queue-based endpoints for Collector image jobs, plus audio and image-list items with the typed media profile; no Distributed install or inbound tunnel on the endpoint. [Setup, endpoint contract, and preview limitations](/docs/serverless-workers.md).
 
 > For detailed setup instructions, see the [setup guide](/docs/worker-setup-guides.md)
 
@@ -56,7 +56,7 @@ ComfyUI Distributed supports four types of workers:
 
 ## Requirements
 
-- ComfyUI
+- A recent ComfyUI with the V3 node API (`comfy_api.v0_0_2`). Older versions cannot load these nodes. Tested on ComfyUI v0.49.3 and on master `3c78661` (December 2026).
 - Multiple NVIDIA GPUs
 > No additional GPUs? Use [Cloud Workers](https://github.com/robertvoy/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md#cloud-workers)
 - That's it
@@ -72,6 +72,7 @@ ComfyUI Distributed supports four types of workers:
    
 2. **Restart ComfyUI**
    - If you'll be using remote/cloud workers, add `--enable-cors-header` to your launch arguments on the master
+   - The bare flag lets any website use that ComfyUI's own routes, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check workers only from that address
 
 3. Read the [setup guide](/docs/worker-setup-guides.md) for adding workers
 

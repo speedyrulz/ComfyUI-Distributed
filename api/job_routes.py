@@ -14,7 +14,7 @@ from PIL import Image
 from ..utils.logging import debug_log
 from ..utils.image import pil_to_tensor, ensure_contiguous
 from ..utils.network import handle_api_error
-from ..utils.constants import JOB_INIT_GRACE_PERIOD, MEMORY_CLEAR_DELAY
+from ..utils.constants import JOB_INIT_GRACE_PERIOD
 from ..utils import transfer_codec
 from ..utils.media_paths import resolve_media_path
 try:
@@ -214,10 +214,23 @@ def _decode_legacy_completion_sync(image_payload, audio_payload):
     return tensor, decoded_audio
 
 
-@server.PromptServer.instance.routes.post("/distributed/prepare_job")
-async def prepare_job_endpoint(request):
+async def _read_json_object(request):
+    """Return ``(data, None)`` for a JSON object body, else ``(None, 400 response)``."""
     try:
         data = await request.json()
+    except Exception as exc:
+        return None, await handle_api_error(request, f"Invalid JSON payload: {exc}", 400)
+    if not isinstance(data, dict):
+        return None, await handle_api_error(request, "Expected a JSON object body", 400)
+    return data, None
+
+
+@server.PromptServer.instance.routes.post("/distributed/prepare_job")
+async def prepare_job_endpoint(request):
+    data, error_response = await _read_json_object(request)
+    if error_response is not None:
+        return error_response
+    try:
         multi_job_id = data.get('multi_job_id')
         if not multi_job_id:
             return await handle_api_error(request, "Missing multi_job_id", 400)
@@ -243,47 +256,22 @@ async def prepare_job_endpoint(request):
 @server.PromptServer.instance.routes.post("/distributed/clear_memory")
 async def clear_memory_endpoint(request):
     debug_log("Received request to clear VRAM.")
+    # Same as ComfyUI's /free: the prompt worker unloads models and empties the
+    # cache as soon as no prompt is running. Unloading from this server thread
+    # instead would pull models out from under a prompt that is executing.
+    prompt_queue = getattr(server.PromptServer.instance, "prompt_queue", None)
+    if prompt_queue is None:
+        return await handle_api_error(request, "ComfyUI's prompt queue is not available", 500)
     try:
-        # Use ComfyUI's prompt server queue system like the /free endpoint does
-        if hasattr(server.PromptServer.instance, 'prompt_queue'):
-            server.PromptServer.instance.prompt_queue.set_flag("unload_models", True)
-            server.PromptServer.instance.prompt_queue.set_flag("free_memory", True)
-            debug_log("Set queue flags for memory clearing.")
-        
-        # Wait a bit for the queue to process
-        await asyncio.sleep(MEMORY_CLEAR_DELAY)
-        
-        # Also do direct cleanup as backup, but with error handling
-        import gc
-        import comfy.model_management as mm
-        
-        try:
-            mm.unload_all_models()
-        except AttributeError as e:
-            debug_log(f"Warning during model unload: {e}")
-        
-        try:
-            mm.soft_empty_cache()
-        except Exception as e:
-            debug_log(f"Warning during cache clear: {e}")
-        
-        for _ in range(3):
-            gc.collect()
-        
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
-        
-        debug_log("VRAM cleared successfully.")
-        return web.json_response({"status": "success", "message": "GPU memory cleared."})
+        prompt_queue.set_flag("unload_models", True)
+        prompt_queue.set_flag("free_memory", True)
     except Exception as e:
-        # Even if there's an error, try to do basic cleanup
-        import gc
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        debug_log(f"Partial VRAM clear completed with warning: {e}")
-        return web.json_response({"status": "success", "message": "GPU memory cleared (with warnings)"})
+        return await handle_api_error(request, e, 500)
+    debug_log("Set queue flags for memory clearing.")
+    return web.json_response({
+        "status": "success",
+        "message": "GPU memory will be cleared as soon as no prompt is running.",
+    })
 
 
 @server.PromptServer.instance.routes.post("/distributed/queue")
@@ -316,17 +304,33 @@ async def distributed_queue_endpoint(request):
             "auto_prepare_supported": True,
         })
     except Exception as exc:
+        validation_error = getattr(exc, "validation_error", None)
+        if isinstance(validation_error, dict):
+            # PromptValidationError: answer like ComfyUI's /prompt so clients
+            # can show which nodes failed.
+            node_errors = getattr(exc, "node_errors", None)
+            message = str(validation_error.get("message") or "Prompt validation failed")
+            details = str(validation_error.get("details") or "").strip()
+            return web.json_response({
+                "status": "error",
+                "message": f"{message}: {details}" if details else message,
+                "error": validation_error,
+                "node_errors": node_errors if isinstance(node_errors, dict) else {},
+            }, status=400)
+        if isinstance(exc, ValueError):
+            return await handle_api_error(request, exc, 400)
         return await handle_api_error(request, exc, 500)
 
 @server.PromptServer.instance.routes.post("/distributed/load_image")
 async def load_image_endpoint(request):
     """Load an image or video file and return it as base64 data with hash."""
+    data, error_response = await _read_json_object(request)
+    if error_response is not None:
+        return error_response
+    image_path = data.get("image_path")
+    if not image_path:
+        return await handle_api_error(request, "Missing image_path", 400)
     try:
-        data = await request.json()
-        image_path = data.get("image_path")
-        
-        if not image_path:
-            return await handle_api_error(request, "Missing image_path", 400)
         loop = asyncio.get_running_loop()
         payload = await loop.run_in_executor(None, _decode_image_sync, image_path)
         return web.json_response(payload)
@@ -340,8 +344,10 @@ async def load_image_endpoint(request):
 @server.PromptServer.instance.routes.post("/distributed/check_file")
 async def check_file_endpoint(request):
     """Check if a file exists and matches the given hash."""
+    data, error_response = await _read_json_object(request)
+    if error_response is not None:
+        return error_response
     try:
-        data = await request.json()
         filename = data.get("filename")
         expected_hash = data.get("hash")
         
@@ -376,6 +382,22 @@ def _notify_worker_result(multi_job_id):
         debug_log(f"Load balance notify skipped: {exc}")
 
 
+async def _job_queue_ready(multi_job_id):
+    """Wait briefly for the master to create the job's result queue.
+
+    Checked before a result is decoded: a chunk for an unknown or cancelled
+    job would otherwise be expanded to float32 frames only to be dropped.
+    """
+    deadline = time.monotonic() + float(JOB_INIT_GRACE_PERIOD)
+    while True:
+        async with prompt_server.distributed_jobs_lock:
+            if multi_job_id in prompt_server.distributed_pending_jobs:
+                return True
+        if time.monotonic() > deadline or _job_was_cancelled(multi_job_id):
+            return False
+        await asyncio.sleep(0.05)
+
+
 async def _enqueue_worker_items(multi_job_id, items):
     """Put decoded items on the job queue, waiting briefly for the master to create it.
 
@@ -403,11 +425,15 @@ def _decode_compressed_chunk_sync(envelope, parts):
     """Decode a compressed chunk into per-frame IMAGE tensors (threadpool)."""
     if envelope.get("format") == transfer_codec.EXACT_FORMAT:
         return _decode_exact_chunk_sync(envelope, parts)
-    frames = transfer_codec.decode_chunk(envelope, parts)
-    return [
-        ensure_contiguous(torch.from_numpy(transfer_codec.uint8_frame_to_tensor_array(frame)))
-        for frame in frames
-    ]
+    frames = list(transfer_codec.decode_chunk(envelope, parts))
+    tensors = []
+    for index, frame in enumerate(frames):
+        # Drop each uint8 frame once converted, so the chunk never holds every
+        # uint8 frame and every 4x larger float32 frame at the same time.
+        frames[index] = None
+        tensors.append(ensure_contiguous(torch.from_numpy(transfer_codec.uint8_frame_to_tensor_array(frame))))
+        del frame
+    return tensors
 
 
 def _decode_exact_chunk_sync(envelope, parts):
@@ -490,6 +516,8 @@ async def _job_complete_compressed(request):
     errors = _validate_compressed_envelope(envelope)
     if errors:
         return await handle_api_error(request, errors, 400)
+    if not await _job_queue_ready(envelope["job_id"].strip()):
+        return await handle_api_error(request, "job not initialized", 404)
 
     parts = []
     for field in form.getall("media", []):
@@ -582,6 +610,8 @@ async def job_complete_endpoint(request):
             errors.append("is_last: expected boolean")
         if errors:
             return await handle_api_error(request, errors, 400)
+        if _job_was_cancelled(job_id.strip()):
+            return await handle_api_error(request, "job not initialized", 404)
 
         try:
             # base64 + PNG decode of a full frame takes long enough to stall

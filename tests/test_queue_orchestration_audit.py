@@ -1,0 +1,188 @@
+"""Load-balanced orchestration: the collect-only master prompt is validated before a worker gets
+the run, and the master's own queue depth is read locally instead of over HTTP."""
+import importlib.util
+import json
+import sys
+import types
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import test_load_balance_orchestration as lb_orchestration
+from test_serverless_integration import PKG, ROOT, load_modules, module
+
+
+class _ValidationFailure(RuntimeError):
+    """Shaped like utils.async_helpers.PromptValidationError."""
+
+    def __init__(self, node_id):
+        self.validation_error = {"type": "prompt_outputs_failed_validation",
+                                 "message": "Prompt outputs failed validation", "details": ""}
+        self.node_errors = {node_id: {"errors": [{"type": "required_input_missing",
+                                                  "message": "Required input is missing",
+                                                  "details": "upscale_model"}],
+                                      "class_type": "ImageUpscaleWithModel"}}
+        super().__init__("Invalid prompt")
+
+
+def _comfy_like_validate(prompt_obj, **_kwargs):
+    """Reject an ImageUpscaleWithModel that lost its upscale_model link, like ComfyUI does."""
+    for node_id, node in prompt_obj.items():
+        if node.get("class_type") == "ImageUpscaleWithModel" and "upscale_model" not in node.get("inputs", {}):
+            raise _ValidationFailure(node_id)
+    return object()
+
+
+class _OrchestrationCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.q, modules, self.ps = load_modules()
+        self.patch = patch.dict(sys.modules, modules)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.worker = {"id": "w1", "name": "Worker", "type": "local", "port": 8189, "enabled": True}
+        self.settings = {"master_delegate_only": False}
+        self.q.load_config = lambda: {"workers": [self.worker], "settings": self.settings}
+        self.q.select_active_workers = AsyncMock(side_effect=lambda workers, _ws, delegate, **kw: (workers, delegate))
+        self.q.select_least_busy_worker = AsyncMock()
+        sys.modules[PKG + ".api.orchestration.dispatch"].AmbiguousDispatchError = lb_orchestration.AmbiguousDispatchError
+        self.q.queue_prompt_payload = AsyncMock(side_effect=lambda *a, **kw: {
+            "prompt_id": kw.get("prompt_id", "master-prompt"), "number": 3, "node_errors": {}})
+        self.q.prepare_prompt_payload = AsyncMock(side_effect=_comfy_like_validate)
+        self.lb_queue = lb_orchestration.FakeLoadBalanceQueue()
+        self.select_idle_worker = AsyncMock(return_value=(None, 1))
+        sys.modules[PKG + ".api.orchestration.load_balance_queue"] = module(
+            "load_balance_queue",
+            select_idle_worker=self.select_idle_worker,
+            PendingRun=lb_orchestration.FakePendingRun,
+            get_load_balance_queue=lambda *a: self.lb_queue,
+        )
+        # Collector -> upscale with a model loaded upstream of nothing: the
+        # collect-only (delegate) form drops the loader and with it the link.
+        self.prompt = {
+            "1": {"class_type": "EmptyImage", "inputs": {"width": 32, "height": 32, "batch_size": 1, "color": 0}},
+            "2": {"class_type": "DistributedCollector", "inputs": {"images": ["1", 0], "load_balance": True}},
+            "4": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": "4x.pth"}},
+            "5": {"class_type": "ImageUpscaleWithModel", "inputs": {"upscale_model": ["4", 0], "image": ["2", 0]}},
+            "3": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "local"}},
+        }
+
+    async def _run(self):
+        return await self.q.orchestrate_distributed_execution(self.prompt, None, "client")
+
+
+class DelegatePromptValidationTests(_OrchestrationCase):
+    async def test_idle_worker_is_not_sent_a_run_the_master_could_never_collect(self):
+        self.select_idle_worker.return_value = (self.worker, 2)
+        _prompt_id, _number, worker_count, _ = await self._run()
+        self.q.dispatch_worker_prompt.assert_not_awaited()
+        self.assertEqual(worker_count, 0)
+        self.assertEqual(self.lb_queue.records, [])
+        # The master runs the whole workflow itself instead.
+        master_prompt = self.q.queue_prompt_payload.call_args.args[0]
+        self.assertEqual(master_prompt["5"]["inputs"]["upscale_model"], ["4", 0])
+        self.assertEqual(json.loads(master_prompt["2"]["inputs"]["enabled_worker_ids"]), [])
+        self.assertEqual(self.ps.distributed_pending_jobs, {})
+
+    async def test_busy_run_does_not_wait_for_a_worker_it_could_not_be_collected_from(self):
+        self.select_idle_worker.return_value = (None, 2)
+        await self._run()
+        self.assertEqual(self.lb_queue.records, [])
+        self.q.dispatch_worker_prompt.assert_not_awaited()
+        master_prompt = self.q.queue_prompt_payload.call_args.args[0]
+        self.assertIn("4", master_prompt)
+        self.assertFalse(master_prompt["2"]["inputs"]["delegate_only"])
+
+    async def test_valid_delegate_form_still_goes_to_the_idle_worker(self):
+        del self.prompt["4"], self.prompt["5"]
+        self.prompt["3"]["inputs"]["images"] = ["2", 0]
+        self.select_idle_worker.return_value = (self.worker, 2)
+        _prompt_id, _number, worker_count, _ = await self._run()
+        self.assertEqual(worker_count, 1)
+        self.q.dispatch_worker_prompt.assert_awaited_once()
+        self.assertEqual(len(self.lb_queue.records), 1)
+
+    async def test_orchestrator_only_master_still_reports_the_validation_error(self):
+        self.settings["master_delegate_only"] = True
+        self.select_idle_worker.return_value = (None, 1)
+        with self.assertRaises(_ValidationFailure):
+            await self._run()
+        self.q.dispatch_worker_prompt.assert_not_awaited()
+        self.assertEqual(self.lb_queue.records, [])
+
+
+class MasterDepthTests(_OrchestrationCase):
+    """The master's queue depth comes from its own prompt queue, not an HTTP probe of master_url."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        del self.prompt["4"], self.prompt["5"]
+        self.prompt["3"]["inputs"]["images"] = ["2", 0]
+        self.http_probes = []
+
+        async def probe(worker, semaphore, probe_timeout):
+            self.http_probes.append(worker["id"])
+            return {"worker": worker, "queue_remaining": 0 if worker["id"] == "master" else 3}
+
+        dispatch = sys.modules[PKG + ".api.orchestration.dispatch"]
+        dispatch._probe_worker_queue = probe
+        dispatch._select_idle_round_robin = lambda statuses: statuses[0]
+        network = sys.modules[PKG + ".utils.network"]
+        network.build_worker_url = lambda worker, endpoint="": f"http://{worker['id']}{endpoint}"
+        spec = importlib.util.spec_from_file_location(
+            PKG + ".api.orchestration.load_balance_queue", ROOT / "api/orchestration/load_balance_queue.py")
+        real_lb = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = real_lb
+        spec.loader.exec_module(real_lb)
+        real_lb.get_load_balance_queue = lambda *a: self.lb_queue
+        real_lb.PendingRun = lb_orchestration.FakePendingRun
+        self.real_lb = real_lb
+
+    async def test_master_is_never_probed_over_http(self):
+        self.ps.prompt_queue = types.SimpleNamespace(get_tasks_remaining=lambda: 2)
+        await self._run()
+        self.assertNotIn("master", self.http_probes)
+        self.assertEqual(self.http_probes, ["w1"])
+        # Both busy (master 2, worker 3): the run waits for the next free one.
+        self.assertEqual(len(self.lb_queue.records), 1)
+
+    async def test_idle_master_found_locally_runs_the_prompt(self):
+        self.ps.prompt_queue = types.SimpleNamespace(get_tasks_remaining=lambda: 0)
+        _prompt_id, _number, worker_count, _ = await self._run()
+        self.assertNotIn("master", self.http_probes)
+        self.assertEqual(worker_count, 0)
+        self.assertEqual(self.lb_queue.records, [])
+        self.q.dispatch_worker_prompt.assert_not_awaited()
+
+    async def test_least_busy_selection_uses_the_local_depth_too(self):
+        spec = importlib.util.spec_from_file_location(PKG + ".api.orchestration.dispatch_real",
+                                                      ROOT / "api/orchestration/dispatch.py")
+        real_dispatch = importlib.util.module_from_spec(spec)
+        sys.modules[PKG + ".utils.network"].get_client_session = AsyncMock()
+        sys.modules[PKG + ".utils.network"].probe_worker = AsyncMock(return_value=None)
+        spec.loader.exec_module(real_dispatch)
+
+        async def probe(worker, semaphore, probe_timeout):
+            self.http_probes.append(worker["id"])
+            return {"worker": worker, "queue_remaining": 5}
+
+        real_dispatch._probe_worker_queue = probe
+        master = {"id": "master", "name": "Master", "host": "https://tunnel.example", "type": "local",
+                  "local_queue_remaining": 1}
+        chosen = await real_dispatch.select_least_busy_worker([self.worker, master], known_depths={})
+        self.assertEqual(chosen["id"], "master")
+        self.assertEqual(self.http_probes, ["w1"])
+
+
+class OrchestrationLimitsTests(unittest.TestCase):
+    def test_unusable_media_sync_timeout_falls_back_to_the_default(self):
+        q, _modules, _ps = load_modules()
+        default = q.ORCHESTRATION_MEDIA_SYNC_TIMEOUT
+        for value in (0, -3, "0", float("nan"), "inf", None):
+            with self.subTest(value=value):
+                limits = q._resolve_orchestration_limits({"settings": {"media_sync_timeout_seconds": value}})
+                self.assertEqual(limits[3], default)
+        limits = q._resolve_orchestration_limits({"settings": {"media_sync_timeout_seconds": 12.5}})
+        self.assertEqual(limits[3], 12.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

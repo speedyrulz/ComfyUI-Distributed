@@ -197,5 +197,5 @@ def test_result_route_decodes_an_assigned_result(routes, monkeypatch):
     status, _payload = post_result(module, monkeypatch, {'context_id': context, 'token': 'token-0',
                                                          'item_index': 0, 'result': {'wire': 1}})
     assert status == 200
-    decode.assert_called_once_with({'wire': 1})
+    decode.assert_called_once_with({'wire': 1}, body_bounded=True)
     assert rt.get_master_job(context).results[0]['image'] is image

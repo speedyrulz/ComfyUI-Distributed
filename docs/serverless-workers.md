@@ -19,7 +19,7 @@ workers do not need the full ComfyUI-Distributed extension installed.
 5. Enable the worker when you want queued Distributed workflows to use it.
 6. Connect the **Distributed Collector**'s `images` input and queue through
    Distributed as usual. Leave `audio` unconnected for this legacy profile.
-   Enable **Delegate Only** if the master should collect without generating locally.
+   To collect without generating on the master, uncheck the master's checkbox in the **Distributed** panel (orchestrator-only mode).
 
 Keys are write-only. Leave the key field blank to retain a saved key, or select
 **Clear saved API key** to remove it. The checkbox is unavailable while the
@@ -92,6 +92,9 @@ incomplete serverless batch.
   setting. It is still accepted when loading or saving, but ignored and dropped.
 - **Load balance** selects one participant, so it sends one job instead of
   Images per run.
+- In a [dynamic image list](image-list-queue.md#serverless-pools-and-bounded-capacity),
+  Images per run is how many of the list's images this worker works on at once
+  (one Runpod job per image); finished slots take the next image.
 - **Timeout** includes Runpod queue/cold-start time, execution, and output
   retrieval. Provider policy limits are submitted as well.
 - A zero-worker endpoint can be healthy: Runpod scales from zero on submission.

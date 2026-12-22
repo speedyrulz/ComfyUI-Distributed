@@ -1,4 +1,5 @@
 import importlib.util
+import glob
 import json
 import os
 import sys
@@ -146,6 +147,9 @@ class LoadConfigTests(unittest.TestCase):
             self.assertIn("workers", cfg)
         finally:
             os.unlink(tmp_path)
+            # load_config keeps a copy of an unreadable file beside it.
+            for kept in glob.glob(glob.escape(tmp_path) + ".corrupt-*"):
+                os.unlink(kept)
 
     def test_second_call_returns_cached_object(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:

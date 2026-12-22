@@ -29,7 +29,7 @@ If a load-balanced worker submission loses its acknowledgement, the master holds
 ### What it does *not* add
 
 - Authentication/authorization.
-- A separate “job status” API for distributed results (you still use ComfyUI’s normal prompt history / websocket flow, and the existing `/distributed/queue_status/{job_id}` behavior for collector queues).
+- A separate “job status” API for distributed results (you still use ComfyUI’s normal prompt history / websocket flow). `GET /distributed/queue_status/{job_id}` only reports whether an Ultimate SD Upscale tile job exists; Collector queues have no status endpoint.
 
 ---
 
@@ -119,6 +119,7 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
 - `number` — the prompt's position number in ComfyUI's queue, as ComfyUI's own `/prompt` returns it.
 - `node_errors` — ComfyUI's validation errors per node; empty when the prompt is valid.
 - `worker_count` — number of workers that received a dispatched prompt (only those that passed the health check).
+- `auto_prepare_supported` — always `true`; kept for older clients.
 
 ### Status Codes
 
@@ -139,9 +140,16 @@ If `settings.websocket_orchestration=false`:
 - Health check: `GET <worker-base>/prompt` must return HTTP 200.
 - Dispatch: `POST <worker-base>/prompt` must accept the prompt.
 
+Some runs also use HTTP in WebSocket mode:
+
+- A `DistributedCollector` with `load_balance=true` probes every worker with `GET <worker-base>/prompt` to read its queue depth, then checks the WebSocket of the chosen worker only.
+- Distributed Image List runs check `GET <worker-base>/distributed/image-list/capabilities`, upload items with `POST <worker-base>/distributed/image-list/item`, and workers return results to the master's `POST /distributed/image-list/result`.
+
 Also, for collector-based flows:
 
 - Workers will send results back to the master via `POST /distributed/job_complete` (that route must be reachable from workers).
+
+Remote and cloud workers are started with `--listen --enable-cors-header` (see the [setup guide](worker-setup-guides.md)), because the Distributed panel in your browser checks and controls each worker directly. The bare `--enable-cors-header` lets any website use that ComfyUI's own routes from a browser, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check this worker only from that address.
 
 ---
 
@@ -205,7 +213,9 @@ non-exact compatibility fallbacks and request limits.
 
 ### CORS note
 
-If you call the API from a browser (not from a backend), ensure the master ComfyUI is started with `--enable-cors-header`.
+If you call the API from a browser page on another site (not from a backend), ensure the master ComfyUI is started with `--enable-cors-header`. The bare flag lets any website use the master's routes, so prefer `--enable-cors-header <your page's origin>`, for example `http://192.168.1.20:3000`.
+
+The extension's config, worker-process, tunnel, serverless-settings and log routes refuse browser requests from other websites with HTTP 403. Call them from the master's own ComfyUI page, or from a script or server, which sends no `Origin` header.
 
 ---
 
@@ -232,6 +242,40 @@ Proxy endpoint on master that fetches logs from a configured remote/cloud worker
 
 - Intended for remote/cloud workers in master config.
 - Query param: `lines` (optional, default `300`, max `3000`).
+
+---
+
+## Other endpoints
+
+The panel uses these routes; scripts can call them too. Bodies are JSON.
+
+- `GET /distributed/config` — the saved config. API keys are never returned.
+- `POST /distributed/config/update_setting` — `{"key": "...", "value": ...}` for one of `worker_timeout_seconds`, `debug`, `auto_launch_workers`, `stop_workers_on_master_exit`, `master_delegate_only`, `websocket_orchestration`.
+- `POST /distributed/config/update_worker` — `{"worker_id": "...", ...}` with the fields to change (`enabled`, `name`, `type`, `host`, `port`, `cuda_device`, `extra_args`); an unknown ID adds a worker. Serverless fields are described in [Serverless workers](serverless-workers.md).
+- `POST /distributed/config/delete_worker` — `{"worker_id": "..."}`.
+- `POST /distributed/config/update_master` — any of `name`, `host`, `port`, `cuda_device`, `extra_args`. `host` is saved without a scheme or path.
+- `POST /distributed/launch_worker` and `POST /distributed/stop_worker` — `{"worker_id": "..."}`; local worker processes launched by this master only.
+- `GET /distributed/managed_workers` — local worker processes this master launched.
+- `GET /distributed/local-worker-status` — online, processing and queue count for each enabled local worker.
+- `POST /distributed/clear_memory` — asks the instance that receives it to unload models and free VRAM, like ComfyUI's own `/free`. It happens as soon as no prompt is running there, so a run in progress is never disturbed. **Clear worker VRAM** in the panel calls it on each worker.
+- `GET /distributed/tunnel/status`, `POST /distributed/tunnel/start`, `POST /distributed/tunnel/stop` — the master's Cloudflare tunnel. Start sets the master's host to the tunnel address; stop puts the previous host back.
+- `POST /distributed/serverless/test` and `POST /distributed/serverless/cancel` — `{"worker_id": "..."}`. Test checks the saved endpoint's health and API key without running inference; cancel requests cancellation of this master's jobs on that endpoint. Status and recovery routes are in [Serverless workers](serverless-workers.md#reconcile-or-acknowledge-recovery).
+- `GET /distributed/queue_status/{job_id}` — `{"exists": ..., "job_id": ...}` for an Ultimate SD Upscale tile job.
+
+## Environment variables
+
+Set these before starting ComfyUI. Defaults are in brackets.
+
+- `CLOUDFLARED_PATH` — use this `cloudflared` binary instead of the one in `bin/`, on `PATH`, or downloaded.
+- `TUNNEL_START_TIMEOUT` — seconds to wait for the tunnel address [25].
+- `COMFYUI_ROOT` — ComfyUI folder used to launch local workers. It overrides automatic detection when it contains `main.py`.
+- `COMFYUI_HEARTBEAT_TIMEOUT` — default worker timeout in seconds when the **Worker timeout** setting is not saved [60].
+- `COMFYUI_HEARTBEAT_INTERVAL` — seconds between the master's worker timeout checks [10].
+- `COMFYUI_MAX_BATCH` — most upscale tiles a worker sends in one request [20].
+- `COMFYUI_MAX_PAYLOAD_SIZE` — largest upscale tile or image request in bytes [52428800].
+- `COMFYUI_MAX_AUDIO_PAYLOAD_BYTES` — largest audio waveform in a result, in float32 bytes [268435456].
+- `COMFYUI_ORCHESTRATION_WORKER_PROBE_CONCURRENCY` [8], `COMFYUI_ORCHESTRATION_WORKER_PREP_CONCURRENCY` [4], `COMFYUI_ORCHESTRATION_MEDIA_SYNC_CONCURRENCY` [2], `COMFYUI_ORCHESTRATION_MEDIA_SYNC_TIMEOUT` [120 seconds] — used only when the matching `settings` key (`worker_probe_concurrency`, `worker_prep_concurrency`, `media_sync_concurrency`, `media_sync_timeout_seconds`) is not a positive number. The saved config holds these keys with the same defaults, so change them there.
+- `COMFYUI_DISTRIBUTED_TRANSFER_CHUNK_BYTES`, `COMFYUI_DISTRIBUTED_TRANSFER_MAX_REQUEST_BYTES`, `COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES` — result transfer limits, see [result transfer](compressed-result-transfer.md).
 
 ---
 
@@ -310,7 +354,7 @@ console.log(await resp.json());
 
 - If the workflow contains **no distributed nodes**, the endpoint falls back to normal master queueing and returns `worker_count: 0`.
 - Worker selection is “best-effort”: offline workers are skipped.
-- For public URLs/tunnels: prefer configuring `master.host` with an explicit scheme (`https://...`) to avoid ambiguity.
+- For public URLs/tunnels: the panel and `/distributed/config/update_master` save `master.host` without a scheme or path. Workers then use `https` when the host has port 443 (for example `my-host.example.com:443`) or ends in `.trycloudflare.com`, `.cloudflare.dev`, `.proxy.runpod.net`, `.ngrok-free.app`, `.ngrok-free.dev` or `.ngrok.io`, and `http` otherwise. A scheme is kept only if you write it into `gpu_config.json` yourself.
 
 ---
 

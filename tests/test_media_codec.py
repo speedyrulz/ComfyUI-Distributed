@@ -140,9 +140,9 @@ def test_decode_is_independent_and_ignores_default_device(monkeypatch):
     assert first.device.type == second.device.type == "cpu"
     first.fill_(9)
     source.fill_(7)
-    for buffer in buffers:
-        if isinstance(buffer, bytearray):
-            buffer[:] = b"\x00" * len(buffer)
+    # Each result owns a private, writable copy, never the immutable payload.
+    assert len(buffers) == 2 and all(isinstance(buffer, bytearray) for buffer in buffers)
+    assert buffers[0] is not buffers[1]
     assert second.item() == 0.25
     assert codec.decode_payload("MASK", metadata, payload).item() == 0.25
 

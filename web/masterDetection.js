@@ -8,6 +8,8 @@ export async function detectMasterIP(extension) {
         }
 
         const data = await extension.api.getNetworkInfo();
+        // The panel reads this once instead of on every redraw.
+        extension.networkInfoLoaded = true;
         extension.log("Network info: " + JSON.stringify(data), "debug");
 
         if (data.cuda_device !== null && data.cuda_device !== undefined) {

@@ -6,9 +6,11 @@ from ..utils.cloudflare.tunnel import TunnelManagedByMasterError
 from ..utils.config import load_config
 from ..utils.logging import debug_log, log
 from ..utils.network import handle_api_error
+from .request_guard import same_origin_only
 
 
 @server.PromptServer.instance.routes.get("/distributed/tunnel/status")
+@same_origin_only
 async def tunnel_status_endpoint(request):
     """Return Cloudflare tunnel status and last known details."""
     try:
@@ -24,6 +26,7 @@ async def tunnel_status_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 @server.PromptServer.instance.routes.post("/distributed/tunnel/start")
+@same_origin_only
 async def tunnel_start_endpoint(request):
     """Start a Cloudflare tunnel pointing at the current ComfyUI server."""
     try:
@@ -40,6 +43,7 @@ async def tunnel_start_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 @server.PromptServer.instance.routes.post("/distributed/tunnel/stop")
+@same_origin_only
 async def tunnel_stop_endpoint(request):
     """Stop the managed Cloudflare tunnel if running."""
     try:

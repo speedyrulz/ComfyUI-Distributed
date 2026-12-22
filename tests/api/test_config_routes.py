@@ -34,7 +34,8 @@ def _load_config_routes_module():
     sys.modules[package_name] = root_pkg
 
     api_pkg = types.ModuleType(f"{package_name}.api")
-    api_pkg.__path__ = []
+    # The real api folder, so the routes' own relative imports (request_guard) resolve.
+    api_pkg.__path__ = [str(module_path.parent)]
     sys.modules[f"{package_name}.api"] = api_pkg
 
     utils_pkg = types.ModuleType(f"{package_name}.utils")

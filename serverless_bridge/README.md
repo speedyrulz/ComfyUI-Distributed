@@ -278,5 +278,12 @@ unidentifiable files are not claimed; directories and all unidentified leftovers
 remain lifecycle-owned. This is not a temp-directory sweep. Independently decoded
 VIDEO objects do not depend on either staging or exporter files.
 
+ComfyUI clears its temp directory only when it starts, so a long-lived endpoint
+worker keeps every job's exporter files until it restarts. Pass `temp_dir` (the
+endpoint ComfyUI's temp root, e.g. `<ComfyUI>/temp`, or `<--temp-directory>/temp`)
+unless the environment is replaced after each job. The configured root may sit
+under a symlink such as `/workspace -> /runpod-volume`: it is resolved once per
+invocation, and nothing below it is followed.
+
 This guide describes the source contract, not a test result. No live provider/GPU
 validation is claimed, and this directory is not a turnkey provider deployment.
