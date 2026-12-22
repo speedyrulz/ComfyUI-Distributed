@@ -209,7 +209,11 @@ def _encode_video(frames, fmt, quality, height, width, limit):
     if fmt == "h264":
         options["preset"] = "medium"
     elif fmt == "h265":
-        options.update(preset="fast", **{"x265-params": "log-level=error:pools=none:frame-threads=1"})
+        params = "log-level=error:pools=none:frame-threads=1"
+        if width <= 64:
+            # Frames a single 64px block wide come out with random errors.
+            params += ":ctu=32"
+        options.update(preset="fast", **{"x265-params": params})
     elif fmt == "av1":
         options.update(preset="8", **{"svtav1-params": "lp=1"})
         # libsvtav1 treats crf=0 as "unset" and falls back to its default
