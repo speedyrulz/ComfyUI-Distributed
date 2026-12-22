@@ -56,7 +56,7 @@ ADDED_OUTPUTS = {
 # Nodes added after the V1 baseline; not part of saved-workflow contracts.
 # DistributedWorkerSink is internal (dev-only) and only inserted by the master.
 ADDED_NODES = {'DistributedWorkerSink', 'DistributedImageListStart', 'DistributedImageListEnd',
-               'DistributedImageListGetValue'}
+               'DistributedImageListGetValue', 'DistributedBatchSize'}
 
 
 def normalized_input(value):
@@ -118,6 +118,11 @@ async def check_execution(mapping, module, prompt_server, asset_manager):
                             {'seed': 123, 'is_worker': True, 'worker_id': 'worker_2'})
     assert result[0].result == (126,)
     values = json.dumps({'_type': 'INT', '3': '17'})
+    batch_size = {'total': 10, 'weighting': 'speed'}
+    # Orchestration adds participant_share, which is not a declared input.
+    for share, expected in (({}, 10), ({'participant_share': 7}, 7)):
+        result = await map_node(mapping['DistributedBatchSize'], {**batch_size, **share})
+        assert result[0].result == (expected,), (share, result)
     result = await map_node(mapping['DistributedValue'],
                             {'default_value': '4', 'worker_values': values,
                              'is_worker': True, 'worker_id': 'worker_2'})
@@ -378,7 +383,7 @@ async def main():
     extension = await module.comfy_entrypoint()
     classes = await extension.get_node_list()
     mapping = {cls.GET_SCHEMA().node_id: cls for cls in classes}
-    assert len(classes) == len(mapping) == len(BASELINE) + len(ADDED_NODES) == 12
+    assert len(classes) == len(mapping) == len(BASELINE) + len(ADDED_NODES) == 13
     assert set(mapping) == set(BASELINE) | ADDED_NODES
     for node_id in ADDED_NODES:
         assert nodes.NODE_CLASS_MAPPINGS[node_id] is mapping[node_id]
