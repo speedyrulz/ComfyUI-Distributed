@@ -109,6 +109,48 @@ class DelegatePromptValidationTests(_OrchestrationCase):
         self.assertEqual(self.lb_queue.records, [])
 
 
+class SharedRunTests(_OrchestrationCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.preflight = AsyncMock(side_effect=lambda workers, _build, _policy: (workers, {}))
+        self.q.preflight_workers = self.preflight
+
+    async def test_batch_shares_add_up_when_another_run_records_speeds_meanwhile(self):
+        from importlib import import_module
+        speed = import_module(PKG + ".utils.worker_speed")
+        speed.clear()
+        self.addCleanup(speed.clear)
+        self.settings["model_preflight"] = "off"
+        self.q.prepare_prompt_payload = AsyncMock(side_effect=lambda *a, **k: speed.record("w1", 40, 10))
+        speed.record("master", 4, 10)
+        speed.record("w1", 4, 10)
+        self.prompt = {
+            "9": {"class_type": "DistributedBatchSize", "inputs": {"total": 12, "weighting": "speed"}},
+            "1": {"class_type": "EmptyImage", "inputs": {"width": 32, "height": 32, "batch_size": ["9", 0], "color": 0}},
+            "2": {"class_type": "DistributedCollector", "inputs": {"images": ["1", 0]}},
+            "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "x"}},
+        }
+        await self._run()
+        master = self.q.queue_prompt_payload.call_args.args[0]
+        worker = self.q.dispatch_worker_prompt.call_args.args[1]
+        self.assertEqual([p["9"]["inputs"]["participant_share"] for p in (master, worker)], [6, 6])
+
+    async def test_prompt_that_only_runs_on_the_master_is_not_checked_against_workers(self):
+        self.settings["model_preflight"] = "fail"
+        self.preflight.side_effect = ValueError("Workers are missing models")
+        self.prompt = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "flux.safetensors"}}}
+        _prompt_id, _number, worker_count, _ = await self._run()
+        self.assertEqual(worker_count, 0)
+        self.preflight.assert_not_awaited()
+        self.q.queue_prompt_payload.assert_awaited_once()
+
+    async def test_distributed_prompt_is_still_checked(self):
+        self.settings["model_preflight"] = "fail"
+        self.preflight.side_effect = ValueError("Workers are missing models")
+        with self.assertRaisesRegex(ValueError, "missing models"):
+            await self._run()
+
+
 class MasterDepthTests(_OrchestrationCase):
     """The master's queue depth comes from its own prompt queue, not an HTTP probe of master_url."""
 

@@ -8,11 +8,13 @@ compares them with the chosen values, so a worker that cannot run the prompt
 is skipped (or the run refused) before any GPU time is spent.
 
 Only dropdown inputs are checked, exactly the values ComfyUI itself would
-validate. Anything unknown (an old worker, an unreachable one, an input type
-we do not understand) counts as fine: this must never turn a runnable run into
-a refused one.
+validate; inputs a node validates with its own function are left to the worker.
+Anything unknown (an old worker, an unreachable one, an input type we do not
+understand) counts as fine: this must never turn a runnable run into a refused
+one.
 """
 import asyncio
+import inspect
 import time
 
 from ...utils.logging import debug_log, log
@@ -71,6 +73,24 @@ def _master_offers(class_type, name, value):
         return False
 
 
+def _node_validates_itself(class_type, name):
+    """True when the node's own validate function handles ``name``: ComfyUI then skips its dropdown check."""
+    try:
+        import nodes
+        node_class = nodes.NODE_CLASS_MAPPINGS[class_type]
+        if hasattr(node_class, "GET_SCHEMA"):
+            from comfy_api.internal import first_real_override
+            validate = first_real_override(node_class, "validate_inputs")
+        else:
+            validate = getattr(node_class, "VALIDATE_INPUTS", None)
+        if validate is None:
+            return False
+        spec = inspect.getfullargspec(validate)
+        return name in spec.args or spec.varkw is not None
+    except Exception:
+        return False
+
+
 def missing_choices(info, choices, class_type=None):
     """Entries of ``choices`` whose value the worker does not offer for that dropdown."""
     inputs = (info or {}).get("input") if isinstance(info, dict) else None
@@ -94,7 +114,7 @@ def missing_choices(info, choices, class_type=None):
             # Empty: either the worker has no such models at all, or a node whose
             # list is only filled in the browser. The master's own list tells.
             absent = _master_offers(class_type, name, value)
-        if absent:
+        if absent and not _node_validates_itself(class_type, name):
             missing.append((node_id, name, value))
     return missing
 

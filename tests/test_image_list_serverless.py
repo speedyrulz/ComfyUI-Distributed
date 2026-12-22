@@ -97,6 +97,24 @@ def test_selection_is_exact_no_expansion_or_profile_fallback():
         adapter.resolve_serverless_workers({"workers": [a, a]}, ["a"])
 
 
+def test_custom_input_names_are_allowed_inside_and_outside_the_region():
+    prompt = source()
+    prompt["model"]["inputs"]["\u2795 Add Lora"] = "kept"
+    prompt["upstream"]["inputs"]["my input"] = 1
+    job = asyncio.run(prepare(prompt))
+    assert job["workflow"]["model"]["inputs"]["\u2795 Add Lora"] == "kept"
+    prompt["model"]["inputs"][""] = 1
+    with pytest.raises(ValueError):
+        asyncio.run(prepare(prompt))
+
+
+def test_the_image_can_feed_an_input_with_a_custom_name():
+    prompt = source()
+    prompt["process"]["inputs"]["input image"] = ["ns/start", 0]
+    job = asyncio.run(prepare(prompt))
+    assert ("process", "input image") in {(ref["node_id"], ref["input_name"]) for ref in job["media"]["inputs"]}
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 def test_deterministic_graph_exact_codecs_and_source_immutable(dtype):
     async def check():

@@ -3,6 +3,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -165,3 +166,28 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         }, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.assertEqual(sent, expected)
         self.assertGreater(len(sent), len(sent.decode("utf-8")))
+
+    async def test_body_transfers_are_not_cut_off_after_thirty_seconds(self):
+        # 10 MB takes longer than 30 s to upload or download on a slow line.
+        session = Session([Response(payload={"id": "job-1"}), Response(payload={"status": "IN_QUEUE"}),
+                           Response(payload={}), Response(payload={})])
+        api = client.RunpodClient(session, "endpoint123", "key")
+        await api.submit({}, [], 1800)
+        await api.status("job-1")
+        await api.health()
+        await api.cancel("job-1")
+        run, status, health, cancel = [call[2]["timeout"] for call in session.calls]
+        self.assertGreaterEqual(run.total, 600)
+        self.assertIsNone(run.sock_read)  # aiohttp would count the upload against it
+        self.assertGreaterEqual(status.total, 600)
+        self.assertEqual(status.sock_read, 30)  # a dead connection must not block polling
+        self.assertEqual((health.total, cancel.total), (30, 30))
+
+    async def test_only_connection_and_server_failures_of_a_poll_are_temporary(self):
+        for failure, temporary in [(502, True), (429, True), (TimeoutError(), True), (404, False), (401, False)]:
+            with self.subTest(failure=failure), mock.patch.object(client.asyncio, "sleep", mock.AsyncMock()):
+                make = (lambda: Response(failure)) if isinstance(failure, int) else (lambda: failure)
+                api = client.RunpodClient(Session([make() for _ in range(3)]), "endpoint123", "key")
+                with self.assertRaises(client.RunpodError) as ctx:
+                    await api.status("job-1")
+                self.assertEqual(isinstance(ctx.exception, client.RunpodUnavailable), temporary)

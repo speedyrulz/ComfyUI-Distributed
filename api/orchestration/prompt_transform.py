@@ -20,6 +20,7 @@ class PromptIndex:
             self.class_by_node[node_id_str] = class_type
             self.inputs_by_node[node_id_str] = node.get("inputs", {})
         self._upstream_cache = {}
+        self.batch_shares = {}
 
     def copy_prompt(self):
         return json.loads(self._prompt_json)
@@ -527,6 +528,38 @@ def _override_seed_nodes(prompt_copy, prompt_index, is_master, participant_id, w
             inputs["worker_id"] = f"worker_{worker_index_map.get(participant_id, 0)}"
 
 
+def _batch_is_split(prompt_index, node_id):
+    """False when this batch only feeds nodes that need the whole of it on every participant.
+
+    Shares add up again only at a Collector. Distributed upscaling divides tiles
+    instead, and an image list divides its own items.
+    """
+    consumers = {}
+    for consumer_id, inputs in prompt_index.inputs_by_node.items():
+        for value in inputs.values():
+            if isinstance(value, list) and len(value) == 2:
+                consumers.setdefault(str(value[0]), []).append(consumer_id)
+
+    needs_whole_batch = False
+    visited = set()
+    stack = list(consumers.get(node_id, ()))
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        class_type = prompt_index.class_by_node.get(current)
+        if class_type == "DistributedCollector":
+            if not prompt_index.has_upstream(current, "UltimateSDUpscaleDistributed"):
+                return True
+            needs_whole_batch = True  # behind an upscale the Collector only passes images on
+        elif class_type in ("UltimateSDUpscaleDistributed", "DistributedImageListStart", "DistributedImageListEnd"):
+            needs_whole_batch = True
+        else:
+            stack.extend(consumers.get(current, ()))
+    return not needs_whole_batch
+
+
 def _override_batch_size_nodes(prompt_copy, prompt_index, participant_id, enabled_worker_ids, delegate_master):
     """Give each DistributedBatchSize node this participant's share of its total."""
     node_ids = prompt_index.nodes_for_class("DistributedBatchSize")
@@ -540,8 +573,17 @@ def _override_batch_size_nodes(prompt_copy, prompt_index, participant_id, enable
         total = inputs.get("total") if isinstance(inputs, dict) else None
         if isinstance(total, bool) or not isinstance(total, int) or participant_id not in participants:
             continue  # a linked total (or a participant outside the split) keeps the plain pass-through
-        shares = worker_speed.split(total, participants, inputs.get("weighting", "speed"))
-        inputs["participant_share"] = shares[participant_id]
+        # Measured speeds can change while a run is being prepared; split once so
+        # every participant's share comes from the same numbers.
+        key = (node_id, tuple(participants))
+        if key not in prompt_index.batch_shares:
+            prompt_index.batch_shares[key] = (
+                worker_speed.split(total, participants, inputs.get("weighting", "speed"))
+                if _batch_is_split(prompt_index, node_id) else None
+            )
+        shares = prompt_index.batch_shares[key]
+        if shares is not None:
+            inputs["participant_share"] = shares[participant_id]
 
 
 def _override_collector_nodes(

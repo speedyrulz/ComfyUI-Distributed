@@ -59,6 +59,54 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.wait_for_execution("exec")
         self.assertEqual(self.api.submit.await_count, 2)
 
+    async def test_brief_poll_outage_does_not_cancel_the_running_job(self):
+        self.manager.poll_seconds = 0
+        outage = runtime.RunpodUnavailable("HTTP 502")
+        self.api.status.side_effect = [{"status": "IN_PROGRESS"}, outage, outage,
+                                       {"status": "COMPLETED", "output": {}}]
+        await self.manager.start("exec", "prompt", [self.prepared])
+        await self.manager.wait_for_execution("exec")
+        self.api.cancel.assert_not_awaited()
+        self.assertEqual(self.manager.ledger.all()[0]["status"], "COMPLETED")
+
+    async def test_poll_outage_past_the_limit_fails_and_a_good_poll_restarts_the_clock(self):
+        self.manager.poll_seconds = 0
+        now = [1000.0]
+        outage = runtime.RunpodUnavailable("HTTP 502")
+        # 40 s down, a good poll, 40 s down (still fine), then down for good.
+        script = [outage, outage, {"status": "IN_PROGRESS"}, outage, outage, {"status": "IN_PROGRESS"}]
+        polls = []
+
+        async def status(_job_id):
+            now[0] += 20
+            result = script[len(polls)] if len(polls) < len(script) else outage
+            polls.append(result)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self.api.status = status
+        self.worker["timeout_seconds"] = 1800
+        with patch.object(runtime, "time", types.SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0])):
+            await self.manager.start("exec", "prompt", [self.prepared])
+            await self.manager.wait_for_execution("exec")
+        self.assertEqual(len(polls), len(script) + 3)
+        self.api.cancel.assert_awaited_once_with("job")
+
+    async def test_poll_outage_still_stops_when_the_master_run_is_gone(self):
+        self.manager.poll_seconds = 0
+        self.api.status.side_effect = runtime.RunpodUnavailable("HTTP 502")
+
+        def check(_run):
+            if self.api.status.await_count == 2:
+                raise runtime.RunpodError("Master workflow failed")
+
+        with patch.object(self.manager, "_check_master", check):
+            await self.manager.start("exec", "prompt", [self.prepared])
+            await self.manager.wait_for_execution("exec")
+        self.assertEqual(self.api.status.await_count, 2)
+        self.api.cancel.assert_awaited_once_with("job")
+
     async def test_unconfirmed_cancel_holds_capacity_until_reconciled(self):
         self.api.status.side_effect = runtime.RunpodError("poll failed")
         self.api.cancel.return_value = {"status": "IN_PROGRESS"}

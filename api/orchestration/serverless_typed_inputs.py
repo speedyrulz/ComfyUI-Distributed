@@ -51,7 +51,6 @@ def _loader_references(workflow):
             if type(value) is not list or len(value) != 2 or type(value[1]) is not int or value[1] != 0:
                 raise Error("Native media loader links require output slot 0")
             contract.identifier(node_id)
-            contract.identifier(key)
             references.append((node_id, key, value[0]))
             used.add(value[0])
     if used != set(loaders):

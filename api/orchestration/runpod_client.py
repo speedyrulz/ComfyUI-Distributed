@@ -7,11 +7,16 @@ import aiohttp
 
 API_BASE = "https://api.runpod.ai/v2"
 MAX_REQUEST_BYTES = 10_000_000
+TRANSFER_TIMEOUT_SECONDS = 600
 _ID = re.compile(r"[A-Za-z0-9_-]{1,200}\Z")
 
 
 class RunpodError(RuntimeError):
     """Sanitized provider failure safe to display in the panel."""
+
+
+class RunpodUnavailable(RunpodError):
+    """A read failed for a reason that may pass (connection, HTTP 429 or 5xx)."""
 
 
 class AmbiguousSubmission(RunpodError):
@@ -66,11 +71,19 @@ class RunpodClient:
         # with credentials, or include response bodies/transport errors in exceptions.
         url = f"{API_BASE}/{self.endpoint_id}/{path}"
         attempts = 3 if method == "GET" else 1
+        # Up to 10 MB is uploaded by /run and downloaded by /status, which can
+        # take minutes on a slow line. A status read that stalls still ends early.
+        if path == "run":
+            timeout = aiohttp.ClientTimeout(total=TRANSFER_TIMEOUT_SECONDS, sock_connect=30)
+        elif method == "GET" and path.startswith("status/"):
+            timeout = aiohttp.ClientTimeout(total=TRANSFER_TIMEOUT_SECONDS, sock_connect=30, sock_read=30)
+        else:
+            timeout = aiohttp.ClientTimeout(total=30)
         for attempt in range(attempts):
             try:
                 request_kwargs = {
                     "headers": {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
-                    "timeout": aiohttp.ClientTimeout(total=30),
+                    "timeout": timeout,
                     "allow_redirects": False,
                 }
                 if request_body is None:
@@ -83,9 +96,11 @@ class RunpodClient:
                 ) as response:
                     status = response.status
                     if status != 200:
-                        if method == "GET" and (status == 429 or status >= 500) and attempt + 1 < attempts:
-                            await asyncio.sleep(0.5 * (2 ** attempt))
-                            continue
+                        if method == "GET" and (status == 429 or status >= 500):
+                            if attempt + 1 < attempts:
+                                await asyncio.sleep(0.5 * (2 ** attempt))
+                                continue
+                            raise RunpodUnavailable(f"Runpod {path.split('/')[0]} request failed (HTTP {status})")
                         if method == "POST" and path == "run" and status >= 500:
                             raise AmbiguousSubmission("Runpod submission returned a server error; acceptance is unknown. Check the provider before retrying.")
                         raise RunpodError(f"Runpod {path.split('/')[0]} request failed (HTTP {status})")
@@ -106,7 +121,8 @@ class RunpodClient:
                 if method == "GET" and attempt + 1 < attempts:
                     await asyncio.sleep(0.5 * (2 ** attempt))
                     continue
-                raise RunpodError(f"Runpod {path.split('/')[0]} connection failed") from None
+                error = RunpodUnavailable if method == "GET" else RunpodError
+                raise error(f"Runpod {path.split('/')[0]} connection failed") from None
         raise RunpodError("Runpod request failed")
 
     async def health(self):

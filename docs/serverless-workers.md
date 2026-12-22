@@ -102,6 +102,8 @@ incomplete serverless batch.
   cancellation only for jobs submitted by this master. It never purges the endpoint.
 - A network failure during submission is not retried automatically: the job
   may already be billable. Check the Runpod job list before queuing again.
+- A short network or Runpod outage while a job is running does not cancel it.
+  Status checks have to fail for about a minute in a row before the job is given up.
 
 ## Persistence and recovery
 

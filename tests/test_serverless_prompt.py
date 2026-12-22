@@ -390,3 +390,49 @@ def test_compiled_graph_matches_golden_prompt_and_manifest():
             "prefix": expected_prefix,
         }
     ]
+
+
+def _value_prompt(worker_values, default="7"):
+    prompt = _prepared_prompt()
+    prompt["3"] = {"class_type": "DistributedValue", "inputs": {
+        "default_value": default, "worker_values": worker_values, "is_worker": True, "worker_id": "worker_0"}}
+    return prompt
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("18446744073709551615", 18446744073709551615), ("9007199254740993", 9007199254740993),
+    (" 12 ", 12), ("3.9", 3), ("1e3", 1000), (4.9, 4), (0, 0), ("0", 0), ("", 7), (None, 7), ("x", 7), ([], 7),
+])
+def test_distributed_value_int_matches_a_direct_worker(raw, expected):
+    graph, _ = _run(_value_prompt({"_type": "INT", "1": raw}))
+    assert graph["2"]["inputs"]["seed"] == expected
+
+
+def test_distributed_value_large_int_default_is_exact():
+    graph, _ = _run(_value_prompt({"_type": "INT"}, default="18446744073709551615"))
+    assert graph["2"]["inputs"]["seed"] == 18446744073709551615
+
+
+@pytest.mark.parametrize("inputs, expected", [
+    ({"total": 8, "participant_share": 3}, 3),
+    ({"total": 8}, 8),
+    ({"total": 8, "participant_share": 0}, 8),
+    ({"total": ["prim", 0]}, 5),
+    ({}, 4),
+])
+def test_distributed_batch_size_becomes_this_jobs_share(inputs, expected):
+    prompt = _prepared_prompt()
+    prompt["prim"] = {"class_type": "PrimitiveInt", "inputs": {"value": 5}}
+    prompt["bs"] = {"class_type": "DistributedBatchSize", "inputs": {"weighting": "even", **inputs}}
+    prompt["2"]["inputs"]["batch_size"] = ["bs", 0]
+    graph, _ = _run(prompt)
+    assert graph["2"]["inputs"]["batch_size"] == expected
+    assert "bs" not in graph
+
+
+def test_distributed_batch_size_total_from_another_node_is_refused():
+    prompt = _prepared_prompt()
+    prompt["bs"] = {"class_type": "DistributedBatchSize", "inputs": {"total": ["1", 0]}}
+    prompt["2"]["inputs"]["batch_size"] = ["bs", 0]
+    with pytest.raises(ValueError, match="total on 'bs'"):
+        _run(prompt)

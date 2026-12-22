@@ -70,7 +70,7 @@ class _WorkerServer:
         self.ws_ack = ws_ack or {"ok": True, "prompt_id": "ws-prompt"}
 
     async def _prompt(self, request):
-        await request.read()
+        self.received = json.loads(await request.read())
         body = self.prompt_body
         if isinstance(body, (bytes, str)):
             return web.Response(status=self.prompt_status, body=body, content_type="text/plain")
@@ -157,6 +157,18 @@ class HttpDispatchErrorDetailTests(unittest.IsolatedAsyncioTestCase):
                 prompt_id = await dispatch.dispatch_worker_prompt(
                     {"id": "w1", "url": worker.url}, {"9": {}}, None, return_prompt_id=True)
         self.assertEqual(prompt_id, "worker-prompt")
+
+
+    async def test_client_id_is_sent_so_the_worker_reports_execution_errors(self):
+        # ComfyUI only announces execution_error for runs that have a client.
+        async with _WorkerServer() as worker:
+            with worker.patch_session():
+                await dispatch.dispatch_worker_prompt(
+                    {"id": "w1", "url": worker.url}, {"9": {}}, {"nodes": []}, "client-1")
+                self.assertEqual(worker.received["client_id"], "client-1")
+                self.assertEqual(worker.received["extra_data"], {"extra_pnginfo": {"workflow": {"nodes": []}}})
+                await dispatch.dispatch_worker_prompt({"id": "w1", "url": worker.url}, {"9": {}}, None)
+                self.assertEqual(worker.received, {"prompt": {"9": {}}})
 
 
 class WebsocketRejectionTypeTests(unittest.IsolatedAsyncioTestCase):

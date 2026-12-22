@@ -1181,3 +1181,69 @@ class ApplyOverridesBatchSizeTests(unittest.TestCase):
         prompt = {"1": {"class_type": "DistributedBatchSize", "inputs": {"total": ["9", 0], "weighting": "even"}}}
         result = _apply(prompt, "master")
         self.assertNotIn("participant_share", result["1"]["inputs"])
+
+    def test_shares_stay_fixed_for_a_run_when_speeds_change_while_it_is_prepared(self):
+        prompt = self._prompt(12)
+        index = pt.PromptIndex(prompt)
+        workers = ["worker-a", "worker-b"]
+
+        def share(participant):
+            result = pt.apply_participant_overrides(
+                index.copy_prompt(), participant, workers, {}, "", False, index)
+            return result["1"]["inputs"]["participant_share"]
+
+        shares = [share("master")]
+        self.speed.record("worker-a", 40, 10)  # an earlier run finishes meanwhile
+        shares += [share("worker-a"), share("worker-b")]
+        self.assertEqual(sum(shares), 12)
+
+    def _graph(self, *stages):
+        """Batch Size -> Empty Latent -> sampler -> each (id, class, source id) of ``stages`` in turn."""
+        prompt = self._prompt(8, "even")
+        prompt["2"] = {"class_type": "EmptyLatentImage", "inputs": {"batch_size": ["1", 0]}}
+        prompt["3"] = {"class_type": "KSampler", "inputs": {"latent_image": ["2", 0]}}
+        for node_id, class_type, source_ids in stages:
+            prompt[node_id] = {"class_type": class_type,
+                               "inputs": {f"in{i}": [source, 0] for i, source in enumerate(source_ids)}}
+        return prompt
+
+    def _graph_shares(self, *stages):
+        return list(self._shares(lambda: self._graph(*stages), ["master", "worker-a"],
+                                 enabled_worker_ids=["worker-a"]).values())
+
+    def test_upscale_or_image_list_without_a_collector_gets_the_whole_total(self):
+        self.assertEqual(self._graph_shares(("4", "UltimateSDUpscaleDistributed", "3")), [None, None])
+        self.assertEqual(self._graph_shares(("4", "DistributedImageListStart", "3")), [None, None])
+
+    def test_batch_size_inside_an_image_list_region_gets_the_whole_total(self):
+        # Each image is processed by one participant, so nothing adds the shares up again.
+        self.assertEqual(self._graph_shares(("4", "DistributedImageListEnd", "3")), [None, None])
+
+    def test_collector_before_the_upscale_still_splits_the_batch(self):
+        self.assertEqual(self._graph_shares(("4", "DistributedCollector", "3"),
+                                            ("5", "UltimateSDUpscaleDistributed", "4")), [4, 4])
+
+    def test_batch_reaching_both_a_collector_and_an_upscale_is_split(self):
+        self.assertEqual(self._graph_shares(("4", "UltimateSDUpscaleDistributed", "3"),
+                                            ("5", "DistributedCollector", "3")), [4, 4])
+
+    def test_collector_behind_an_upscale_only_passes_images_on_and_does_not_split(self):
+        self.assertEqual(self._graph_shares(("4", "UltimateSDUpscaleDistributed", "3"),
+                                            ("5", "DistributedCollector", "4")), [None, None])
+        # ... even when the sampler also feeds it around the upscale.
+        self.assertEqual(self._graph_shares(("4", "UltimateSDUpscaleDistributed", "3"),
+                                            ("5", "ImageBlend", ["4", "3"]),
+                                            ("6", "DistributedCollector", "5")), [None, None])
+
+    def test_each_batch_size_node_is_decided_on_its_own_consumers(self):
+        def graph():
+            prompt = self._graph(("4", "DistributedCollector", "3"))
+            prompt["10"] = {"class_type": "DistributedBatchSize", "inputs": {"total": 6, "weighting": "even"}}
+            prompt["11"] = {"class_type": "UltimateSDUpscaleDistributed", "inputs": {"image": ["10", 0]}}
+            return prompt
+        inputs = _apply(graph(), "master")
+        self.assertIn("participant_share", inputs["1"]["inputs"])
+        self.assertNotIn("participant_share", inputs["10"]["inputs"])
+
+    def test_graph_without_a_distributed_consumer_keeps_the_split(self):
+        self.assertEqual(self._graph_shares(("4", "SaveImage", "3")), [4, 4])
