@@ -4,9 +4,10 @@ Usage: python model_patch_crop_check.py <ComfyUI checkout>
 Builds a real ModelPatcher with real DiffSynthCnetPatch and ZImageControlPatch
 objects (stub VAE and control model, no weights) and checks that
 crop_model_cond hands the sampler cropped copies while the shared patches and
-the original model stay untouched. Then samples a tiny random Qwen-Image 2.1
-model with its real Fun control: a tile must equal a run whose ControlNet node
-got the cropped control image. Prints MODEL_PATCH_CROP_OK on success.
+the original model stay untouched. Then samples tiny random Qwen-Image 2.1 and
+Anima models with their real Fun and LLLite controls: a tile must equal a run
+whose ControlNet node got the cropped control image. Prints MODEL_PATCH_CROP_OK
+on success.
 """
 import importlib.util
 import sys
@@ -25,6 +26,7 @@ import comfy.model_patcher  # noqa: E402
 import comfy.ops  # noqa: E402
 import comfy.sample  # noqa: E402
 import comfy.supported_models  # noqa: E402
+import comfy.ldm.anima.lllite as anima_lllite  # noqa: E402
 import comfy.ldm.qwen_image21.model as qwen_image21  # noqa: E402
 import comfy_extras.nodes_model_patch as nodes_model_patch  # noqa: E402
 
@@ -74,30 +76,28 @@ def _patcher(model):
     return comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
 
 
-def check_qwen_image_21_fun_control(crop):
-    size = dict(attention_head_dim=16, mlp_ratio=2, dtype=torch.float32, operations=comfy.ops.disable_weight_init)
-    config = comfy.supported_models.QwenImage21({
-        "image_model": "qwen_image21", "num_layers": 4, "num_attention_heads": 2, "attention_head_dim": 16,
-        "context_in_dim": 8, "mlp_ratio": 2, "axes_dims_rope": (4, 6, 6)})
+def _tiny_model(model_class, **unet_config):
+    config = model_class(unet_config)
     config.set_inference_dtype(torch.float32, None)
-    model = _patcher(config.get_model({}, device=torch.device("cpu")))
-    control_net = _patcher(qwen_image21.QwenImage21FunControl(num_blocks=2, inner_dim=32, **size))
+    model = config.get_model({}, device=torch.device("cpu"))
+    if hasattr(model.diffusion_model, "llm_adapter"):
+        model.diffusion_model.llm_adapter = None  # Anima's large text adapter; unused without T5 token ids
+    return _patcher(model)
 
+
+def check_tiles_follow_their_part_of_the_control(crop, model, apply_node, latent, text_dim):
+    """apply_node(model, x1, y1, x2, y2, end_percent) runs the ControlNet node on that part of 128x128 inputs."""
     generator = torch.Generator().manual_seed(3)
-    image, inpaint = (torch.rand(1, 128, 128, 3, generator=generator) for _ in range(2))
-    mask = (torch.rand(1, 128, 128, generator=generator) > 0.5).float()
-    latent = torch.zeros(1, 64, 4, 4)
     noise = torch.randn(latent.shape, generator=generator)
-    text = [[torch.randn(1, 5, 8, generator=generator), {}]]
-
-    def apply_node(model, x1=0, y1=0, x2=128, y2=128, end_percent=1.0):
-        return nodes_model_patch.QwenImageDiffsynthControlnet().diffsynth_controlnet(
-            model, control_net, _QwenImage21VAE(), image=image[:, y1:y2, x1:x2], strength=1.0,
-            inpaint_image=inpaint[:, y1:y2, x1:x2], mask=mask[:, y1:y2, x1:x2], end_percent=end_percent)[0]
+    text = [[torch.randn(1, 5, text_dim, generator=generator), {}]]
 
     def sample(model):
         return comfy.sample.sample(model, noise, 3, 1.0, "euler", "simple", text, text, latent,
                                    disable_pbar=True, seed=0)
+
+    def tile(model, region):
+        with crop.crop_model_cond(model, region, (128, 128), (128, 128), (64, 64)) as tile_model:
+            return sample(tile_model)
 
     controlled = apply_node(model)
     whole, plain = sample(controlled), sample(model)
@@ -105,16 +105,61 @@ def check_qwen_image_21_fun_control(crop):
     for region in ((0, 0, 64, 64), (64, 0, 128, 64), (64, 64, 128, 128)):
         expected = sample(apply_node(model, *region))
         assert not torch.allclose(expected, whole, atol=1e-3), region
-        with crop.crop_model_cond(controlled, region, (128, 128), (128, 128), (64, 64)) as tile_model:
-            assert torch.equal(sample(tile_model), expected), f"tile {region} does not follow its part of the control"
-    with crop.crop_model_cond(apply_node(apply_node(model)), region, (128, 128), (128, 128), (64, 64)) as tile_model:
-        stacked = sample(apply_node(apply_node(model, *region), *region))
-        assert torch.equal(sample(tile_model), stacked), "two stacked controls"
-    with crop.crop_model_cond(apply_node(model, end_percent=0.3), region, (128, 128), (128, 128), (64, 64)) as tile_model:
-        early = sample(apply_node(model, *region, end_percent=0.3))
-        assert not torch.allclose(early, expected, atol=1e-3), "end_percent has no effect"
-        assert torch.equal(sample(tile_model), early), "the tile ignores end_percent"
+        assert torch.equal(tile(controlled, region), expected), f"tile {region} does not follow its part of the control"
+    stacked = sample(apply_node(apply_node(model, *region), *region))
+    assert torch.equal(tile(apply_node(apply_node(model)), region), stacked), "two stacked controls"
+    early = sample(apply_node(model, *region, end_percent=0.3))
+    assert not torch.allclose(early, expected, atol=1e-3), "end_percent has no effect"
+    assert torch.equal(tile(apply_node(model, end_percent=0.3), region), early), "the tile ignores end_percent"
     assert torch.equal(sample(controlled), whole), "cropping changed the original model"
+
+
+def _control_inputs():
+    generator = torch.Generator().manual_seed(4)
+    image, inpaint = (torch.rand(1, 128, 128, 3, generator=generator) for _ in range(2))
+    return image, inpaint, (torch.rand(1, 128, 128, generator=generator) > 0.5).float()
+
+
+def check_qwen_image_21_fun_control(crop):
+    model = _tiny_model(comfy.supported_models.QwenImage21, image_model="qwen_image21", num_layers=4,
+                        num_attention_heads=2, attention_head_dim=16, context_in_dim=8, mlp_ratio=2,
+                        axes_dims_rope=(4, 6, 6))
+    control_net = _patcher(qwen_image21.QwenImage21FunControl(
+        num_blocks=2, inner_dim=32, attention_head_dim=16, mlp_ratio=2, dtype=torch.float32,
+        operations=comfy.ops.disable_weight_init))
+    image, inpaint, mask = _control_inputs()
+
+    def apply_node(model, x1=0, y1=0, x2=128, y2=128, end_percent=1.0):
+        return nodes_model_patch.QwenImageDiffsynthControlnet().diffsynth_controlnet(
+            model, control_net, _QwenImage21VAE(), image=image[:, y1:y2, x1:x2], strength=1.0,
+            inpaint_image=inpaint[:, y1:y2, x1:x2], mask=mask[:, y1:y2, x1:x2], end_percent=end_percent)[0]
+
+    check_tiles_follow_their_part_of_the_control(crop, model, apply_node, torch.zeros(1, 64, 4, 4), text_dim=8)
+
+
+def check_anima_lllite(crop, cond_in_channels):
+    """cond_in_channels: 3 takes the control image, 4 takes the mask as well (inpainting)."""
+    model = _tiny_model(comfy.supported_models.Anima, image_model="anima", max_img_h=240, max_img_w=240,
+                        max_frames=128, in_channels=16, out_channels=16, patch_spatial=2, patch_temporal=1,
+                        model_channels=32, concat_padding_mask=True, crossattn_emb_channels=8, num_blocks=2,
+                        num_heads=1, pos_emb_cls="rope3d", pos_emb_learnable=True, use_adaln_lora=True,
+                        adaln_lora_dim=8)
+    shapes = {"lllite_conditioning1.conv1.weight": (4, cond_in_channels), "lllite_conditioning1.conv3.weight": (8, 4),
+              "lllite_conditioning1.proj.weight": (8, 8), "lllite_conditioning1.resblocks.0.conv1.weight": (8, 8)}
+    for block in range(2):
+        for target in ("self_attn_q_proj", "self_attn_k_proj", "self_attn_v_proj", "cross_attn_q_proj", "mlp_layer1"):
+            name = f"lllite_dit_blocks_{block}_{target}"
+            shapes.update({f"{name}.down.weight": (8, 32), f"{name}.cond_to_film.weight": (16, 8)})
+    control_net = _patcher(anima_lllite.AnimaLLLite(
+        {name: torch.empty(shape) for name, shape in shapes.items()}, {"lllite.inpaint_masked_input": "true"},
+        dtype=torch.float32, operations=comfy.ops.disable_weight_init))
+    image, _, mask = _control_inputs()
+
+    def apply_node(model, x1=0, y1=0, x2=128, y2=128, end_percent=1.0):
+        return nodes_model_patch.AnimaLLLiteApply().apply_patch(  # full strength: tiny random weights steer weakly
+            model, control_net, image[:, y1:y2, x1:x2], 10.0, 0.0, end_percent, mask=mask[:, y1:y2, x1:x2])[0]
+
+    check_tiles_follow_their_part_of_the_control(crop, model, apply_node, torch.zeros(1, 16, 1, 8, 8), text_dim=8)
 
 
 def main():
@@ -155,6 +200,8 @@ def main():
         assert all(p.__dict__[k] is v for k, v in shared[id(p)].items()), type(p).__name__
     assert model.model_options["transformer_options"]["patches"]["double_block"] == [diffsynth, zimage]
     check_qwen_image_21_fun_control(crop)
+    for cond_in_channels in (3, 4):
+        check_anima_lllite(crop, cond_in_channels)
     assert skipped == [], skipped
     print("MODEL_PATCH_CROP_OK")
 

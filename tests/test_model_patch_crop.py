@@ -1,10 +1,13 @@
-"""Tile-local cropping of ComfyUI model-patch ControlNets (Qwen-Image DiffSynth, Z-Image, Qwen-Image 2.1 Fun).
+"""Tile-local cropping of ComfyUI model-patch ControlNets (Qwen-Image DiffSynth, Z-Image,
+Qwen-Image 2.1 Fun, Anima LLLite).
 
 The stub classes copy the constructor signatures of ComfyUI's
 comfy_extras/nodes_model_patch.py (identical on master and v0.49.3):
 DiffSynthCnetPatch has no ``inpaint_image``; all keep ``sigma_range``.
 QwenImage21FunControlPatch is not in the patches list: it hooks the model with a
-wrapper and with block replacements that point back to it.
+wrapper and with block replacements that point back to it. AnimaLLLitePatch
+(comfy/ldm/anima/lllite.py) has no VAE, and the attention and MLP patches the node
+adds next to it look the control up by that patch object.
 Set COMFYUI_SOURCE_ROOT to also run the check against the real classes.
 """
 import importlib.util
@@ -102,6 +105,37 @@ class QwenImage21FunControlBlockPatch:
         self.control_patch = control_patch
         self.block_index = block_index
         self.previous = previous
+
+
+class AnimaLLLitePatch:
+    def __init__(self, model_patch, image, mask, strength, sigma_start, sigma_end):
+        self.model_patch = model_patch
+        self.image = image
+        self.mask = mask
+        self.strength = strength
+        self.sigma_start = sigma_start
+        self.sigma_end = sigma_end
+
+
+class AnimaLLLiteAttentionPatch:
+    def __init__(self, patch, targets):
+        self.patch = patch
+        self.targets = targets
+
+
+class AnimaLLLiteMLPPatch:
+    def __init__(self, patch):
+        self.patch = patch
+
+
+def _anima_patches(*controls):
+    """The patch lists AnimaLLLiteApply builds, for one or more stacked controls."""
+    return {
+        "post_input": list(controls),
+        "attn1_patch": [AnimaLLLiteAttentionPatch(c, {"q": "self_attn_q_proj"}) for c in controls],
+        "attn2_patch": [AnimaLLLiteAttentionPatch(c, {"q": "cross_attn_q_proj"}) for c in controls],
+        "mlp_patch": [AnimaLLLiteMLPPatch(c) for c in controls],
+    }
 
 
 class _Patcher:
@@ -291,6 +325,58 @@ class ModelPatchCropTests(unittest.TestCase):
             self.assertIs(tile_blocks[("single_block", 2)].control_patch, original)
         self.assertEqual(len(self.logged), 1)
         self.assertIn("QwenImage21FunControlPatch", self.logged[0])
+
+    def test_anima_lllite_is_cropped_in_all_its_patches(self):
+        hints = [torch.rand(1, 1024, 1024, 3) for _ in range(2)]
+        mask = torch.rand(1, 256, 256)
+        controls = [AnimaLLLitePatch(_MODEL_PATCH, hints[0], mask, 0.7, 1.0, 0.25),
+                    AnimaLLLitePatch(_MODEL_PATCH, hints[1], None, 1.0, 1.0, 0.0)]
+        patches = _anima_patches(*controls)
+        other_patch = object()  # another node's attention patch
+        patches["attn1_patch"].append(other_patch)
+        model = _Patcher(patches)
+
+        with self._crop(model, region=(512, 256, 1024, 768)) as tile_model:
+            tiles = _patches(tile_model, "post_input")
+            for tile, original, hint in zip(tiles, controls, hints):
+                self.assertIsNot(tile, original)
+                self.assertTrue(torch.equal(tile.image, hint[:, 256:768, 512:1024, :]))
+            self.assertTrue(torch.equal(tiles[0].mask, mask[..., 64:192, 128:256]))
+            self.assertIsNone(tiles[1].mask)
+            self.assertEqual((tiles[0].strength, tiles[0].sigma_start, tiles[0].sigma_end), (0.7, 1.0, 0.25))
+            for name in ("attn1_patch", "attn2_patch", "mlp_patch"):
+                for hook, tile in zip(_patches(tile_model, name), tiles):
+                    self.assertIs(hook.patch, tile, name)
+            self.assertEqual(_patches(tile_model, "attn1_patch")[0].targets, {"q": "self_attn_q_proj"})
+            self.assertIs(_patches(tile_model, "attn1_patch")[2], other_patch)
+        self.assertEqual(self.logged, [])
+
+    def test_shared_anima_lllite_patches_are_never_changed(self):
+        hint = torch.rand(1, 1024, 1024, 3)
+        control = AnimaLLLitePatch(_MODEL_PATCH, hint, None, 1.0, 1.0, 0.0)
+        patches = _anima_patches(control)
+        model = _Patcher(patches)
+        before = {name: list(items) for name, items in patches.items()}
+
+        for region in ((0, 0, 512, 512), (512, 512, 1024, 1024)):
+            with self._crop(model, region=region) as tile_model:
+                self.assertEqual(tuple(_patches(tile_model, "post_input")[0].image.shape), (1, 512, 512, 3))
+        self.assertIs(control.image, hint)
+        self.assertEqual(patches, before)
+        for name in ("attn1_patch", "attn2_patch", "mlp_patch"):
+            self.assertIs(patches[name][0].patch, control)
+
+    def test_an_anima_lllite_that_cannot_be_cropped_keeps_all_its_patches(self):
+        # Cropping only some of them would switch the control off.
+        control = AnimaLLLitePatch(_MODEL_PATCH, None, None, 1.0, 1.0, 0.0)
+        model = _Patcher(_anima_patches(control))
+
+        with self._crop(model) as tile_model:
+            self.assertIs(_patches(tile_model, "post_input")[0], control)
+            for name in ("attn1_patch", "attn2_patch", "mlp_patch"):
+                self.assertIs(_patches(tile_model, name)[0].patch, control)
+        self.assertEqual(len(self.logged), 1)
+        self.assertIn("AnimaLLLitePatch", self.logged[0])
 
     def test_a_patch_that_cannot_be_cropped_is_reported(self):
         broken = ZImageControlPatch(_MODEL_PATCH, _VAE(), torch.rand(1, 64, 64, 3), 1.0)

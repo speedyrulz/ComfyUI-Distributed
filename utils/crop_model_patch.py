@@ -29,12 +29,22 @@ def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, late
         for patch in module_patches:
             if id(patch) in tile_patches:
                 continue
-            if type(patch).__name__ not in ("DiffSynthCnetPatch", "ZImageControlPatch"):
+            if type(patch).__name__ not in ("DiffSynthCnetPatch", "ZImageControlPatch", "AnimaLLLitePatch"):
                 continue
             try:
                 tile_patches[id(patch)] = ModelPatchCropper(patch).crop(crop_regions, canvas_size, latent_crop)
             except Exception as exc:
                 _report_uncropped(patch, exc)
+
+    def tile_patch_for(patch):
+        # Anima LLLite's attention and MLP patches look the control up by its object, so they need the same copy.
+        control = tile_patches.get(id(getattr(patch, "patch", None)))
+        if control is not None and type(patch).__name__ in ("AnimaLLLiteAttentionPatch", "AnimaLLLiteMLPPatch"):
+            patch = copy.copy(patch)
+            patch.patch = control
+            return patch
+        return tile_patches.get(id(patch), patch)
+
     if tile_patches:
         # New dicts and lists, so nothing the original model shares is modified.
         patched_model.model_options = {
@@ -42,7 +52,7 @@ def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, late
             "transformer_options": {
                 **transformer_options,
                 "patches": {
-                    name: [tile_patches.get(id(p), p) for p in module_patches]
+                    name: [tile_patch_for(p) for p in module_patches]
                     for name, module_patches in patches.items()
                 },
             },
@@ -133,12 +143,9 @@ class ModelPatchCropper:
     def __init__(self, patch):
         self.patch = patch
         self.patch_class = type(patch).__name__
-        required_attrs = (
-            "image",
-            "model_patch",
-            "vae",
-            "strength",
-        )
+        required_attrs = ["image", "model_patch", "strength"]
+        if self.patch_class != "AnimaLLLitePatch":  # it reads the image's pixels, without a VAE
+            required_attrs.append("vae")
         missing = [attr for attr in required_attrs if not hasattr(patch, attr)]
         if missing:
             raise AttributeError(
@@ -176,6 +183,10 @@ class ModelPatchCropper:
 
         tile_patch = copy.copy(patch)
         cropped_image = crop_image(patch.image)
+        if self.patch_class == "AnimaLLLitePatch":
+            # Nothing is encoded ahead of sampling, so the cropped inputs are all it needs.
+            tile_patch.image, tile_patch.mask = cropped_image, crop_mask(patch.mask)
+            return tile_patch
         if latent_crop:
             image_size = (patch.image.shape[2], patch.image.shape[1])  # (W,H)
             tile_patch.image = cropped_image
