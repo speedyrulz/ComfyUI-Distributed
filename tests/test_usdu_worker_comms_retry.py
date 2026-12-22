@@ -80,12 +80,13 @@ class UsduUploadRetryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.received = []
         self.attempts = 0
+        self.first_reply = lambda: web.Response(status=503)
 
         async def handler(request):
             self.attempts += 1
             form = await request.post()
             if self.attempts == 1:
-                return web.Response(status=503)  # transient failure: must be retried
+                return self.first_reply()  # default: a transient failure, which must be retried
             # Upload temp files close when the handler returns: read them now.
             self.received.append({key: (value.file.read() if hasattr(value, "file") else value)
                                   for key, value in form.items()})
@@ -131,6 +132,25 @@ class UsduUploadRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([meta["tile_idx"] for meta in metadata], [0, 1, 2])
         for offset in range(3):
             self.assertGreater(len(form[f"tile_{offset}"]), 0)
+
+    async def _send_one_tile(self, **kwargs):
+        tile = {"tile": torch.zeros(1, 4, 4, 3), "tile_idx": 0, "x": 0, "y": 0,
+                "extracted_width": 4, "extracted_height": 4, "batch_idx": 0, "global_idx": 0}
+        await self.comms.send_tiles_batch_to_master([tile], "job-1", self.master_url, 8, "worker-abc", **kwargs)
+
+    async def test_upload_stops_at_once_when_the_master_has_finished_the_job(self):
+        self.first_reply = lambda: web.json_response({"error": "Job not found"}, status=404)
+        with self.assertRaises(self.module.MasterJobGone):
+            await self._send_one_tile()
+        self.assertEqual(self.attempts, 1)
+        self.attempts = 0
+        with self.assertRaises(self.module.MasterJobGone):  # the bare "no more tiles" signal
+            await self.comms.send_tiles_batch_to_master([], "job-1", self.master_url, 8, "worker-abc", is_final_flush=True)
+
+    async def test_a_404_from_something_else_is_still_retried(self):
+        self.first_reply = lambda: web.Response(status=404, text="tunnel is starting")
+        await self._send_one_tile()
+        self.assertEqual((self.attempts, len(self.received)), (2, 1))
 
     async def test_full_image_is_resent_after_a_failed_attempt(self):
         from PIL import Image

@@ -31,6 +31,16 @@ def _encode_tiles_sync(processed_tiles):
     return encoded
 
 
+class MasterJobGone(Exception):
+    """The master no longer has this job: it is complete (another GPU delivered the last tile) or was cancelled."""
+
+
+async def _raise_for_status(response):
+    if response.status == 404 and "job not found" in (await response.text()).lower():
+        raise MasterJobGone()
+    response.raise_for_status()
+
+
 async def _post_form_with_retry(url, build_form, description, max_retries=5):
     """POST a multipart form, retrying with backoff.
 
@@ -43,8 +53,10 @@ async def _post_form_with_retry(url, build_form, description, max_retries=5):
         try:
             session = await get_client_session()
             async with session.post(url, data=build_form()) as response:
-                response.raise_for_status()
+                await _raise_for_status(response)
                 return
+        except MasterJobGone:
+            raise  # retrying cannot bring the job back
         except Exception as e:
             if attempt < max_retries - 1:
                 debug_log(f"Retry {attempt + 1}/{max_retries} for {description} after error: {e}")
@@ -124,7 +136,7 @@ class WorkerCommsMixin:
         session = await get_client_session()
         url = f"{master_url}/distributed/submit_tiles"
         async with session.post(url, data=data) as response:
-            response.raise_for_status()
+            await _raise_for_status(response)
             debug_log(f"Worker {worker_id} sent static completion signal")
 
     async def _request_work_item_from_master(

@@ -35,6 +35,13 @@ def _load_prompt_transform_module():
     logging_module.log = lambda *_args, **_kwargs: None
     sys.modules[f"{package_name}.utils.logging"] = logging_module
 
+    speed_spec = importlib.util.spec_from_file_location(
+        f"{package_name}.utils.worker_speed", Path(__file__).resolve().parents[1] / "utils" / "worker_speed.py")
+    speed_module = importlib.util.module_from_spec(speed_spec)
+    sys.modules[speed_spec.name] = speed_module
+    speed_spec.loader.exec_module(speed_module)
+    utils_pkg.worker_speed = speed_module
+
     spec = importlib.util.spec_from_file_location(
         f"{package_name}.api.orchestration.prompt_transform",
         module_path,
@@ -1136,3 +1143,41 @@ class ApplyOverridesValueByWorkerIdTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class ApplyOverridesBatchSizeTests(unittest.TestCase):
+    def setUp(self):
+        self.speed = sys.modules["dist_pt_testpkg.utils.worker_speed"]
+        self.speed.clear()
+        self.addCleanup(self.speed.clear)
+
+    def _prompt(self, total=12, weighting="speed"):
+        return {"1": {"class_type": "DistributedBatchSize", "inputs": {"total": total, "weighting": weighting}}}
+
+    def _shares(self, prompt_factory, participants, **kw):
+        return {p: _apply(prompt_factory(), p, **kw)["1"]["inputs"].get("participant_share") for p in participants}
+
+    def test_even_split_across_master_and_workers_sums_to_the_total(self):
+        shares = self._shares(lambda: self._prompt(10, "even"), ["master", "worker-a", "worker-b"])
+        self.assertEqual(sum(shares.values()), 10)
+        self.assertEqual(sorted(shares.values()), [3, 3, 4])
+
+    def test_speed_split_follows_measured_throughput(self):
+        self.speed.record("worker-a", 4, 10)   # 0.4 img/s
+        self.speed.record("worker-b", 4, 20)   # 0.2 img/s; the master is assumed to average them
+        shares = self._shares(lambda: self._prompt(12), ["master", "worker-a", "worker-b"])
+        self.assertEqual(shares, {"master": 4, "worker-a": 5, "worker-b": 3})
+
+    def test_unmeasured_workers_split_evenly_under_speed_weighting(self):
+        shares = self._shares(lambda: self._prompt(9), ["master", "worker-a", "worker-b"])
+        self.assertEqual(shares, {"master": 3, "worker-a": 3, "worker-b": 3})
+
+    def test_orchestrator_only_master_is_not_part_of_the_split(self):
+        shares = self._shares(lambda: self._prompt(10, "even"), ["worker-a", "worker-b"], delegate_master=True)
+        self.assertEqual(shares, {"worker-a": 5, "worker-b": 5})
+
+    def test_a_linked_total_is_left_alone(self):
+        prompt = {"1": {"class_type": "DistributedBatchSize", "inputs": {"total": ["9", 0], "weighting": "even"}}}
+        result = _apply(prompt, "master")
+        self.assertNotIn("participant_share", result["1"]["inputs"])

@@ -283,6 +283,9 @@ class _VideoChunkWriter:
         elif fmt == "h265":
             options["preset"] = "fast"
             options["x265-params"] = "log-level=error"
+            if self.width <= 64:
+                # Frames a single 64px block wide come out with random errors.
+                options["x265-params"] += ":ctu=32"
         elif fmt == "av1":
             options["preset"] = "8"
             # libsvtav1 treats crf=0 as "unset" and falls back to its default

@@ -310,6 +310,15 @@ def test_all_still_headers_checked_before_pillow_open(fmt, monkeypatch):
         images.decode_image(d, p)
 
 
+@pytest.mark.parametrize("height, width", [(64, 64), (128, 64), (40, 40)])
+def test_h265_gives_the_same_result_every_time_for_narrow_images(height, width):
+    # x265 mishandled images exactly one 64px block wide: frames came back with random errors.
+    available("h265")
+    value = torch.rand(12, height, width, 3, generator=torch.Generator().manual_seed(0)) * 0.2 + 0.4
+    first, *others = [images.decode_image(*images.encode_image(value, transfer_format="h265")) for _ in range(8)]
+    assert all(torch.equal(first, other) for other in others)
+
+
 @pytest.mark.parametrize("fmt", ["ffv1", "h264", "h265", "av1"])
 def test_video_longer_batch_order_and_coded_allocation_bound(fmt):
     available(fmt)

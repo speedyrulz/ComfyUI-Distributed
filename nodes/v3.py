@@ -30,6 +30,26 @@ class DistributedSeed(io.ComfyNode):
         return io.NodeOutput(*_utilities.DistributedSeed().distribute(seed, is_worker, worker_id))
 
 
+class DistributedBatchSize(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id='DistributedBatchSize', display_name='Distributed Batch Size', category='utils',
+            inputs=[io.Int.Input('total', default=4, min=1, max=4096,
+                                 tooltip='Total images to generate across the master and all workers'),
+                    io.Combo.Input('weighting', options=['speed', 'even'], default='speed',
+                                   tooltip='speed: faster GPUs get more of the batch, from measured '
+                                           'throughput (even until a run has been measured). '
+                                           'even: the same share for everyone.')],
+            outputs=[io.Int.Output(display_name='batch_size')],
+            accept_all_inputs=True,
+        )
+
+    @classmethod
+    def execute(cls, total, weighting='speed', participant_share=0):
+        return io.NodeOutput(*_utilities.DistributedBatchSize().share(total, participant_share))
+
+
 class DistributedValue(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -223,6 +243,6 @@ class DistributedWorkerSink(io.ComfyNode):
         return io.NodeOutput()
 
 
-NODES = [DistributedCollector, DistributedSeed, DistributedModelName, DistributedValue,
+NODES = [DistributedCollector, DistributedSeed, DistributedBatchSize, DistributedModelName, DistributedValue,
          ImageBatchDivider, AudioBatchDivider, DistributedEmptyImage, UltimateSDUpscaleDistributed,
          DistributedWorkerSink, DistributedImageListStart, DistributedImageListEnd, DistributedImageListGetValue]

@@ -117,6 +117,7 @@ def _build():
 
     config_mod = types.ModuleType(f"{PKG}.utils.config")
     config_mod.get_worker_timeout_seconds = lambda: 1
+    config_mod.load_config = lambda: {}
     stubs[f"{PKG}.utils.config"] = config_mod
 
     job_store_mod = types.ModuleType(f"{PKG}.upscale.job_store")
@@ -144,6 +145,7 @@ def _build():
     with patch.dict(sys.modules, stubs):
         job_models = _load("upscale.job_models", "upscale/job_models.py", stubs)
         sys.modules[f"{PKG}.upscale.job_models"] = job_models
+        stubs[f"{PKG}.upscale"].speculative = _load("upscale.speculative", "upscale/speculative.py", stubs)
         routes = _load("api.usdu_routes", "api/usdu_routes.py", stubs)
         collector = _load("upscale.result_collector", "upscale/result_collector.py", stubs)
     routes.web = aiohttp_mod.web

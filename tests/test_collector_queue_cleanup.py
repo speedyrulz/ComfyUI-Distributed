@@ -44,6 +44,25 @@ class SweepTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(ps.distributed_pending_jobs), {"job-live"})
         self.assertEqual(ps.distributed_pending_job_owners, {"job-live": "prompt-live"})
 
+    async def test_sweep_cancels_the_workers_of_runs_whose_master_prompt_is_gone(self):
+        ps = _server({"job-gone": asyncio.Queue(), "job-live": asyncio.Queue()})
+        cq.register_queue_owner(ps, ["job-gone", "job-finished"], "prompt-gone")
+        cq.register_queue_owner(ps, ["job-live"], "prompt-live")
+        cancel = AsyncMock()
+
+        with patch.object(cq, "_live_prompt_ids", return_value={"prompt-live"}):
+            await cq.sweep_orphan_queues(ps, cancel_job=cancel)
+
+        # Including a run whose queue the Collector already removed: its workers may still be rendering.
+        self.assertEqual(sorted(call.args[0] for call in cancel.await_args_list), ["job-finished", "job-gone"])
+
+    async def test_a_failing_cancel_never_breaks_the_sweep(self):
+        ps = _server({"job-gone": asyncio.Queue()})
+        cq.register_queue_owner(ps, ["job-gone"], "prompt-gone")
+        with patch.object(cq, "_live_prompt_ids", return_value=set()):
+            removed = await cq.sweep_orphan_queues(ps, cancel_job=AsyncMock(side_effect=RuntimeError("down")))
+        self.assertEqual(removed, 1)
+
     async def test_run_registered_while_the_sweep_waits_for_the_lock_is_kept(self):
         """A stale queue snapshot must never be applied to a run queued after it."""
         ps = _server({"old-job": asyncio.Queue()})

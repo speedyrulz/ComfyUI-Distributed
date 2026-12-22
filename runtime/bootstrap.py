@@ -29,6 +29,8 @@ def initialize():
     install_lifecycle(server.PromptServer.instance, image_list_runtime)
     from ..api.orchestration.collector_queues import install_collector_queue_sweeper
     install_collector_queue_sweeper(server.PromptServer.instance)
+    from ..workers.error_reporter import install_worker_error_reporter
+    install_worker_error_reporter(server.PromptServer.instance)
 
     if not os.environ.get('COMFYUI_IS_WORKER'):
         atexit.register(sync_cleanup)

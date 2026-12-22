@@ -75,6 +75,21 @@ class DistributedSeed:
                 return (seed,)
 
 
+class DistributedBatchSize:
+    """Splits one total batch size between participants, optionally by measured speed.
+
+    Orchestration writes this participant's share into ``participant_share``;
+    outside a distributed run the node simply passes ``total`` through.
+    """
+
+    def share(self, total, participant_share=0):
+        try:
+            share = int(participant_share)
+        except (TypeError, ValueError):
+            share = 0
+        return (share if share > 0 else int(total),)
+
+
 # Define ByPassTypeTuple for flexible return types
 class AnyType(str):
     def __ne__(self, __value: object) -> bool:

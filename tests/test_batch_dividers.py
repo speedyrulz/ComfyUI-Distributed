@@ -98,5 +98,13 @@ class AudioBatchDividerTests(unittest.TestCase):
             self.assertEqual(outputs[idx]["waveform"].shape[-1], 0)
 
 
+class DistributedBatchSizeTests(unittest.TestCase):
+    def test_participant_share_wins_and_everything_else_passes_the_total_through(self):
+        node = utils.DistributedBatchSize()
+        self.assertEqual(node.share(12, 5), (5,))
+        for missing in (0, None, -3, "garbage"):
+            self.assertEqual(node.share(12, missing), (12,))
+
+
 if __name__ == "__main__":
     unittest.main()

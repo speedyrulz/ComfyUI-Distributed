@@ -702,3 +702,136 @@ def test_busy_worker_probe_extends_the_wait_and_unknown_workers_do_not(transport
         return [await has_work("busy", config), await has_work("down", config), await has_work("gone", config)]
 
     assert asyncio.run(scenario()) == [True, False, False]
+
+
+def test_worker_error_report_fails_the_collector_immediately(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            monkeypatch.setattr(transport.collector, "get_worker_timeout_seconds", lambda: 30)
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json={
+                    "job_id": JOB_ID, "worker_id": WORKER_ID, "is_last": True,
+                    "worker_error": {"node_id": "12", "node_type": "KSampler", "message": "CUDA out of memory"}}) as response:
+                assert response.status == 200
+            with pytest.raises(RuntimeError, match=r"Worker worker-1 failed: CUDA out of memory \(KSampler #12\)"):
+                await asyncio.wait_for(collect, timeout=5)
+            # Nowhere near the 30 s worker timeout it would otherwise wait out.
+            assert time.monotonic() - started < 3
+            assert JOB_ID not in transport.server.distributed_pending_jobs
+
+    asyncio.run(scenario())
+
+
+def test_error_report_from_an_unexpected_worker_is_ignored(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json={
+                    "job_id": JOB_ID, "worker_id": "stranger", "is_last": True,
+                    "worker_error": {"message": "nope"}}) as response:
+                assert response.status == 200
+            combined, _ = await asyncio.wait_for(collect, timeout=5)  # the timeout path, not a failure
+            assert combined.shape[0] == 1
+
+    asyncio.run(scenario())
+
+
+def test_malformed_error_report_is_rejected(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            for body in ({"job_id": JOB_ID, "worker_error": {"message": "x"}},
+                         {"job_id": JOB_ID, "worker_id": WORKER_ID, "worker_error": "text"}):
+                async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json=body) as response:
+                    assert response.status == 400
+
+    asyncio.run(scenario())
+
+
+def test_failed_collector_cancels_the_other_workers_prompts(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    cancelled = []
+
+    async def fake_cancel(worker, prompt_id):
+        cancelled.append((worker["id"], prompt_id))
+        return "interrupted"
+
+    monkeypatch.setattr(worker_runs, "cancel_worker_prompt", fake_cancel)
+    worker_runs.get_tracker().register([JOB_ID], [({"id": "w-slow"}, "p-slow"), ({"id": WORKER_ID}, "p-bad")])
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            monkeypatch.setattr(transport.collector, "get_worker_timeout_seconds", lambda: 30)
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            async with ctx.session.post(f"{ctx.url}/distributed/job_complete", json={
+                    "job_id": JOB_ID, "worker_id": WORKER_ID, "is_last": True,
+                    "worker_error": {"message": "CUDA out of memory"}}) as response:
+                assert response.status == 200
+            with pytest.raises(RuntimeError, match="failed"):
+                await asyncio.wait_for(collect, timeout=5)
+
+    asyncio.run(scenario())
+    assert sorted(cancelled) == [("w-slow", "p-slow"), (WORKER_ID, "p-bad")]
+    assert len(worker_runs.get_tracker()) == 0
+
+
+def test_finished_collector_forgets_its_workers_so_nothing_is_cancelled(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    worker_runs.get_tracker().register([JOB_ID], [({"id": WORKER_ID}, "p-done")])
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            collect = asyncio.ensure_future(ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png"))
+            await asyncio.sleep(0.05)
+            await send(ctx, torch.rand(1, 4, 4, 3), fmt="legacy_png")
+            await asyncio.wait_for(collect, timeout=5)
+
+    asyncio.run(scenario())
+    assert len(worker_runs.get_tracker()) == 0
+
+
+def test_worker_speed_is_measured_from_arrival_not_from_when_the_collector_reads_it(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+    tracker = worker_runs.get_tracker()
+    tracker.register([JOB_ID], [({"id": WORKER_ID}, "p1")])
+    tracker._started[JOB_ID] = time.monotonic() - 1.0  # dispatched one second ago
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.rand(4, 4, 4, 3), fmt="legacy_png")  # arrives now: 4 images in ~1 s
+            await asyncio.sleep(1.0)  # the master is busy with its own work and only collects later
+            await ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+    # Judged by arrival (~4 images/s), not by the late collection (~2 images/s).
+    assert worker_speed.rate(WORKER_ID) > 3.0
+    assert len(tracker) == 0
+    worker_speed.clear()
+
+
+def test_unknown_dispatch_time_records_no_speed(transport, monkeypatch):
+    import importlib
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.rand(2, 4, 4, 3), fmt="legacy_png")
+            await ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+    assert worker_speed.rate(WORKER_ID) is None

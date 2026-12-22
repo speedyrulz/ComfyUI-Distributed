@@ -10,7 +10,7 @@ from ..upscale.job_store import ensure_tile_jobs_initialized
 
 from ..upscale.tile_ops import TileOpsMixin
 from ..upscale.result_collector import ResultCollectorMixin
-from ..upscale.worker_comms import WorkerCommsMixin
+from ..upscale.worker_comms import MasterJobGone, WorkerCommsMixin
 from ..upscale.job_state import JobStateMixin
 from ..upscale.modes.single_gpu import SingleGpuModeMixin
 from ..upscale.modes.static import StaticModeMixin
@@ -183,11 +183,16 @@ class UltimateSDUpscaleDistributed(
         debug_log(f"USDU Dist Worker - Batch size {batch_size} | Mode {mode}")
 
         # Static mode - enhanced with health monitoring and retry logic
-        return self._process_worker_static_sync(upscaled_image, model, positive, negative, vae,
-                                               seed, steps, cfg, sampler_name, scheduler, denoise,
-                                               tile_width, tile_height, padding, mask_blur,
-                                               force_uniform_tiles, tiled_decode, multi_job_id, master_url,
-                                               worker_id, enabled_workers)
+        try:
+            return self._process_worker_static_sync(upscaled_image, model, positive, negative, vae,
+                                                   seed, steps, cfg, sampler_name, scheduler, denoise,
+                                                   tile_width, tile_height, padding, mask_blur,
+                                                   force_uniform_tiles, tiled_decode, multi_job_id, master_url,
+                                                   worker_id, enabled_workers)
+        except MasterJobGone:
+            # Normal when another GPU re-ran this worker's last tile and delivered it first.
+            log(f"USDU Dist Worker[{worker_id[:8]}]: the master has finished or cancelled this job; stopping")
+            return (upscaled_image,)
 
     def process_master(self, upscaled_image, model, positive, negative, vae,
                       seed, steps, cfg, sampler_name, scheduler, denoise,

@@ -22,6 +22,12 @@ class TileJobState(BaseJobState):
     num_tiles_per_image: int = 0
     batched_static: bool = False
     created_at: float = field(default_factory=time.monotonic)
+    # Speculative re-runs (see upscale/speculative.py): who was given each task, when each
+    # participant last asked for one, how long its tasks took, and which were copied.
+    assigned_at: dict = field(default_factory=dict)
+    last_request: dict = field(default_factory=dict)
+    durations: dict = field(default_factory=dict)
+    speculated: set = field(default_factory=set)
 
 
 @dataclass
@@ -39,6 +45,12 @@ class ImageJobState(BaseJobState):
     num_tiles_per_image: int = 0
     batched_static: bool = False
     created_at: float = field(default_factory=time.monotonic)
+    # Speculative re-runs (see upscale/speculative.py): who was given each task, when each
+    # participant last asked for one, how long its tasks took, and which were copied.
+    assigned_at: dict = field(default_factory=dict)
+    last_request: dict = field(default_factory=dict)
+    durations: dict = field(default_factory=dict)
+    speculated: set = field(default_factory=set)
 
     @property
     def pending_tasks(self):
