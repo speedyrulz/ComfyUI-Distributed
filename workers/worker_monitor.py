@@ -130,6 +130,11 @@ def monitor_and_run(master_pid, command):
         cleanup_worker()
 
 if __name__ == "__main__":
+    # On Windows the log file uses the ANSI code page, which may not hold every
+    # path in the command; printing it must not stop the launch.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+
     # Get master PID from environment
     master_pid = os.environ.get('COMFYUI_MASTER_PID')
     if not master_pid:

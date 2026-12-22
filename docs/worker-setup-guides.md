@@ -37,6 +37,7 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
    - **Port**: A unique port number for this worker (e.g., 8189, 8190...).
    - **CUDA device**: The GPU index from `nvidia-smi` (e.g., 0, 1).
    - **Extra arguments**: Optional ComfyUI arguments for this specific worker.
+     - The worker already gets the master's `--listen` address and folder arguments (such as `--output-directory` and `--models-directory`); an argument set here replaces the master's. Relative paths set here start from the ComfyUI folder.
 4. **Save** and  launch the local worker.
 
 ## Remote workers

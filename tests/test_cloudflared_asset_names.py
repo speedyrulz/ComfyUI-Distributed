@@ -1,6 +1,10 @@
 """Each platform downloads a cloudflared build that Cloudflare actually publishes."""
+import email.message
 import importlib.util
+import io
+import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -67,6 +71,33 @@ class CloudflaredAssetNameTests(unittest.TestCase):
                 patch.object(binary.platform, "machine", return_value="mips"):
             with self.assertRaisesRegex(RuntimeError, "Unsupported platform for cloudflared"):
                 binary._get_platform_binary_name()
+
+
+class CloudflaredDownloadTests(unittest.TestCase):
+    def _download(self, body, content_length):
+        response = io.BytesIO(body)
+        if content_length is not None:
+            response.headers = email.message.Message()
+            response.headers["Content-Length"] = str(content_length)
+        with patch.object(binary, "_get_cloudflared_dir", return_value=self.directory), \
+                patch.object(binary, "_get_platform_binary_name", return_value="cloudflared-linux-amd64"), \
+                patch.object(binary.request, "urlopen", return_value=response):
+            return binary._download_cloudflared()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = tmp.name
+
+    def test_a_download_cut_off_by_a_dropped_connection_is_not_installed(self):
+        with self.assertRaisesRegex(RuntimeError, "Failed to download cloudflared"):
+            self._download(b"x" * 200, 1000)
+        self.assertEqual(os.listdir(self.directory), [])
+
+    def test_a_complete_download_is_installed(self):
+        for length in (1000, None):
+            with self.subTest(content_length=length):
+                self.assertEqual(Path(self._download(b"x" * 1000, length)).stat().st_size, 1000)
 
 
 if __name__ == "__main__":

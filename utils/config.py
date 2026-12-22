@@ -21,6 +21,7 @@ from .constants import HEARTBEAT_TIMEOUT
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "gpu_config.json")
 _config_cache = None
 _config_mtime = 0.0
+_config_read_failed = False  # The file exists but could not be read: never save over it.
 _config_lock = asyncio.Lock()
 # Serialises every config file read/write in this process, across threads (route
 # handlers on the event loop, executor threads, timer threads) and the async
@@ -179,20 +180,26 @@ def _keep_unreadable_config(path, mtime):
 
 def invalidate_config_cache():
     """Invalidate in-memory config cache so next load reads from disk."""
-    global _config_cache, _config_mtime
+    global _config_cache, _config_mtime, _config_read_failed
     _config_cache = None
     _config_mtime = 0.0
+    _config_read_failed = False
 
 
 def load_config():
-    """Loads the config, falling back to defaults if the file is missing or invalid."""
-    global _config_cache, _config_mtime
+    """Loads the config, falling back to defaults if the file is missing or invalid.
+
+    A file that exists but cannot be read (too many open files, a Windows
+    sharing error) is retried on the next call and not saved over until then.
+    """
+    global _config_cache, _config_mtime, _config_read_failed
     path = _config_path()
 
     with _config_io_lock:
         try:
             mtime = os.path.getmtime(path)
-        except OSError:
+        except OSError as e:
+            _config_read_failed = not isinstance(e, FileNotFoundError)
             if _config_cache is None:
                 _config_cache = get_default_config()
             return _config_cache
@@ -204,11 +211,17 @@ def load_config():
                 if not isinstance(loaded, dict):
                     raise ValueError("the file does not hold a JSON object")
                 _config_cache = _merge_with_defaults(loaded, get_default_config())
+            except OSError as e:
+                if not _config_read_failed:
+                    log(f"Could not read the config, will retry: {e}")
+                _config_read_failed = True
+                return get_default_config() if _config_cache is None else _config_cache
             except Exception as e:
                 log(f"Error loading config, using defaults: {e}")
                 _keep_unreadable_config(path, mtime)
                 _config_cache = get_default_config()
             _config_mtime = mtime
+        _config_read_failed = False
 
         return _config_cache
 
@@ -259,6 +272,9 @@ def _write_config_file(path, saved_config):
 def save_config(config):
     """Saves normalized configuration without allowing API keys in the config file."""
     with _config_io_lock:
+        if _config_read_failed:
+            log("Config not saved: the existing file could not be read")
+            return False
         try:
             saved_config = _validated_config_for_save(config)
             _write_config_file(_config_path(), saved_config)
@@ -277,10 +293,13 @@ def config_update(mutate):
     write cannot undo a committed transaction. ``mutate`` must be quick and must
     not wait on another thread that loads or saves config. Returns True when the
     config is already current or was saved; False if saving failed (the cached
-    config is restored).
+    config is restored) or the file could not be read (``mutate`` is not called).
     """
     with _config_io_lock:
         config = load_config()
+        if _config_read_failed:
+            log("Config not changed: the existing file could not be read")
+            return False
         original_config = copy.deepcopy(config)
         mutate(config)
         if config == original_config:
@@ -312,6 +331,8 @@ async def config_transaction():
         await _acquire_config_io_lock()
         try:
             config = load_config()
+            if _config_read_failed:
+                raise RuntimeError("Could not read the config file; nothing was changed")
             original_config = copy.deepcopy(config)
             original_snapshot = json.dumps(config, sort_keys=True)
             try:

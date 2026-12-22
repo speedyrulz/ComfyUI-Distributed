@@ -3,6 +3,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 def _load_network_module():
@@ -140,6 +141,16 @@ class NetworkHelpersTests(unittest.TestCase):
             "http://127.0.0.1:8001",
         )
 
+    def test_remote_worker_on_localhost_keeps_the_loopback_callback(self):
+        # The far end of an SSH tunnel, also when the master listens on one address only.
+        network = _load_network_module()
+        prompt_server = types.SimpleNamespace(address="192.168.1.5", port=8188)
+        self.assertEqual(
+            network.build_master_callback_url(
+                {"type": "remote", "host": "localhost", "port": 9001}, {"master": {}}, prompt_server),
+            "http://127.0.0.1:8188",
+        )
+
     def test_build_master_callback_url_keeps_public_master_url_for_remote_worker(self):
         cfg = {"master": {"host": "192.168.68.56"}}
         prompt_server = types.SimpleNamespace(address="127.0.0.1", port=8001)
@@ -148,6 +159,45 @@ class NetworkHelpersTests(unittest.TestCase):
             network.build_master_callback_url(worker, config=cfg, prompt_server_instance=prompt_server),
             "http://192.168.68.56:8001",
         )
+
+
+    def test_local_worker_and_master_use_the_only_address_they_listen_on(self):
+        cases = [
+            ("192.168.1.5", "192.168.1.5"), ("fd00::5", "[fd00::5]"), ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"), ("::", "127.0.0.1"), ("[::]", "127.0.0.1"), ("", "127.0.0.1"),
+        ]
+        config = {"master": {"host": "203.0.113.5"}}
+        for address, host in cases:
+            with self.subTest(address=address):
+                prompt_server = types.SimpleNamespace(address=address, port=8188)
+                self.assertEqual(
+                    network.build_master_callback_url({"host": None, "port": 8189}, config, prompt_server), f"http://{host}:8188"
+                )
+
+    def test_auto_added_localhost_worker_is_reached_at_the_inherited_listen_address(self):
+        def url(address, **worker):
+            instance = types.SimpleNamespace(address=address, port=8188)
+            with patch.object(network.server.PromptServer, "instance", instance):
+                return network.build_worker_url({"host": "localhost", "port": 8189, **worker})
+
+        self.assertEqual(url("192.168.1.5"), "http://192.168.1.5:8189")
+        self.assertEqual(url("192.168.1.5", type="local"), "http://192.168.1.5:8189")
+        # Its own --listen, another type, or a wildcard address: localhost stays right.
+        self.assertEqual(url("192.168.1.5", extra_args="--listen"), "http://localhost:8189")
+        self.assertEqual(url("192.168.1.5", type="remote"), "http://localhost:8189")
+        self.assertEqual(url("0.0.0.0"), "http://localhost:8189")
+        self.assertEqual(url("127.0.0.1"), "http://localhost:8189")
+
+    def test_build_master_url_brackets_ipv6(self):
+        for host, address, expected in [
+            ("2001:db8::5", "127.0.0.1", "http://[2001:db8::5]:8188"),
+            ("[2001:db8::5]:9000", "127.0.0.1", "http://[2001:db8::5]:9000"),
+            ("", "fd00::5", "http://[fd00::5]:8188"),
+            ("", "::", "http://127.0.0.1:8188"),
+        ]:
+            with self.subTest(host=host, address=address):
+                prompt_server = types.SimpleNamespace(address=address, port=8188)
+                self.assertEqual(network.build_master_url({"master": {"host": host}}, prompt_server), expected)
 
 
 if __name__ == "__main__":

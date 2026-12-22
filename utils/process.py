@@ -104,6 +104,9 @@ def open_verified_process(pid, expected_create_time=None, cmdline_check=None, na
         return None
     try:
         proc = psutil.Process(int(pid))
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            # Exited but not reaped: its PID and start time still match.
+            return None
         if expected_start_id is not None:
             # Exact. Read after opening ``proc``, so a PID reused before this read
             # does not match; a start id that cannot be read here proves nothing.

@@ -463,6 +463,56 @@ class ConfigTransactionSerialisationTests(unittest.IsolatedAsyncioTestCase):
 # get_worker_timeout_seconds
 # ---------------------------------------------------------------------------
 
+class UnreadableConfigTests(unittest.IsolatedAsyncioTestCase):
+    """A file that cannot be opened for a moment is neither forgotten nor overwritten."""
+
+    async def asyncSetUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.path = os.path.join(self._tmpdir.name, "config.json")
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"workers": [{"id": "w1"}]}, fh)
+        patcher = patch.object(config, "CONFIG_FILE", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        config.invalidate_config_cache()
+        self.addCleanup(config.invalidate_config_cache)
+
+    def _unreadable(self):
+        return patch.object(config, "open", create=True, side_effect=OSError(24, "Too many open files"))
+
+    def _saved_workers(self):
+        with open(self.path, encoding="utf-8") as fh:
+            return json.load(fh)["workers"]
+
+    async def test_load_retries_once_the_file_can_be_read_again(self):
+        with self._unreadable():
+            self.assertEqual(config.load_config()["workers"], [])
+        self.assertEqual(config.load_config()["workers"], [{"id": "w1"}])
+        self.assertEqual(glob.glob(self.path + ".corrupt-*"), [])
+
+    async def test_load_keeps_the_last_config_that_could_be_read(self):
+        config.load_config()
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"workers": [{"id": "w1"}, {"id": "w2"}]}, fh)
+        os.utime(self.path, (1, 1))
+        with self._unreadable():
+            self.assertEqual(config.load_config()["workers"], [{"id": "w1"}])
+        self.assertEqual(config.load_config()["workers"], [{"id": "w1"}, {"id": "w2"}])
+
+    async def test_nothing_is_saved_over_a_file_that_could_not_be_read(self):
+        with self._unreadable():
+            self.assertFalse(config.config_update(lambda cfg: cfg["settings"].update(debug=True)))
+            with self.assertRaises(RuntimeError):
+                async with config.config_transaction() as cfg:
+                    cfg["settings"]["debug"] = True
+            loaded = config.load_config()
+        self.assertFalse(config.save_config(loaded))
+        self.assertEqual(self._saved_workers(), [{"id": "w1"}])
+        self.assertTrue(config.config_update(lambda cfg: cfg["settings"].update(debug=True)))
+        self.assertEqual(self._saved_workers(), [{"id": "w1"}])
+
+
 class GetWorkerTimeoutSecondsTests(unittest.TestCase):
     def test_returns_configured_value(self):
         cfg = config.get_default_config()

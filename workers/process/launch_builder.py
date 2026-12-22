@@ -14,6 +14,10 @@ class LaunchCommandBuilder:
             return
         cmd.extend([flag, str(value)])
 
+    def _extend_path_arg(self, cmd, flag, value):
+        # Relative paths belong to the master's cwd; the worker runs in comfy_root.
+        self._extend_arg(cmd, flag, os.path.abspath(value) if value else None)
+
     def _extend_grouped_args(self, cmd, flag, values):
         for group in values or []:
             flattened = [str(item) for item in group if item]
@@ -36,16 +40,20 @@ class LaunchCommandBuilder:
 
         inherited = []
         self._extend_arg(inherited, "--listen", getattr(args, "listen", None))
-        self._extend_arg(inherited, "--base-directory", getattr(args, "base_directory", None))
-        self._extend_arg(inherited, "--temp-directory", getattr(args, "temp_directory", None))
-        self._extend_arg(inherited, "--input-directory", getattr(args, "input_directory", None))
-        self._extend_arg(inherited, "--output-directory", getattr(args, "output_directory", None))
-        self._extend_arg(inherited, "--user-directory", getattr(args, "user_directory", None))
-        self._extend_arg(inherited, "--front-end-root", getattr(args, "front_end_root", None))
+        self._extend_path_arg(inherited, "--base-directory", getattr(args, "base_directory", None))
+        self._extend_path_arg(inherited, "--temp-directory", getattr(args, "temp_directory", None))
+        self._extend_path_arg(inherited, "--input-directory", getattr(args, "input_directory", None))
+        self._extend_path_arg(inherited, "--output-directory", getattr(args, "output_directory", None))
+        self._extend_path_arg(inherited, "--user-directory", getattr(args, "user_directory", None))
+        self._extend_path_arg(inherited, "--models-directory", getattr(args, "models_directory", None))
+        self._extend_path_arg(inherited, "--front-end-root", getattr(args, "front_end_root", None))
         self._extend_grouped_args(
             inherited,
             "--extra-model-paths-config",
-            getattr(args, "extra_model_paths_config", None),
+            [
+                [os.path.abspath(path) for path in group if path]
+                for group in getattr(args, "extra_model_paths_config", None) or []
+            ],
         )
 
         if getattr(args, "enable_manager", False):
