@@ -60,7 +60,18 @@ def _normalize(value):
     return value.replace("\\", "/") if isinstance(value, str) else value
 
 
-def missing_choices(info, choices):
+def _master_offers(class_type, name, value):
+    """True when this machine's own node lists ``value`` for that dropdown."""
+    try:
+        import nodes
+        specs = nodes.NODE_CLASS_MAPPINGS[class_type].INPUT_TYPES()
+        spec = {**specs.get("optional", {}), **specs.get("required", {})}.get(name)
+        return _normalize(value) in {_normalize(option) for option in _options(spec) or ()}
+    except Exception:
+        return False
+
+
+def missing_choices(info, choices, class_type=None):
     """Entries of ``choices`` whose value the worker does not offer for that dropdown."""
     inputs = (info or {}).get("input") if isinstance(info, dict) else None
     if not isinstance(inputs, dict):
@@ -75,8 +86,16 @@ def missing_choices(info, choices):
         # Dispatch converts path separators for the worker's platform, so a Linux
         # master's "sub/model.safetensors" is the same file as a Windows worker's
         # "sub\\model.safetensors"; compare without regard to the separator.
-        if options and _normalize(value) not in {_normalize(option) for option in options}:
-            missing.append((node_id, name, value))  # empty options: nothing to compare against
+        if options is None:
+            continue
+        if options:
+            absent = _normalize(value) not in {_normalize(option) for option in options}
+        else:
+            # Empty: either the worker has no such models at all, or a node whose
+            # list is only filled in the browser. The master's own list tells.
+            absent = _master_offers(class_type, name, value)
+        if absent:
+            missing.append((node_id, name, value))
     return missing
 
 
@@ -109,7 +128,7 @@ async def find_missing_models(worker, prompt):
     infos = await asyncio.gather(*[_object_info(worker, class_type, semaphore) for class_type in wanted])
     problems = []
     for (class_type, choices), info in zip(wanted.items(), infos):
-        for node_id, name, value in missing_choices(info, choices):
+        for node_id, name, value in missing_choices(info, choices, class_type):
             problems.append(f"{class_type} #{node_id}: '{value}' is not an available {name}")
     return problems
 

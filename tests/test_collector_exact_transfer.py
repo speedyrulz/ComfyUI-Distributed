@@ -822,6 +822,27 @@ def test_worker_speed_is_measured_from_arrival_not_from_when_the_collector_reads
     worker_speed.clear()
 
 
+@pytest.mark.parametrize("age, measured", [(4.0, True), (0.0, False)])  # 0 s: the images were cached
+def test_master_speed_is_measured_until_its_images_reach_the_collector(transport, monkeypatch, age, measured):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+    worker_runs.get_tracker().register([JOB_ID], [({"id": WORKER_ID}, "p1")])
+    worker_runs.get_tracker()._started[JOB_ID] = time.monotonic() - age
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.rand(2, 4, 4, 3), fmt="legacy_png")
+            await ctx.node._collect_on_master(
+                torch.zeros(8, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+    rate = worker_speed.rate("master")
+    worker_speed.clear()
+    assert (rate is not None and 1.0 < rate <= 2.0) if measured else rate is None
+
+
 def test_unknown_dispatch_time_records_no_speed(transport, monkeypatch):
     import importlib
     worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")

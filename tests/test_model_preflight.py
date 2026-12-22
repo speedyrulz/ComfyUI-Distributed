@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = "dist_model_preflight_testpkg"
@@ -120,6 +121,20 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         self.serve(w2={"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [[]]}}}})
         usable, skipped = await self.run_preflight()
         self.assertEqual(([w["id"] for w in usable], skipped), (["w1", "w2"], {}))
+
+    async def test_a_worker_without_any_checkpoint_is_skipped(self):
+        class Loader:
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"ckpt_name": (["flux.safetensors"],)}}
+
+        master = types.ModuleType("nodes")
+        master.NODE_CLASS_MAPPINGS = {"CheckpointLoaderSimple": Loader}  # the master has the model
+        self.serve(w1={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors")},
+                   w2={"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [[]]}}}})
+        with mock.patch.dict(sys.modules, {"nodes": master}):
+            usable, skipped = await self.run_preflight()
+        self.assertEqual(([w["id"] for w in usable], list(skipped)), (["w1"], ["w2"]))
 
     async def test_media_inputs_links_and_numbers_are_not_checked(self):
         session = self.serve(w1={"LoadImage": {"input": {"required": {"image": [["a.png"]]}}},

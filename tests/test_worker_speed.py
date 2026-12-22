@@ -37,6 +37,11 @@ class SpeedTests(unittest.TestCase):
         self.assertEqual(speed, {"fast": 8, "slow": 2})
         self.assertEqual(ws.split(10, ["fast", "slow"], "even"), {"fast": 5, "slow": 5})
 
+    def test_a_faster_master_gets_more_than_its_only_worker(self):
+        ws.record("master", 4, 10)
+        ws.record("w1", 4, 20)
+        self.assertEqual(ws.split(9, ["master", "w1"], "speed"), {"master": 6, "w1": 3})
+
     def test_master_assumed_average_and_unmeasured_workers_fall_back_to_the_average(self):
         ws.record("w1", 4, 10)
         ws.record("w2", 2, 10)
