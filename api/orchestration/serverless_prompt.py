@@ -17,11 +17,13 @@ _SUPPORTED_DISTRIBUTED = {
     "DistributedSeed",
     "DistributedValue",
     "DistributedModelName",
+    "DistributedBatchSize",
 }
 _REMOVED_SCALAR_NODES = {
     "DistributedSeed",
     "DistributedValue",
     "DistributedModelName",
+    "DistributedBatchSize",
 }
 _PRIMITIVE_NODES = {
     "PrimitiveBoolean": False,
@@ -38,8 +40,10 @@ _REMOVED_NODE_OUTPUTS = {
     "DistributedSeed": {0},
     "DistributedValue": {0},
     "DistributedModelName": {0},
+    "DistributedBatchSize": {0},
 }
 _SEED_DEFAULT = 1125899906842
+_BATCH_SIZE_DEFAULT = 4
 
 
 def _is_link(value):
@@ -88,7 +92,11 @@ def _worker_index(worker_id):
 
 def _coerce(value, value_type):
     if value_type == "INT":
-        return int(float(value))
+        # Exact first, like the DistributedValue node: float() corrupts large seeds.
+        try:
+            return int(str(value).strip())
+        except ValueError:
+            return int(float(value))
     if value_type == "FLOAT":
         return float(value)
     return value
@@ -297,11 +305,18 @@ def _make_scalar_resolver(source_nodes):
                 worker_index = _worker_index(worker_id)
                 if worker_index is not None:
                     raw_value = values.get(str(worker_index + 1), "")
-                    if raw_value:
+                    if raw_value is not None and raw_value != "":
                         try:
                             result = _coerce(raw_value, value_type)
-                        except (ValueError, IndexError):
+                        except (TypeError, ValueError):
                             result = fallback
+        elif class_type == "DistributedBatchSize":
+            share = resolve_hidden(node_id, "participant_share", 0)
+            if not isinstance(share, int) or share <= 0:
+                share = int(resolve_literal_or_primitive(
+                    inputs.get("total", _BATCH_SIZE_DEFAULT), f"total on {node_id!r}"
+                ))
+            result = share
         elif class_type == "DistributedModelName":
             text = resolve_literal_or_primitive(
                 inputs.get("text", ""), f"DistributedModelName text on {node_id!r}"

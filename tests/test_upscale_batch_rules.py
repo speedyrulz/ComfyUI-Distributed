@@ -24,6 +24,12 @@ class VideoBatchRuleTests(unittest.TestCase):
             with self.subTest(batch=batch), self.assertRaisesRegex(ValueError, "4n\\+1"):
                 rules.check_video_batch_size(vae, batch)
 
+    def test_image_vae_with_3d_latents_takes_any_batch(self):
+        # ComfyUI sets not_video on image VAEs with 3D latents and encodes each image separately.
+        vae = types.SimpleNamespace(latent_dim=3, not_video=True, downscale_index_formula=(4, 16, 16))
+        for batch in (1, 2, 3, 4, 6):
+            rules.check_video_batch_size(vae, batch)
+
     def test_other_temporal_factors_are_respected(self):
         vae = types.SimpleNamespace(latent_dim=3, downscale_index_formula=(8, 32, 32))
         rules.check_video_batch_size(vae, 9)

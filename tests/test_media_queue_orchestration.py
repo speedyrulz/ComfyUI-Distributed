@@ -550,3 +550,40 @@ raise SystemExit(pytest.main([sys.argv[2], '-q', '-p', 'no:cacheprovider', '-k',
     assert path.read_bytes() == original_bytes
     assert prompt == original
     assert h.validator.validate_prepared_job(job) is True
+
+
+@pytest.mark.parametrize("profile", [PROFILE, "legacy-image-v1"])
+def test_distributed_batch_size_is_split_over_the_pool_jobs(harness, media_paths, profile):
+    harness.pool["media_profile"] = profile
+    prompt = collector_prompt()
+    prompt["total"] = node("DistributedBatchSize", total=8, weighting="even")
+    prompt["source"]["inputs"]["batch_size"] = ["total", 0]
+    run(harness, prompt)
+    jobs = harness.manager.start.call_args.args[2]
+    assert [job["workflow"]["source"]["inputs"]["batch_size"] for job in jobs] == [4, 4]
+
+
+@pytest.mark.parametrize("with_load_image", [True, False])
+def test_packed_image_used_by_another_loader_is_staged_for_it_too(harness, media_paths, with_load_image):
+    Image.new("RGBA", (4, 4)).save(media_paths / "p.png")
+    prompt = collector_prompt()
+    prompt["mask"] = node("LoadImageMask", image="p.png", channel="alpha")
+    prompt["mix"] = node("InpaintLike", mask=["mask", 0])
+    if with_load_image:
+        prompt["image"] = node("LoadImage", image="p.png")
+        prompt["mix"]["inputs"]["pixels"] = ["image", 0]
+    prompt["collector"]["inputs"]["images"] = ["mix", 0]
+    run(harness, prompt)
+    job = harness.manager.start.call_args.args[2][0]
+    _, _, legacy, _ = harness.handler._validate_request({key: job[key] for key in ("workflow", "images", "media")})
+    expected = {("mask", "image")} | ({("image", "image")} if with_load_image else set())
+    assert set(legacy[0][2]) == expected
+
+
+def test_custom_node_input_names_are_not_limited_to_media_identifiers(harness, media_paths):
+    prompt = collector_prompt()
+    prompt["lora"] = node("Power Lora Loader", **{"\u2795 Add Lora": "", "my input": 1, "model": ["source", 0]})
+    prompt["collector"]["inputs"]["images"] = ["lora", 0]
+    run(harness, prompt)
+    job = harness.manager.start.call_args.args[2][0]
+    assert job["workflow"]["lora"]["inputs"] == prompt["lora"]["inputs"]

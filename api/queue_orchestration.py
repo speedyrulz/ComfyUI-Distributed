@@ -590,9 +590,10 @@ async def orchestrate_distributed_execution(
         # A worker missing a model this workflow names would reject its prompt
         # after the others were already dispatched; find out first.
         model_policy = resolve_policy(config.get("settings"))
-        if model_policy != "off":
+        check_job_ids = generate_job_id_map(prompt_index, "model-preflight")
+        # Without a distributed node the prompt only runs on the master.
+        if model_policy != "off" and check_job_ids:
             check_workers = [worker["id"] for worker in active_workers]
-            check_job_ids = generate_job_id_map(prompt_index, "model-preflight")
 
             def build_preflight_prompt(worker):
                 return apply_participant_overrides(

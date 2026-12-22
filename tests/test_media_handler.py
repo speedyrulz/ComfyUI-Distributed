@@ -340,6 +340,53 @@ def test_legacy_images_are_owned_and_rewritten_without_overwriting_user_files(tm
     run(check())
 
 
+def test_packed_image_is_rewritten_for_every_loader_that_names_it(tmp_path):
+    async def check():
+        data = request(incoming=False)
+        workflow = data["workflow"]
+        workflow["source:1"]["inputs"].update(a=["load", 0], b=["mask", 0], c=["other", 0])
+        workflow["load"] = {"class_type": "LoadImage", "inputs": {"image": "same.png"}}
+        workflow["mask"] = {"class_type": "LoadImageMask", "inputs": {"image": "same.png", "channel": "alpha"}}
+        workflow["other"] = {"class_type": "CustomLoader", "inputs": {"file": "same.png", "label": "same.png"}}
+        data["images"] = [{"name": "same.png", "image": base64.b64encode(b"new image").decode()}]
+        comfy = Comfy(tmp_path, data)
+        async with serve(comfy) as url:
+            await handler.execute_media_request(data, comfy_url=url, input_dir=tmp_path)
+        sent = comfy.submitted[0]["prompt"]
+        filename = sent["load"]["inputs"]["image"]
+        assert filename.startswith("distributed-media-v1/")
+        assert sent["mask"]["inputs"] == {"image": filename, "channel": "alpha"}
+        assert sent["other"]["inputs"] == {"file": filename, "label": "same.png"}
+    run(check())
+
+
+def test_input_names_with_spaces_and_symbols_are_accepted_but_empty_ones_are_not():
+    data = request()
+    data["workflow"]["source:1"]["inputs"]["\u2795 Add Lora"] = ""
+    handler._validate_request(data)
+    data["workflow"]["source:1"]["inputs"][""] = 1
+    with pytest.raises(ValueError):
+        handler._validate_request(data)
+
+
+def test_media_can_target_an_input_name_with_spaces(tmp_path):
+    async def check():
+        data = request()
+        ref = {**data["media"]["inputs"][0], "input_name": "input \u2795"}
+        data["media"]["inputs"].append(ref)
+        data["workflow"][ref["node_id"]]["inputs"]["input \u2795"] = None
+        comfy = Comfy(tmp_path, data)
+        async with serve(comfy) as url:
+            await handler.execute_media_request(data, comfy_url=url, input_dir=tmp_path)
+        sent = comfy.submitted[0]["prompt"]
+        source = sent[ref["node_id"]]["inputs"]["input \u2795"][0]
+        assert sent[source]["class_type"] == "MediaImportV1"
+        ref["input_name"] = ["not text"]
+        with pytest.raises(ValueError):
+            handler._validate_request(data)
+    run(check())
+
+
 def test_url_input_uses_bounded_injected_downloader(tmp_path):
     async def check():
         data = request()

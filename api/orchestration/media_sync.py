@@ -23,6 +23,8 @@ MEDIA_FILE_RE = re.compile(
     r"\.(png|jpg|jpeg|webp|gif|bmp|mp4|avi|mov|mkv|webm|wav|mp3|flac|m4a|aac|ogg|opus|aiff|aif|wma)(\s*\[\w+\])?$",
     re.IGNORECASE,
 )
+# One embedding name inside prompt text; a backslash before a parenthesis is an escape.
+EMBEDDING_NAME_RE = re.compile(r"embedding:(?:[^\s,()\\]|\\(?![()]))+", re.IGNORECASE)
 
 
 def _normalize_media_reference(value):
@@ -49,6 +51,14 @@ def convert_paths_for_platform(obj, target_separator):
         if isinstance(value, str):
             if ("/" in value or "\\" in value) and LIKELY_FILENAME_RE.search(value):
                 trimmed = value.strip()
+                # Prompt text can end in an embedding file name. Only the embedding
+                # names in it are paths; other slashes and escapes must stay.
+                if "embedding:" in trimmed.lower():
+                    return EMBEDDING_NAME_RE.sub(
+                        lambda match: re.sub(r"[\\/]+", lambda _: target_separator, match.group()), value)
+                if "\n" in trimmed:
+                    return value
+
                 has_drive = bool(re.match(r"^[A-Za-z]:(\\\\|/)", trimmed))
                 is_absolute = trimmed.startswith("/") or trimmed.startswith("\\\\")
                 has_protocol = bool(re.match(r"^\w+://", trimmed))
@@ -62,7 +72,10 @@ def convert_paths_for_platform(obj, target_separator):
                     return re.sub(r"[\\]+", "/", trimmed)
 
                 if target_separator == "\\":
-                    return re.sub(r"[\\/]+", r"\\", trimmed)
+                    converted = re.sub(r"[\\/]+", r"\\", trimmed)
+                    # A network share (\\host\share) needs its leading pair.
+                    is_share = bool(re.match(r"^(\\\\|//)[^\\/]", trimmed))
+                    return "\\" + converted if is_share else converted
                 return re.sub(r"[\\/]+", "/", trimmed)
             return value
         if isinstance(value, list):

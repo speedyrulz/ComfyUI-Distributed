@@ -378,6 +378,30 @@ class WorkerPidIdentityTests(unittest.TestCase):
             manager.cleanup_all()
         self.assertIn("w1", self._saved_managed())
 
+    @unittest.skipIf(sys.platform.startswith("win"), "POSIX zombies")
+    def test_an_exited_worker_nobody_reaped_is_not_running(self):
+        # After an in-place master restart (os.execv) no Popen object reaps the worker.
+        child, create_time = self._spawn()
+        entry = self._restored(child, create_time)
+        entry["start_id"] = process_module.get_process_start_id(child.pid)
+        manager = manager_module.WorkerProcessManager()
+        manager.processes["w1"] = entry
+        self.assertIn("w1", manager.get_managed_workers())
+        os.kill(child.pid, 9)
+        deadline = time.monotonic() + 10
+        while psutil.Process(child.pid).status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertNotIn("w1", manager.get_managed_workers())
+
+    def test_a_worker_never_overwrites_the_masters_saved_processes(self):
+        child, create_time = self._spawn()
+        saved = {"w2": self._entry(child.pid, create_time)}
+        self._save_managed(saved)
+        with patch.dict(os.environ, {"COMFYUI_IS_WORKER": "1"}):
+            manager = manager_module.WorkerProcessManager()
+            manager.processes.clear()  # a snapshot from before the master launched w2
+            manager.save_processes()
+        self.assertEqual(self._saved_managed(), saved)
 
 
 class CudaDeviceValidationTests(unittest.TestCase):

@@ -74,7 +74,8 @@ codecs are also unaffected.
 - `legacy_png`, `png`, `ffv1`: lossless **8-bit image pixels**, not exact float
   tensors. For typed serverless returns, image values are clipped to [0,1] and
   quantized; `legacy_png` is sent as `png`. Direct workers retain the original
-  JSON/base64 framing for `legacy_png`.
+  JSON/base64 framing for `legacy_png`, except for frames too large for one request,
+  which are sent as `png`.
 - `jpeg`, `webp`: lossy still-image compression.
 - `h264`, `h265` (**experimental**), `av1`: lossy video encoding of each IMAGE
   tensor's frame batch. This is an image-return encoding, not a native VIDEO output.
@@ -97,14 +98,19 @@ the Collector compiler explicitly supplies `png` for the normal saved default.
 
 ## Inputs and fidelity
 
-Automatic local-file transfer supports stock `LoadImage`, plus explicit stock
+Automatic local-file transfer supports stock image loaders, plus explicit stock
 `LoadAudio` (`audio` filename) and `LoadVideo` (`file` filename) adapters. Audio and
 video loaders require a literal filename, no extra controls, and output slot 0.
 Files must be under ComfyUI's input/output/temp roots. Custom file loaders are not
-supported; detected unsupported file references fail rather than silently
-becoming endpoint-local paths. Models and custom nodes are never transferred.
+supported for audio and video; detected unsupported file references fail rather
+than silently becoming endpoint-local paths. Models and custom nodes are never transferred.
 
-- `LoadImage` uses the existing bounded file/base64 image staging path.
+- `LoadImage` uses the existing bounded file/base64 image staging path. Other
+  loaders with a literal `image` or `file` input naming an image file, such as
+  `LoadImageMask`, are staged the same way.
+- After updating the master, also update `serverless_bridge` in the endpoint
+  image: an older copy only stages `LoadImage` and refuses workflows with input
+  names containing spaces or symbols.
 - `LoadAudio` is decoded on the master using native PCM semantics with bounded
   accumulation, then transferred as a waveform and sample rate. It does not
   resample; integer PCM conversion follows ComfyUI's `f32_pcm` behavior.

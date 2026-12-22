@@ -432,9 +432,7 @@ export async function launchWorker(extension, workerId) {
                 extension.log(`Error launching worker: ${reason}`, "error");
 
                 // Nothing is starting, so stop showing (and fast-polling) a launch.
-                clearTimeout(launchTimers.get(workerId));
-                launchTimers.delete(workerId);
-                extension.state.setWorkerLaunching(workerId, false);
+                clearLaunching(extension, workerId);
                 extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Not started", false);
                 extension.app?.extensionManager?.toast?.add({
                     severity: "error",
@@ -452,6 +450,12 @@ export async function launchWorker(extension, workerId) {
     } finally {
         launchesInFlight.delete(workerId);
     }
+}
+
+function clearLaunching(extension, workerId) {
+    clearTimeout(launchTimers.get(workerId));
+    launchTimers.delete(workerId);
+    extension.state.setWorkerLaunching(workerId, false);
 }
 
 export async function stopWorker(extension, workerId) {
@@ -472,6 +476,7 @@ export async function stopWorker(extension, workerId) {
         const result = await extension.api.stopWorker(workerId);
         extension.log(`Stopped worker: ${result?.message || "Worker stopped"}`, "info");
         extension.state.setWorkerManaged(workerId, null);
+        clearLaunching(extension, workerId);
 
         // Immediately update status to offline
         extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Offline");
@@ -501,6 +506,7 @@ export async function stopWorker(extension, workerId) {
         if (alreadyStopped || notManaged) {
             extension.log(`Worker ${worker.name} was not running under this UI: ${message}`, "info");
             extension.state.setWorkerManaged(workerId, null);
+            clearLaunching(extension, workerId);
             if (alreadyStopped) {
                 extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Offline");
                 extension.state.setWorkerStatus(workerId, { online: false });

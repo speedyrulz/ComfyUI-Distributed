@@ -265,6 +265,10 @@ async def dispatch_worker_prompt(
         extra_data.setdefault("extra_pnginfo", {})["workflow"] = workflow_meta
     if extra_data:
         payload["extra_data"] = extra_data
+    if client_id:
+        # Without a client ComfyUI does not announce execution errors, so the
+        # worker could not report a failed run back to the master.
+        payload["client_id"] = client_id
 
     if use_websocket:
         try:

@@ -176,7 +176,7 @@ def get_network_ips():
         addr_info = socket.getaddrinfo(hostname, None)
         for info in addr_info:
             ip = info[4][0]
-            if ip and ip not in ips and not ip.startswith('::'):  # Skip IPv6 for now
+            if ip and ip not in ips and ':' not in ip:  # Skip IPv6 for now
                 ips.append(ip)
     except (socket.gaierror, OSError):
         pass

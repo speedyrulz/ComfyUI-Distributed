@@ -89,5 +89,13 @@ class NetworkIpsTests(unittest.TestCase):
             self.assertIsInstance(worker_routes.get_network_ips(), list)
 
 
+    def test_ipv6_addresses_are_skipped(self):
+        found = [(None, None, None, "", (ip, 0)) for ip in ("2001:db8::5", "fe80::1%eth0", "203.0.113.5")]
+        with patch.object(worker_routes.socket, "getaddrinfo", return_value=found):
+            ips = worker_routes.get_network_ips()
+        self.assertIn("203.0.113.5", ips)
+        self.assertFalse([ip for ip in ips if ":" in ip], ips)
+
+
 if __name__ == "__main__":
     unittest.main()

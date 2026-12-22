@@ -201,6 +201,40 @@ class CanvasTests(unittest.TestCase):
                                                  "euler", "normal", 0.5, 32, 32, 8, 4, True, False)[0]
         self.assertEqual(result.device, torch.device("cpu"))
 
+    def test_master_and_worker_canvases_are_rgb_like_single_gpu(self):
+        static = self.h["upscale.modes.static"]
+        for channels in (4, 1):
+            image = torch.rand(1, 32, 64, channels, generator=torch.Generator().manual_seed(3))
+            seen = []
+
+            class Node(self.h["nodes.distributed_upscale"].UltimateSDUpscaleDistributed):
+                def process_tiles_batch(self, tile_batch, *_args, **_kwargs):
+                    seen.append(tile_batch.shape[-1])
+                    return torch.ones(*tile_batch.shape[:3], 3)
+
+                def _poll_job_ready(self, *_args, **_kwargs):
+                    return True
+
+                async def _request_tile_from_master(self, *_args):
+                    return (work.pop(0), 0, True) if work else (None, 0, True)
+
+                async def _send_heartbeat_to_master(self, *_args):
+                    pass
+
+                async def send_tiles_batch_to_master(self, *_args, **_kwargs):
+                    pass
+
+            node, work = Node(), [0, 1]
+            settings = (None, None, None, None, 1, 1, 1.0, "euler", "normal", 0.5, 32, 32, 8, 4, True, False)
+            tiles = node.calculate_tiles(64, 32, 32, 32)
+            expected = node.process_single_gpu(image, *settings)[0]
+            with patch.object(static, "load_config", dict):
+                actual = node._process_master_static_sync(
+                    image, *settings, f"job-{channels}", ["w1"], tiles, len(tiles))[0]
+            node._process_worker_static_sync(image, *settings, "job", "http://master", "worker-1", ["worker-1"])
+            self.assertEqual(seen, [3] * 6)
+            self.assertTrue(torch.equal(actual, expected))
+
     # -- P3: conditioning masks are resized to the canvas once ---------------------------
 
     def _count_canvas_resizes(self, fn, canvas):

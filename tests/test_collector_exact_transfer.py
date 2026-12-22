@@ -856,3 +856,127 @@ def test_unknown_dispatch_time_records_no_speed(transport, monkeypatch):
 
     asyncio.run(scenario())
     assert worker_speed.rate(WORKER_ID) is None
+
+
+def test_cached_worker_results_do_not_change_its_measured_speed(transport, monkeypatch):
+    import importlib
+    worker_runs = importlib.import_module(f"{PKG}.api.orchestration.worker_runs")
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+    worker_runs.get_tracker().register([JOB_ID], [({"id": WORKER_ID}, "p1")])
+    started = worker_runs.get_tracker().started_at(JOB_ID)
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            # 4 images 0.3 s after dispatch: ComfyUI's cache answered, not the GPU.
+            for index in range(4):
+                ctx.queue.put_nowait({"worker_id": WORKER_ID, "tensor": torch.zeros(1, 4, 4, 3), "image_index": index,
+                                      "is_last": index == 3, "received_at": started + 0.3})
+            await ctx.node._collect_on_master(
+                torch.zeros(1, 4, 4, 3), None, JOB_ID, json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+    rate = worker_speed.rate(WORKER_ID)
+    worker_speed.clear()
+    assert rate is None
+
+
+def test_audio_left_on_the_gpu_is_combined_with_worker_audio(transport):
+    class OnGpu(torch.Tensor):
+        """A meta tensor cannot be joined with a CPU one, like a CUDA tensor."""
+        def cpu(self):
+            return torch.full(self.shape, 0.5)
+
+    node = transport.collector.DistributedCollectorNode()
+    master = {"waveform": torch.empty(1, 2, 8, device="meta").as_subclass(OnGpu), "sample_rate": 44100}
+    combined = node._combine_audio(master, {"w1": _tone(44100)}, node.EMPTY_AUDIO, ["w1"])
+    assert combined["waveform"].device.type == "cpu"
+    assert combined["waveform"].shape == (1, 2, 44108)
+
+
+# --- request size limits -----------------------------------------------------
+
+LIMIT = 512 * 1024
+
+
+def test_a_thousand_small_stills_reach_the_master(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.zeros(1000, 4, 4, 3), fmt="png")
+            items = queued_items(ctx.queue)
+            assert [item["image_index"] for item in items] == list(range(1000))
+            assert [item["is_last"] for item in items] == [False] * 999 + [True]
+
+    asyncio.run(scenario())
+
+
+def test_legacy_png_sends_audio_separately_when_both_do_not_fit_one_request(transport, monkeypatch):
+    images = torch.rand(2, 274, 274, 3)                                          # ~300 KB per request
+    audio = {"waveform": torch.rand(1, 1, 56000) - 0.5, "sample_rate": 48000}    # ~300 KB
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch, request_limit=LIMIT) as ctx:
+            await send(ctx, images, audio=audio, fmt="legacy_png")
+            items = queued_items(ctx.queue)
+            assert [item["is_last"] for item in items] == [False, False, True]
+            assert items[-1]["tensor"] is None
+            assert_exact(items[-1]["audio"]["waveform"], audio["waveform"])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fmt, with_images", [("legacy_png", False), ("legacy_png", True), ("png", True)])
+@pytest.mark.parametrize("raised", [False, True])  # True: the master runs with a larger --max-upload-size
+def test_large_audio_is_judged_by_the_masters_limit(transport, monkeypatch, fmt, with_images, raised):
+    images = torch.zeros(1, 8, 8, 3) if with_images else None
+    audio = {"waveform": torch.zeros(1, 1, 150000), "sample_rate": 48000}  # 800 KB
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch, request_limit=LIMIT,
+                            client_max_size=4 * LIMIT if raised else LIMIT) as ctx:
+            if raised:
+                await send(ctx, images, audio=audio, fmt=fmt)
+                assert_exact(queued_items(ctx.queue)[-1]["audio"]["waveform"], audio["waveform"])
+            else:
+                with pytest.raises(RuntimeError, match="--max-upload-size"):
+                    await send(ctx, images, audio=audio, fmt=fmt)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("channels", [1, 3, 4])
+def test_legacy_png_frame_too_large_for_json_is_sent_as_png_with_the_same_pixels(transport, monkeypatch, channels):
+    images = torch.linspace(0, 1, 640).reshape(1, 1, 640, 1).repeat(1, 640, 1, channels)
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch, request_limit=LIMIT) as ctx:
+            await send(ctx, images, fmt="legacy_png")
+            [item] = queued_items(ctx.queue)
+            assert item["is_last"] is True
+            expected = (images * 255).to(torch.uint8).float() / 255
+            assert torch.equal(item["tensor"], expected.expand(-1, -1, -1, max(channels, 3)))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("shape", [(1, 500, 500, 3), (1, 8, 20000, 3)])  # noise png cannot shrink; too wide for multipart
+def test_large_legacy_png_frame_still_works_on_a_master_with_a_raised_limit(transport, monkeypatch, shape):
+    images = torch.rand(shape)
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch, request_limit=LIMIT, client_max_size=4 * LIMIT) as ctx:
+            await send(ctx, images, fmt="legacy_png")
+            [item] = queued_items(ctx.queue)
+            assert item["format"] == "legacy_png"
+            assert item["tensor"].shape == shape
+
+    asyncio.run(scenario())
+
+
+def test_legacy_png_frame_that_fits_nowhere_names_the_upload_limit(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch, request_limit=LIMIT) as ctx:
+            with pytest.raises(RuntimeError, match="--max-upload-size"):
+                await send(ctx, torch.rand(1, 500, 500, 3), fmt="legacy_png")
+
+    asyncio.run(scenario())

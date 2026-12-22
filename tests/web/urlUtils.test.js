@@ -87,6 +87,12 @@ describe("parseHostInput", () => {
         expect(result.host).toBe("worker.example.com");
         expect(result.port).toBe(8188);
     });
+
+    it("adds the brackets a bare IPv6 address needs in a URL", () => {
+        expect(parseHostInput("fd00::5")).toEqual({ host: "[fd00::5]", port: null });
+        expect(parseHostInput("::1")).toEqual({ host: "[::1]", port: null });
+        expect(parseHostInput("[fd00::5]:9000")).toEqual({ host: "[fd00::5]", port: 9000 });
+    });
 });
 
 
@@ -135,6 +141,25 @@ describe("buildWorkerUrl", () => {
     it("builds local worker URL using window hostname when no host set", () => {
         const worker = { id: "w1", port: 8189 };
         expect(buildWorkerUrl(worker, "/prompt")).toBe("http://127.0.0.1:8189/prompt");
+    });
+
+    it.each(["localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"])(
+        "reaches a local worker saved with host %s through the address the UI was opened on", (host) => {
+            const lan = { hostname: "192.168.1.50" };
+            expect(buildWorkerUrl({ type: "local", host, port: 8189 }, "/prompt", lan)).toBe("http://192.168.1.50:8189/prompt");
+            // Workers added on the first launch have no type until the page is reloaded.
+            expect(buildWorkerUrl({ host, port: 8189 }, "/prompt", lan)).toBe("http://192.168.1.50:8189/prompt");
+            const runpod = { hostname: "podabc.proxy.runpod.net" };
+            expect(buildWorkerUrl({ type: "local", host, port: 8189 }, "", runpod)).toBe("https://podabc-8189.proxy.runpod.net");
+        });
+
+    it("keeps localhost for a remote worker, such as one behind an SSH tunnel", () => {
+        const worker = { type: "remote", host: "localhost", port: 9000 };
+        expect(buildWorkerUrl(worker, "/prompt", { hostname: "192.168.1.50" })).toBe("http://localhost:9000/prompt");
+    });
+
+    it("builds a valid URL for an IPv6 worker", () => {
+        expect(buildWorkerUrl({ type: "remote", host: "fd00::5", port: 8188 }, "/prompt")).toBe("http://[fd00::5]:8188/prompt");
     });
 
     it("builds remote worker URL using explicit host", () => {

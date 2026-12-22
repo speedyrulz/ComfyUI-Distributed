@@ -4,7 +4,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .runpod_client import RunpodClient, RunpodError, AmbiguousSubmission
+from .runpod_client import RunpodClient, RunpodError, RunpodUnavailable, AmbiguousSubmission
 from .serverless_ledger import JobLedger
 from .serverless_state import (
     PROVIDER_STATES, PROVIDER_TERMINAL, belongs_to_pool, is_unresolved,
@@ -12,6 +12,8 @@ from .serverless_state import (
 )
 
 
+# How long status polls may keep failing before a running job is given up.
+POLL_OUTAGE_SECONDS = 60.0
 # Fixed per-worker cap on this master's outstanding Runpod jobs; equals the
 # Images per run maximum (MAX_JOBS_PER_RUN in utils/serverless_config.py), so
 # every image of a run is submitted at once. Deliberately not configurable or
@@ -271,9 +273,21 @@ class ServerlessManager:
                     # Persist immediately: all subsequent actions use this exact ID.
                     self.ledger.update(rid, job_id=job_id, status="IN_QUEUE", updated_at=time.time())
                     journaled_status = "IN_QUEUE"
+                    outage_started = None
                     while True:
                         self._check_master(run)
-                        response = await client.status(job_id)
+                        poll_started = time.monotonic()
+                        try:
+                            response = await client.status(job_id)
+                        except RunpodUnavailable:
+                            # The job itself keeps running through a short outage.
+                            if outage_started is None:
+                                outage_started = poll_started
+                            if time.monotonic() - outage_started >= POLL_OUTAGE_SECONDS:
+                                raise
+                            await asyncio.sleep(self.poll_seconds)
+                            continue
+                        outage_started = None
                         status = response.get("status")
                         if not isinstance(status, str) or status not in PROVIDER_STATES:
                             raise RunpodError("Runpod returned an unknown job state")

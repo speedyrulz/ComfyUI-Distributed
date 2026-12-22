@@ -1,3 +1,5 @@
+import os
+
 from ...utils.config import config_update, load_config
 from ...utils.logging import debug_log
 
@@ -60,6 +62,9 @@ class ProcessPersistence:
 
     def save_processes(self):
         """Save process information to config."""
+        if os.environ.get("COMFYUI_IS_WORKER"):
+            # Workers share the config file; this list belongs to the master.
+            return
         managed_processes = {}
 
         for worker_id, proc_info in list(self._manager.processes.items()):

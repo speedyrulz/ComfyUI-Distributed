@@ -52,6 +52,13 @@ def _get_binary_path(bin_dir=None):
     return os.path.join(bin_dir, binary_name)
 
 
+def _content_length(resp):
+    try:
+        return int(resp.headers["Content-Length"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _download_cloudflared():
     asset = _get_platform_binary_name()
     url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
@@ -68,6 +75,10 @@ def _download_cloudflared():
         with request.urlopen(url, timeout=30) as resp:
             with open(part_path, "wb") as f:
                 shutil.copyfileobj(resp, f)
+            # A dropped connection ends the copy early without an error.
+            expected_size = _content_length(resp)
+        if expected_size is not None and os.path.getsize(part_path) != expected_size:
+            raise RuntimeError("the download was cut off")
         if asset.endswith(".tgz"):
             _extract_cloudflared_from_tgz(part_path)
         st = os.stat(part_path)

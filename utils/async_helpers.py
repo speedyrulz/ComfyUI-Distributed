@@ -154,6 +154,10 @@ async def prepare_prompt_payload(prompt_obj, *, partial_execution_targets=None, 
         payload["partial_execution_targets"] = list(targets)
     payload = prompt_server.trigger_on_prompt(payload)
     prompt = payload["prompt"]
+    # Like ComfyUI's /prompt: swap removed nodes for their registered successors.
+    replace_manager = getattr(prompt_server, "node_replace_manager", None)
+    if replace_manager is not None:
+        replace_manager.apply_replacements(prompt)
     if targets is not None:
         # Hooks may replace the envelope or mutate its target list. The caller's
         # requested roots remain authoritative, but must still exist afterwards.

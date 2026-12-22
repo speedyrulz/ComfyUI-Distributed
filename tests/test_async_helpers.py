@@ -122,6 +122,30 @@ class RunAsyncInServerLoopTests(unittest.TestCase):
 
 
 class QueuePromptPayloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_removed_nodes_are_replaced_after_hooks_and_before_validation(self):
+        module, prompt_server = _load_async_helpers_module()
+        calls = []
+
+        def hook(payload):
+            calls.append("hook")
+            return {"prompt": {"1": {"class_type": "OldNode", "inputs": {}}}}
+
+        def replace(prompt):
+            calls.append("replace")
+            prompt["1"]["class_type"] = "NewNode"
+
+        async def validate(_prompt_id, prompt, _targets):
+            calls.append(prompt["1"]["class_type"])
+            return (True, None, ["1"], {})
+
+        prompt_server.trigger_on_prompt = hook
+        prompt_server.node_replace_manager = types.SimpleNamespace(apply_replacements=replace)
+        module.execution.validate_prompt = validate
+        await module.queue_prompt_payload({"1": {"class_type": "OldNode", "inputs": {}}})
+
+        self.assertEqual(calls, ["hook", "replace", "NewNode"])
+        self.assertEqual(prompt_server.prompt_queue.items[0][2]["1"]["class_type"], "NewNode")
+
     async def test_insert_if_is_checked_at_insertion_after_validation_yields(self):
         module, prompt_server = _load_async_helpers_module()
         validating = asyncio.Event()

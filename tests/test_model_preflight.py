@@ -136,6 +136,68 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
             usable, skipped = await self.run_preflight()
         self.assertEqual(([w["id"] for w in usable], list(skipped)), (["w1"], ["w2"]))
 
+    async def _run_with_master_class(self, node_class, **extra_modules):
+        master = types.ModuleType("nodes")
+        master.NODE_CLASS_MAPPINGS = {"SelectDevice": node_class}
+        info = {"input": {"required": {"device": [["default", "gpu:0"]]}}}
+        self.serve(w1={"SelectDevice": info}, w2={"SelectDevice": info})
+        prompt = {"1": {"class_type": "SelectDevice", "inputs": {"device": "gpu:1"}}}
+        with mock.patch.dict(sys.modules, {"nodes": master, **extra_modules}):
+            return await self.run_preflight(prompt=prompt)
+
+    async def test_inputs_the_node_validates_itself_are_not_checked(self):
+        # ComfyUI skips its own list check for these, so the worker would accept the value.
+        class Named:
+            @classmethod
+            def VALIDATE_INPUTS(cls, device):
+                return True
+
+        class AnyInput:
+            @classmethod
+            def VALIDATE_INPUTS(cls, **kwargs):
+                return True
+
+        for node_class in (Named, AnyInput):
+            with self.subTest(node_class.__name__):
+                usable, skipped = await self._run_with_master_class(node_class)
+                self.assertEqual(([w["id"] for w in usable], skipped), (["w1", "w2"], {}))
+
+    async def test_other_inputs_of_a_node_with_its_own_validation_are_still_checked(self):
+        class OtherInput:
+            @classmethod
+            def VALIDATE_INPUTS(cls, strength):
+                return True
+
+        usable, _ = await self._run_with_master_class(OtherInput)
+        self.assertEqual(usable, [])
+
+    async def test_new_style_node_counts_only_when_it_overrides_the_validator(self):
+        class Base:
+            @classmethod
+            def GET_SCHEMA(cls):
+                return None
+
+            @classmethod
+            def validate_inputs(cls, **kwargs):
+                raise NotImplementedError
+
+        class Overridden(Base):
+            @classmethod
+            def validate_inputs(cls, device):
+                return True
+
+        internal = types.ModuleType("comfy_api.internal")
+        internal.first_real_override = lambda cls, name: getattr(cls, name) if name in cls.__dict__ else None
+        fakes = {"comfy_api": types.ModuleType("comfy_api"), "comfy_api.internal": internal}
+        usable, _ = await self._run_with_master_class(Overridden, **fakes)
+        self.assertEqual([w["id"] for w in usable], ["w1", "w2"])
+
+        class Plain(Base):
+            pass
+
+        usable, _ = await self._run_with_master_class(Plain, **fakes)
+        self.assertEqual(usable, [])
+
     async def test_media_inputs_links_and_numbers_are_not_checked(self):
         session = self.serve(w1={"LoadImage": {"input": {"required": {"image": [["a.png"]]}}},
                                  "KSampler": {"input": {"required": {"seed": ["INT", {}]}}}},

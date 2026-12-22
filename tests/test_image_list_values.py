@@ -38,6 +38,15 @@ def assert_values(actual, expected):
             assert actual[key] == value
 
 
+def test_partly_empty_mask_list_is_rejected_instead_of_shared():
+    images, mask = torch.zeros(3, 2, 2, 3), torch.ones(1, 2, 2)
+    with pytest.raises(ValueError, match='mask contains an empty value'):
+        rt.normalize_image_list_inputs(images, [None, mask, None])
+    # An unconnected End mask chained into the next Start still means "no mask".
+    items = rt.normalize_image_list_inputs(images, [None, None, None])
+    assert [entry['mask'] for entry in items] == [None, None, None]
+
+
 def test_normalize_and_roundtrip_all_override_kinds_keeps_batches_whole():
     expected = values()
     result = rt.normalize_worker_result(torch.zeros(1, 2, 2, 3),

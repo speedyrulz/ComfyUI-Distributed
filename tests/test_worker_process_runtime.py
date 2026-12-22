@@ -169,7 +169,8 @@ class LaunchCommandBuilderTests(unittest.TestCase):
             self.assertTrue(database.startswith("sqlite:///" + (root / "runtime user").as_posix() + "/"))
             self.assertNotEqual(database, "sqlite:///master.db")
 
-    def test_relative_database_directories_use_worker_cwd(self):
+    def test_relative_database_directories_use_the_cwd_they_were_given_for(self):
+        # Inherited paths belong to the master's cwd, extra_args to the worker's.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "ComfyUI"
             root.mkdir()
@@ -177,8 +178,8 @@ class LaunchCommandBuilderTests(unittest.TestCase):
             launcher = Path(directory) / "launcher"
             launcher.mkdir()
             cases = [
-                (Namespace(database_url=None, user_directory="profiles"), "", root / "profiles"),
-                (Namespace(database_url=None, base_directory="data"), "", root / "data/user"),
+                (Namespace(database_url=None, user_directory="profiles"), "", launcher / "profiles"),
+                (Namespace(database_url=None, base_directory="data"), "", launcher / "data/user"),
                 (Namespace(database_url=None), "--user-directory=profiles", root / "profiles"),
                 (Namespace(database_url=None), "--base-directory data", root / "data/user"),
             ]
@@ -190,8 +191,30 @@ class LaunchCommandBuilderTests(unittest.TestCase):
                     }, runtime)
                     database = make_url(cmd[cmd.index("--database-url") + 1]).database
                     self.assertEqual(Path(database).parent, expected / "distributed/workers")
-            self.assertFalse((launcher / "profiles").exists())
-            self.assertFalse((launcher / "data").exists())
+
+    def test_inherited_relative_paths_are_resolved_in_the_masters_cwd(self):
+        directories = ["base", "temp", "input", "output", "user", "models"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "ComfyUI"
+            root.mkdir()
+            (root / "main.py").touch()
+            launcher = Path(directory) / "launcher"
+            runtime = Namespace(
+                front_end_root="web", extra_model_paths_config=[["a.yaml", "b.yaml"], ["c.yaml"]],
+                **{f"{name}_directory": f"my_{name}" for name in directories},
+            )
+            with patch.object(os, "getcwd", return_value=str(launcher)):
+                cmd = self.build_command(root, {
+                    "id": "worker-a", "port": 8190, "extra_args": "--output-directory own",
+                }, runtime)
+        for name in directories:
+            with self.subTest(name=name):
+                self.assertEqual(cmd[cmd.index(f"--{name}-directory") + 1], str(launcher / f"my_{name}"))
+        self.assertEqual(cmd[cmd.index("--front-end-root") + 1], str(launcher / "web"))
+        for name in ["a.yaml", "b.yaml", "c.yaml"]:
+            self.assertIn(str(launcher / name), cmd)
+        # The user's own arguments are passed on as written and win.
+        self.assertEqual(launch_builder_module.LaunchCommandBuilder._arg_value(cmd, "--output-directory"), "own")
 
     def test_database_url_round_trips_special_characters_without_collisions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -320,13 +343,13 @@ class LaunchCommandBuilderTests(unittest.TestCase):
         self.assertIn("--listen", cmd)
         self.assertIn("127.0.0.1", cmd)
         self.assertIn("--base-directory", cmd)
-        self.assertIn("C:/Users/test/ComfyUI", cmd)
+        self.assertIn(os.path.abspath("C:/Users/test/ComfyUI"), cmd)
         self.assertIn("--input-directory", cmd)
         self.assertIn("--output-directory", cmd)
         self.assertIn("--user-directory", cmd)
         self.assertIn("--front-end-root", cmd)
         self.assertIn("--extra-model-paths-config", cmd)
-        self.assertIn("C:/Users/test/AppData/Roaming/ComfyUI/extra_models_config.yaml", cmd)
+        self.assertIn(os.path.abspath("C:/Users/test/AppData/Roaming/ComfyUI/extra_models_config.yaml"), cmd)
         self.assertIn("--enable-manager", cmd)
         self.assertIn("--windows-standalone-build", cmd)
         self.assertIn("--log-stdout", cmd)

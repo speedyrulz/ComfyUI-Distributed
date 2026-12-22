@@ -85,6 +85,32 @@ def _split_host_and_port(host):
     return host, None
 
 
+def _bracket_ipv6(host):
+    """Add the brackets a bare IPv6 address needs in a URL."""
+    if host.count(":") >= 2 and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _server_host(prompt_server_instance):
+    """Host for reaching a server on this machine that uses this ComfyUI's --listen address."""
+    address = getattr(prompt_server_instance, "address", None) or "127.0.0.1"
+    if address in ("0.0.0.0", "::", "[::]"):
+        # A wildcard listen address is not something a client can connect to.
+        return "127.0.0.1"
+    return _bracket_ipv6(address)
+
+
+def _inherits_listen_address(worker, host):
+    """True for a local worker saved as localhost that listens only where the master does."""
+    return (
+        host in ("localhost", "127.0.0.1")
+        and worker.get("type") in (None, "", "local")
+        and "--listen" not in (worker.get("extra_args") or "")
+        and _server_host(server.PromptServer.instance) not in ("127.0.0.1", "localhost")
+    )
+
+
 def build_worker_url(worker, endpoint=""):
     """Construct the worker base URL with optional endpoint."""
     if worker.get("type") == "serverless":
@@ -92,8 +118,8 @@ def build_worker_url(worker, endpoint=""):
     host = (worker.get("host") or "").strip()
     port = int(worker.get("port", worker.get("listen_port", 8188)) or 8188)
 
-    if not host:
-        host = getattr(server.PromptServer.instance, "address", "127.0.0.1") or "127.0.0.1"
+    if not host or _inherits_listen_address(worker, host):
+        host = _server_host(server.PromptServer.instance)
     if host in ("0.0.0.0", "::", "[::]"):
         # A wildcard listen address is not something a client can connect to.
         host = "127.0.0.1"
@@ -101,8 +127,7 @@ def build_worker_url(worker, endpoint=""):
     if host.startswith(("http://", "https://")):
         base = host.rstrip("/")
     else:
-        if host.count(":") >= 2 and not host.startswith("["):
-            host = f"[{host}]"  # Bare IPv6 literal.
+        host = _bracket_ipv6(host)
         is_cloud = worker.get("type") == "cloud" or host.endswith(".proxy.runpod.net") or port == 443
         scheme = "https" if is_cloud else "http"
         default_port = 443 if scheme == "https" else 80
@@ -177,16 +202,13 @@ def build_master_url(config=None, prompt_server_instance=None):
         if explicit_port is None and scheme == "https" and _needs_https(host):
             port = default_port_for_scheme
         port_part = "" if port == default_port_for_scheme else f":{port}"
-        return f"{scheme}://{host}{port_part}"
+        return f"{scheme}://{_bracket_ipv6(host)}{port_part}"
 
-    address = getattr(prompt_server_instance, "address", "127.0.0.1") or "127.0.0.1"
-    if address in ("0.0.0.0", "::"):
-        address = "127.0.0.1"
     port = int(runtime_port)
     scheme = "https" if port == 443 else "http"
     default_port_for_scheme = 443 if scheme == "https" else 80
     port_part = "" if port == default_port_for_scheme else f":{port}"
-    return f"{scheme}://{address}{port_part}"
+    return f"{scheme}://{_server_host(prompt_server_instance)}{port_part}"
 
 
 def build_master_callback_url(worker, config=None, prompt_server_instance=None):
@@ -194,7 +216,7 @@ def build_master_callback_url(worker, config=None, prompt_server_instance=None):
     prompt_server_instance = prompt_server_instance or server.PromptServer.instance
 
     worker_type = str((worker or {}).get("type") or "").strip().lower()
-    worker_host = normalize_host((worker or {}).get("host"))
+    worker_host = normalize_host((worker or {}).get("host")) or ""
     local_hosts = {"", "localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
 
     is_local_worker = worker_type == "local" or worker_host in local_hosts
@@ -203,6 +225,8 @@ def build_master_callback_url(worker, config=None, prompt_server_instance=None):
         scheme = "https" if port == 443 else "http"
         default_port_for_scheme = 443 if scheme == "https" else 80
         port_part = "" if port == default_port_for_scheme else f":{port}"
-        return f"{scheme}://127.0.0.1{port_part}"
+        # A remote worker on localhost is behind a tunnel, whose far end is 127.0.0.1.
+        host = "127.0.0.1" if worker_type == "remote" else _server_host(prompt_server_instance)
+        return f"{scheme}://{host}{port_part}"
 
     return build_master_url(config=config, prompt_server_instance=prompt_server_instance)

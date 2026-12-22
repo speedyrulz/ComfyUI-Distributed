@@ -111,7 +111,9 @@ def _validate_request(input_data):
             raise ValueError("Undeclared media exporter")
         dependencies[node_id] = set()
         for name, value in node["inputs"].items():
-            _scope_id(name)
+            # Custom nodes may use any input name.
+            if not isinstance(name, str) or not name:
+                raise ValueError("Invalid API workflow input name")
             if isinstance(value, list):
                 dependencies[node_id].add(_link(value, workflow))
     for binding in bindings.values():
@@ -187,8 +189,10 @@ def _validate_request(input_data):
     for ref in inputs:
         if not isinstance(ref, dict) or set(ref) != {"node_id", "input_name", "artifact_id"}:
             raise ValueError("Invalid media input reference")
-        for value in ref.values():
-            _scope_id(value)
+        for field in ("node_id", "artifact_id"):
+            _scope_id(ref[field])
+        if not isinstance(ref["input_name"], str):
+            raise ValueError("Invalid media input name")
         node_id, name, aid = ref["node_id"], ref["input_name"], ref["artifact_id"]
         if (node_id not in workflow or name not in workflow[node_id]["inputs"]
                 or aid not in indexed or (node_id, name) in destinations):
@@ -225,9 +229,10 @@ def _validate_request(input_data):
         if len(encoded) % 4 or size < 0 or size > MAX_ARTIFACT_BYTES:
             raise ValueError("Invalid legacy image base64 length")
         total += size
-        matches = [node_id for node_id, node in workflow.items()
-                   if node["class_type"] == "LoadImage" and node["inputs"].get("image") == name]
-        if not matches or any((node_id, "image") in destinations for node_id in matches):
+        # The master packs any node's literal image/file input, not only LoadImage's.
+        matches = [(node_id, key) for node_id, node in workflow.items()
+                   for key in ("image", "file") if node["inputs"].get(key) == name]
+        if not matches or any(match in destinations for match in matches):
             raise ValueError("Unused or conflicting legacy image binding")
         legacy.append((encoded, size, matches))
     if total > MAX_TOTAL_BYTES:
@@ -641,8 +646,8 @@ async def _run(execution, workflow, legacy, download, publish):
             raise ValueError("Legacy image byte length mismatch")
         execution.remaining()
         filename = execution.stage.write(payload)
-        for node_id in matches:
-            workflow[node_id]["inputs"]["image"] = filename
+        for node_id, key in matches:
+            workflow[node_id]["inputs"][key] = filename
     # Replacements can disconnect file loaders whose original endpoint-local
     # paths are unavailable. Keep exactly the post-rewrite exporter closure;
     # shared ancestors still needed by another branch must survive.

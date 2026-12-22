@@ -62,6 +62,9 @@ function getterType(node, seen = new Set()) {
     const end = endSource.node;
     const override = sourceOf(end, name);
     if (override) return sourceType(override, seen);
+    // Wired from a subgraph input: there is no source node, but the link has a type.
+    const overrideLink = getLink(end.graph, end.inputs?.find(slot => slot.name === name)?.link);
+    if (overrideLink) return overrideLink.type || "*";
     const startSource = throughReroutes(sourceOf(end, "context"));
     if (startSource?.node.comfyClass !== START || startSource.slot !== 3) return "*";
     return sourceType(sourceOf(startSource.node, `values.${name}`), seen);

@@ -355,6 +355,21 @@ describe("Runpod serverless worker panel", () => {
         expect(JSON.stringify(extension.state.updateWorker.mock.calls)).not.toContain("secret-token");
     });
 
+    it.each([["", 443], ["8443", 8443], ["70000", null]])("saves a cloud worker with port field '%s' as %s", async (field, saved) => {
+        const worker = { id: "c1", name: "Cloud", type: "cloud", host: "x.example.com", port: 443, enabled: true };
+        const extension = makeSaveExtension(worker);
+        elements.set("name-c1", { value: "Cloud" });
+        elements.set("worker-type-c1", { value: "cloud" });
+        elements.set("host-c1", { value: "x.example.com" });
+        elements.set("port-c1", { value: field });
+        await saveWorkerSettings(extension, "c1");
+        if (saved === null) {
+            expect(extension.api.updateWorker).not.toHaveBeenCalled();
+        } else {
+            expect(extension.api.updateWorker).toHaveBeenCalledWith("c1", expect.objectContaining({ port: saved }));
+        }
+    });
+
     it("labels the single parallelism setting Images per run and drops a legacy concurrency value", async () => {
         const worker = { id: "legacy", name: "Runpod", type: "serverless", provider: "runpod", enabled: false,
             api_key_configured: true, jobs_per_run: 1, concurrency: 1 };

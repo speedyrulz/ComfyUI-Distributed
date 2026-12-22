@@ -1,3 +1,5 @@
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]);
+
 export function normalizeWorkerUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== "string") {
         return "";
@@ -28,6 +30,10 @@ export function parseHostInput(value) {
 
     let cleaned = value.trim().replace(/^https?:\/\//i, "");
     cleaned = cleaned.split("/")[0];
+    // A bare IPv6 address needs brackets inside a URL.
+    if (!cleaned.startsWith("[") && cleaned.split(":").length > 2) {
+        cleaned = `[${cleaned}]`;
+    }
     try {
         const url = new URL(`http://${cleaned}`);
         const port = url.port ? parseInt(url.port, 10) : null;
@@ -41,15 +47,19 @@ export function parseHostInput(value) {
 }
 
 export function buildWorkerUrl(worker, endpoint = "", windowLocation = window.location) {
-    const parsed = parseHostInput(worker?.host || windowLocation.hostname);
-    const host = parsed.host || windowLocation.hostname;
+    const parsed = parseHostInput(worker?.host);
+    // A local worker runs next to the master, so "localhost" is only right in a
+    // browser on that PC. Use the address this page was opened on instead.
+    const isLocal = !worker?.type || worker.type === "local";
+    const savedHost = isLocal && LOOPBACK_HOSTS.has(parsed.host.toLowerCase()) ? "" : parsed.host;
+    const host = savedHost || windowLocation.hostname;
     const resolvedPort = parsed.port || worker?.port || 8188;
 
     const isCloud = worker?.type === "cloud";
     const isRunpodProxy = host.endsWith(".proxy.runpod.net");
 
     let finalHost = host;
-    if (!worker?.host && isRunpodProxy) {
+    if (!savedHost && isRunpodProxy) {
         const match = host.match(/^(.*)\.proxy\.runpod\.net$/);
         if (match) {
             finalHost = `${match[1]}-${resolvedPort}.proxy.runpod.net`;

@@ -70,6 +70,8 @@ def merge_audio_pieces(pieces):
         raise ValueError(f"Cannot combine audio with different channel layouts ({detail})")
     merged = []
     for waveform, rate, source in pieces:
+        if len(pieces) > 1:
+            waveform = waveform.cpu()  # with --gpu-only the master's own audio is still on the GPU
         if waveform.ndim >= 2 and int(waveform.shape[-2]) != target_channels:
             waveform = waveform.expand(*waveform.shape[:-2], target_channels, waveform.shape[-1])
         if int(rate) != target_rate:
@@ -95,7 +97,8 @@ def _forget_worker_runs(job_id):
     return get_tracker().forget(job_id)
 
 
-MIN_MASTER_SECONDS = 1.0
+# Next to no time means the images came from ComfyUI's cache: that says nothing about the GPU.
+MIN_MEASURED_SECONDS = 1.0
 
 
 def _record_master_speed(job_id, images, reached_at):
@@ -106,8 +109,7 @@ def _record_master_speed(job_id, images, reached_at):
     except ImportError:
         return
     started = get_tracker().started_at(job_id)
-    # Next to no time means the images came from ComfyUI's cache: that says nothing about the GPU.
-    if started is not None and reached_at - started >= MIN_MASTER_SECONDS:
+    if started is not None and reached_at - started >= MIN_MEASURED_SECONDS:
         worker_speed.record(worker_speed.MASTER, images, reached_at - started)
 
 
@@ -120,7 +122,7 @@ def _record_worker_speeds(started, done_at, worker_images):
     except ImportError:
         return
     for worker_id, finished in done_at.items():
-        if worker_id.startswith("serverless:"):
+        if worker_id.startswith("serverless:") or finished - started < MIN_MEASURED_SECONDS:
             continue
         images = sum(int(tensor.shape[0]) for tensor in (worker_images.get(worker_id) or {}).values())
         worker_speed.record(worker_id, images, finished - started)
@@ -404,10 +406,21 @@ class DistributedCollectorNode:
             # Never downgrade exact to 8-bit: an older master fails the job clearly.
             await self._send_exact_batch(image_batch, audio, multi_job_id, master_url, worker_id)
             return
+        auto_png = bool(batch_size) and fmt == transfer_codec.LEGACY_FORMAT and self._prefers_png(image_batch)
+        if auto_png:
+            log("Worker - Images are too large for legacy_png requests; sending them as png (same pixels).")
+            fmt = "png"
         if fmt != transfer_codec.LEGACY_FORMAT:
-            sent = await self._send_compressed_batch(
-                image_batch, audio, multi_job_id, master_url, worker_id, fmt, transfer_quality
-            )
+            try:
+                sent = await self._send_compressed_batch(
+                    image_batch, audio, multi_job_id, master_url, worker_id, fmt, transfer_quality
+                )
+            except transfer_codec.FrameTooLargeError:
+                if not auto_png:
+                    raise
+                # Nothing was sent yet, and the master may run with a larger --max-upload-size.
+                await self._send_legacy_batch(image_batch, audio, multi_job_id, master_url, worker_id)
+                return
             if sent:
                 return
             log(
@@ -415,6 +428,16 @@ class DistributedCollectorNode:
                 "(older ComfyUI-Distributed on the master?). Falling back to legacy_png."
             )
         await self._send_legacy_batch(image_batch, audio, multi_job_id, master_url, worker_id)
+
+    @classmethod
+    def _prefers_png(cls, image_batch):
+        """True when a legacy_png frame would exceed the request budget but png can carry the same pixels."""
+        height, width, channels = (int(value) for value in image_batch.shape[1:4])
+        return (
+            height * width * channels * 4 // 3 > TRANSFER_MAX_REQUEST_BYTES - cls.TRANSFER_ENVELOPE_RESERVE_BYTES
+            and channels in (1, 3, 4)
+            and max(height, width) <= transfer_codec.MAX_FRAME_DIMENSION
+        )
 
     @staticmethod
     def _resolve_transfer_format(transfer_format):
@@ -568,7 +591,11 @@ class DistributedCollectorNode:
         audio_separate = encoded_audio is not None and not audio_inline
         height, width = int(image_batch.shape[1]), int(image_batch.shape[2])
         if audio_separate and audio_bytes > media_limit:
-            raise transfer_codec.FrameTooLargeError("exact completion audio exceeds the request limit")
+            raise transfer_codec.FrameTooLargeError(
+                f"exact completion audio is {audio_bytes} bytes, above the {media_limit}-byte request limit. "
+                "Raise the master's --max-upload-size together with "
+                "COMFYUI_DISTRIBUTED_TRANSFER_MAX_REQUEST_BYTES."
+            )
         cpu_batch = ensure_contiguous(image_batch.detach().cpu())
 
         started = time.time()
@@ -639,6 +666,13 @@ class DistributedCollectorNode:
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=timeout_seconds),
             ) as response:
+                # The worker cannot know the master's limit, so explain it only once the master refused.
+                size = len(payload.get("image") or "") + len((payload.get("audio") or {}).get("data") or "")
+                if size > TRANSFER_MAX_REQUEST_BYTES and response.status in (400, 413):
+                    raise RuntimeError(
+                        f"Master rejected a {size / 1e6:.0f} MB request with HTTP {response.status}: "
+                        f"{(await response.text())[:300]}. Raise --max-upload-size (in MB) on the master."
+                    )
                 response.raise_for_status()
         except Exception as e:
             media_type = "image/audio" if "image" in payload else "audio-only"
@@ -679,9 +713,23 @@ class DistributedCollectorNode:
                 "image": f"data:image/png;base64,{encoded_image}",
                 "is_last": bool(batch_idx == batch_size - 1),
             }
+            audio_separate = False
             if payload["is_last"] and encoded_audio is not None:
-                payload["audio"] = encoded_audio
+                request_bytes = len(encoded_image) + len(json.dumps(encoded_audio))
+                audio_separate = request_bytes > TRANSFER_MAX_REQUEST_BYTES - self.TRANSFER_ENVELOPE_RESERVE_BYTES
+                if audio_separate:
+                    payload["is_last"] = False
+                else:
+                    payload["audio"] = encoded_audio
             await self._post_json_completion(session, url, payload)
+            if audio_separate:
+                await self._post_json_completion(session, url, {
+                    "job_id": str(multi_job_id),
+                    "worker_id": str(worker_id),
+                    "batch_idx": 0,
+                    "audio": encoded_audio,
+                    "is_last": True,
+                })
 
     def _combine_audio(self, master_audio, worker_audio, empty_audio, worker_order=None):
         """Combine audio from master and workers into a single audio output.

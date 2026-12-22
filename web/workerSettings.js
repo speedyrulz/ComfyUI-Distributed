@@ -230,6 +230,11 @@ export async function saveWorkerSettings(extension, workerId) {
         port = parsedHost.port;
     }
 
+    // A cloud worker is reached over HTTPS, so an empty port means 443.
+    if (isCloud && !Number.isFinite(port)) {
+        port = 443;
+    }
+
     // Validate
     if (!name.trim()) {
         extension.app.extensionManager.toast.add({
@@ -251,7 +256,7 @@ export async function saveWorkerSettings(extension, workerId) {
         return;
     }
 
-    if (!isCloud && (isNaN(port) || port < 1 || port > 65535)) {
+    if (isNaN(port) || port < 1 || port > 65535) {
         extension.app.extensionManager.toast.add({
             severity: "error",
             summary: "Check the settings",

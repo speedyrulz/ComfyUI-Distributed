@@ -123,7 +123,7 @@ fields shown above. `media.outputs` declares one exporter per connected socket;
 its binding must match that node's `binding_json` and request ID exactly. Socket
 names/types are `images/IMAGE`, `audio/AUDIO`, `masks/MASK`, `texts/STRING`, and
 `video/VIDEO`. Use unique request IDs. Identifiers are 1–200 characters from
-`[A-Za-z0-9_.:/-]`; request scopes additionally reject empty, `.` or `..` slash
+`[A-Za-z0-9_.:/-]` (node input names may be any nonempty text); request scopes additionally reject empty, `.` or `..` slash
 components. The executor validates the graph and submits **once**, with exactly
 the declared exporter IDs as `partial_execution_targets`. Unrelated graph roots,
 cycles, undeclared exporters, or caller-supplied `MediaImportV1` nodes fail.
@@ -143,8 +143,9 @@ It replaces an existing consumer input with a generated import link; every
 artifact must be used, and destinations cannot repeat. The executor verifies
 bytes/checksums, stages owned files, inserts imports, then prunes disconnected
 loader ancestors. Optional legacy `images` entries are `{ "name": "input.png",
-"image": "<base64>" }`, must match stock `LoadImage` references, and are rewritten
-to owned staging paths. They are not an arbitrary filename-upload interface.
+"image": "<base64>" }`, must match the `image` or `file` input of at least one node
+(such as `LoadImage` or `LoadImageMask`), and are rewritten to owned staging paths
+in every node that names them. They are not an arbitrary filename-upload interface.
 
 The returned `media` object has exactly `version`, `profile`, `request_id`,
 `bindings`, `artifacts`, and `items`:

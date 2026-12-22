@@ -119,6 +119,21 @@ function resolveGraphLink(graph, linkId) {
     return link;
 }
 
+/** The link and node an output leads to, looking through Reroute nodes. */
+function resolveTarget(graph, linkId) {
+    const seen = new Set();
+    let link = null;
+    let targetNode = null;
+    while (graph && linkId != null && !seen.has(linkId)) {
+        seen.add(linkId);
+        link = resolveGraphLink(graph, linkId);
+        targetNode = link ? graph.getNodeById(link.target_id) : null;
+        if (targetNode?.type !== "Reroute") return { link, targetNode };
+        linkId = targetNode.outputs?.[0]?.links?.[0];
+    }
+    return { link: null, targetNode: null };
+}
+
 function detectTargetType(node) {
     const out = node.outputs?.[0];
     const linkIds = out?.links || [];
@@ -126,26 +141,20 @@ function detectTargetType(node) {
         return { connected: false, type: "STRING", options: null };
     }
 
-    const graph = node.graph || app.graph;
-    if (!graph) {
-        return { connected: false, type: "STRING", options: null };
+    const { link, targetNode } = resolveTarget(node.graph || app.graph, linkIds[0]);
+    const targetInput = targetNode?.inputs?.[link.target_slot];
+    if (!targetInput?.name) {
+        // Linked, but the target cannot be read here (a subgraph output, or a
+        // Reroute that leads nowhere): keep the type that was saved last.
+        const store = readWorkerStore(node);
+        return { connected: true, type: store._type || "STRING", options: normalizeComboOptions(store._options) };
     }
 
-    const link = resolveGraphLink(graph, linkIds[0]);
-    if (!link) {
-        return { connected: false, type: "STRING", options: null };
-    }
+    return { ...detectInputType(targetNode, targetInput), target: `${targetNode.id}:${link.target_slot}` };
+}
 
-    const targetNode = graph.getNodeById(link.target_id);
-    if (!targetNode) {
-        return { connected: false, type: "STRING", options: null };
-    }
-
-    const targetInputName = targetNode.inputs?.[link.target_slot]?.name;
-    if (!targetInputName) {
-        return { connected: false, type: "STRING", options: null };
-    }
-
+function detectInputType(targetNode, targetInput) {
+    const targetInputName = targetInput.name;
     const targetWidget = targetNode.widgets?.find((w) => w.name === targetInputName);
     if (targetWidget) {
         if (targetWidget.type === "combo") {
@@ -155,7 +164,9 @@ function detectTargetType(node) {
         if (targetWidget.type === "number") {
             const step = targetWidget.options?.step;
             const precision = targetWidget.options?.precision;
-            const isInt = Number.isInteger(step) && (precision === 0 || precision == null);
+            // A FLOAT input with step 1 looks like an INT by its widget options.
+            const isInt = targetInput.type !== "FLOAT"
+                && Number.isInteger(step) && (precision === 0 || precision == null);
             return { connected: true, type: isInt ? "INT" : "FLOAT", options: null };
         }
     }
@@ -251,7 +262,7 @@ function updateWorkerStoreTypeMetadata(node, inputType, comboOptions) {
     writeWorkerStore(node, store);
 }
 
-function createDynamicDefaultWidget(node, inputType, comboOptions) {
+function createDynamicDefaultWidget(node, inputType, comboOptions, targetChanged) {
     removeDynamicDefaultWidget(node);
     const initial = getDefaultInitialValue(node, inputType, comboOptions);
     let widget;
@@ -303,19 +314,25 @@ function createDynamicDefaultWidget(node, inputType, comboOptions) {
     }
 
     widget.label = "default_value";
+    // ComfyUI gives a new widget the value of a removed one with the same name.
+    widget.value = initial;
+    // Send the value that is shown, but never replace a saved one, unless the
+    // output was moved to another input: the old value may not fit there.
+    const saved = getRawDefaultWidget(node)?.value;
+    if (targetChanged || saved == null || saved === "") {
+        setRawDefaultValue(node, initial);
+    }
 }
 
-function getWorkerInitialValue(store, key, workerId, inputType, comboOptions) {
+function getWorkerInitialValue(node, store, key, workerId, inputType, comboOptions) {
     const byWorkerId = store?._by_worker_id;
     const saved = (byWorkerId && workerId && byWorkerId[workerId] != null)
         ? byWorkerId[workerId]
         : store[key];
     if (saved == null) {
-        if (inputType === "INT" || inputType === "FLOAT") return 0;
-        if (inputType === "COMBO" && Array.isArray(comboOptions) && comboOptions.length) {
-            return comboOptions[0];
-        }
-        return "";
+        // A worker without its own value uses the default. For text, empty means that.
+        const isText = inputType === "STRING" || (inputType === "COMBO" && !comboOptions?.length);
+        return isText ? "" : getDefaultInitialValue(node, inputType, comboOptions);
     }
 
     if (inputType === "INT") return Math.trunc(normalizeNumber(saved, 0));
@@ -336,7 +353,7 @@ function createWorkerWidgets(node, workers, inputType, comboOptions) {
         const worker = workers[i];
         const label = worker.name || worker.id || `Worker ${key}`;
         const widgetName = `${DYNAMIC_WORKER_WIDGET_PREFIX}${key}`;
-        const initial = getWorkerInitialValue(store, key, worker.id, inputType, comboOptions);
+        const initial = getWorkerInitialValue(node, store, key, worker.id, inputType, comboOptions);
         let widget;
 
         if (inputType === "COMBO" && Array.isArray(comboOptions) && comboOptions.length) {
@@ -386,6 +403,7 @@ function createWorkerWidgets(node, workers, inputType, comboOptions) {
         }
 
         widget.label = label;
+        widget.value = initial;
         widget._dvWorkerId = worker.id;
     }
 
@@ -407,7 +425,11 @@ function rebuildWidgets(node) {
         writeWorkerStore(node, { _type: "STRING" });
     }
 
-    createDynamicDefaultWidget(node, inputType, comboOptions);
+    const target = detected.target ?? null;
+    const targetChanged = Boolean(node._dvTarget && target && node._dvTarget !== target);
+    node._dvTarget = target;
+
+    createDynamicDefaultWidget(node, inputType, comboOptions, targetChanged);
     if (workers.length > 0) {
         createWorkerWidgets(node, workers, inputType, comboOptions);
     } else {
@@ -473,6 +495,7 @@ app.registerExtension({
 
             const originalConfigure = node.configure;
             node.configure = function (data) {
+                this._dvTarget = null;
                 const result = originalConfigure ? originalConfigure.call(this, data) : undefined;
                 setTimeout(() => rebuildWidgets(this), 20);
                 return result;

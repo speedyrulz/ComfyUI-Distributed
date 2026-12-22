@@ -133,7 +133,8 @@ async def prepare_serverless_item(prompt, region, item, worker, *, request_id, j
         if not isinstance(node, dict) or not isinstance(node.get("inputs", {}), dict):
             raise ValueError("Invalid image-list prompt node")
         for name, value in node.get("inputs", {}).items():
-            _identity(name)
+            if not isinstance(name, str) or not name:
+                raise ValueError("Invalid image-list prompt input name")
             _link(value, prompt)
     start, end = region["start_id"], region["end_id"]
     _identity(start)

@@ -59,6 +59,9 @@ _LOCK = threading.RLock()
 _MASTER_JOBS: dict[str, "ImageListJob"] = {}
 _WORKER_ITEMS: dict[str, tuple[float, dict[str, Any]]] = {}
 _WORKER_ITEM_TTL_SECONDS = 3600.0
+# Receipts hold no tensors and must outlive the region's render, however long.
+# The master deletes them; this only clears what a crashed master left behind.
+_WORKER_RECEIPT_TTL_SECONDS = 7 * 24 * 3600.0
 
 
 class ImageListCancelledError(RuntimeError):
@@ -248,6 +251,9 @@ def normalize_image_list_inputs(images: Any, mask: Any = None, values: Any = Non
     if len(frames) > MAX_ITEMS:
         raise ValueError(f"Image list contains {len(frames)} items; maximum is {MAX_ITEMS}")
     count = len(frames)
+    if (isinstance(mask, (list, tuple)) and any(entry is None for entry in mask)
+            and not all(entry is None for entry in mask)):
+        raise ValueError("mask contains an empty value")
     mask_frames = _image_frames(mask, "mask", mask=True)
     masks = _align(mask_frames, count, "mask") if mask_frames else [None] * count
     aligned = _normalize_values(values, count)
@@ -580,9 +586,10 @@ def consume_worker_item(token: str, *, item_identity: str | None = None,
             raise RuntimeError("Image-list item is expired")
         # Start misses release staged tensors, but retain a tiny per-token
         # receipt until End. This is NOT a completed-result/content cache.
-        # Keeping the original deadline prevents cache hits bypassing TTL.
+        # The staging deadline no longer applies: a render may take over an hour.
         with _LOCK:
-            _WORKER_ITEMS[token] = (expires, {"item_identity": item_identity, "index": item["index"]})
+            _WORKER_ITEMS[token] = (time.monotonic() + _WORKER_RECEIPT_TTL_SECONDS,
+                                    {"item_identity": item_identity, "index": item["index"]})
     return item
 
 

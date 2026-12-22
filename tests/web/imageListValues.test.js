@@ -132,6 +132,21 @@ describe("Image List End context values", () => {
         expect(h.get.outputs[0].type).toBe("INT");
     });
 
+    it("keeps the consumer of an override that comes from a subgraph input", () => {
+        const h = setup();
+        h.connect(h.node("Source", [], [["value", "IMAGE"]]), 0, h.start, "values.value_1");
+        const id = h.connect(h.node("Source", [], [["value", "MASK"]]), 0, h.end, "value_1");
+        h.flush();
+        const consumer = h.node("MaskConsumer", ["mask"], []);
+        consumer.inputs[0].type = "MASK";
+        h.connect(h.get, 0, consumer, "mask");
+        h.graph.links.get(id).origin_id = -10;    // a subgraph's input is not a node
+        h.end.onConnectionsChange();
+        h.flush();
+        expect(h.get.outputs[0].type).toBe("MASK");
+        expect(consumer.inputs[0].link).not.toBe(null);
+    });
+
     it("updates a selected field and disconnects incompatible consumers", () => {
         const h = setup();
         h.connect(h.node("Source", [], [["value", "STRING"]]), 0, h.start, "values.value_1");
