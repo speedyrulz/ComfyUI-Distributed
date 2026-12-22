@@ -34,8 +34,7 @@ def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, late
             try:
                 tile_patches[id(patch)] = ModelPatchCropper(patch).crop(crop_regions, canvas_size, latent_crop)
             except Exception as exc:
-                log(f"Ultimate SD Upscale: could not crop {type(patch).__name__} to the tile, "
-                    f"so this tile uses the whole control image: {exc}")
+                _report_uncropped(patch, exc)
     if tile_patches:
         # New dicts and lists, so nothing the original model shares is modified.
         patched_model.model_options = {
@@ -49,7 +48,83 @@ def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, late
             },
         }
         debug_log(f"crop_model_cond: cropped {len(tile_patches)} model patch(es) for region {crop_regions}")
+    _crop_fun_controls(patched_model, crop_regions, canvas_size)
     yield patched_model
+
+
+def _report_uncropped(patch, reason):
+    log(f"Ultimate SD Upscale: could not crop {type(patch).__name__} to the tile, "
+        f"so this tile uses the whole control image: {reason}")
+
+
+def _is_fun_block(patch):
+    return type(patch).__name__ == "QwenImage21FunControlBlockPatch"
+
+
+def _crop_fun_controls(patched_model, crop_regions, canvas_size):
+    """Give the tile's model its own cropped Qwen-Image 2.1 Fun controls.
+
+    ComfyUI hooks this control in twice: a model wrapper that is a method of the
+    control, and block replacements that point to the control and call any earlier
+    replacement. Both must use the same copy, or the control is switched off.
+    """
+    controls = {}
+    for by_key in (getattr(patched_model, "wrappers", None) or {}).values():
+        for wrappers in by_key.values():
+            for wrapper in wrappers:
+                control = getattr(wrapper, "__self__", None)
+                if type(control).__name__ == "QwenImage21FunControlPatch":
+                    controls[id(control)] = control
+    if not controls:
+        return
+
+    transformer_options = patched_model.model_options["transformer_options"]
+    replacements = transformer_options.get("patches_replace", {})
+    hooked_blocks = {key: set() for key in controls}
+    for blocks in replacements.values():
+        for block in blocks.values():
+            while _is_fun_block(block):
+                hooked_blocks.setdefault(id(block.control_patch), set()).add(block.block_index)
+                block = block.previous
+
+    tile_controls = {}
+    for key, control in controls.items():
+        try:
+            if hooked_blocks[key] != set(control.injection_layers):
+                raise ValueError("another node wraps or replaces its block patches")
+            tile_controls[key] = ModelPatchCropper(control).crop(crop_regions, canvas_size)
+        except Exception as exc:
+            _report_uncropped(control, exc)
+    if not tile_controls:
+        return
+
+    def tile_wrapper(wrapper):
+        control = tile_controls.get(id(getattr(wrapper, "__self__", None)))
+        return wrapper if control is None else getattr(control, wrapper.__name__)
+
+    def tile_block(block):
+        if not _is_fun_block(block):
+            return block
+        tile = copy.copy(block)
+        tile.control_patch = tile_controls.get(id(block.control_patch), block.control_patch)
+        tile.previous = tile_block(block.previous)
+        return tile
+
+    patched_model.wrappers = {
+        kind: {key: [tile_wrapper(w) for w in wrappers] for key, wrappers in by_key.items()}
+        for kind, by_key in patched_model.wrappers.items()
+    }
+    patched_model.model_options = {
+        **patched_model.model_options,
+        "transformer_options": {
+            **transformer_options,
+            "patches_replace": {
+                name: {key: tile_block(block) for key, block in blocks.items()}
+                for name, blocks in replacements.items()
+            },
+        },
+    }
+    debug_log(f"crop_model_cond: cropped {len(tile_controls)} Fun control(s) for region {crop_regions}")
 
 
 class ModelPatchCropper:
@@ -77,10 +152,8 @@ class ModelPatchCropper:
         if not isinstance(crop_regions, list):
             crop_regions = [crop_regions]
 
-        reference = patch.image if patch.image is not None else getattr(patch, "inpaint_image", None)
-        if reference is None:
-            raise ValueError("the patch has no control or inpaint image")
-        image_size = (reference.shape[2], reference.shape[1])  # (W,H)
+        if all(getattr(patch, name, None) is None for name in ("image", "inpaint_image", "mask")):
+            raise ValueError("the patch has no control image, inpaint image or mask")
 
         def crop_image(image):
             if image is None:
@@ -104,6 +177,7 @@ class ModelPatchCropper:
         tile_patch = copy.copy(patch)
         cropped_image = crop_image(patch.image)
         if latent_crop:
+            image_size = (patch.image.shape[2], patch.image.shape[1])  # (W,H)
             tile_patch.image = cropped_image
             tile_patch.encoded_image_size = (cropped_image.shape[1], cropped_image.shape[2])
             downscale_ratio = patch.vae.spacial_compression_encode()
@@ -127,4 +201,6 @@ class ModelPatchCropper:
         if "sigma_range" in parameters and hasattr(patch, "sigma_range"):
             kwargs["sigma_range"] = patch.sigma_range
         tile_patch.__init__(patch.model_patch, patch.vae, cropped_image, patch.strength, **kwargs)
+        if hasattr(patch, "injection_layers"):
+            tile_patch.injection_layers = patch.injection_layers  # set when the node hooks the model, not by the constructor
         return tile_patch

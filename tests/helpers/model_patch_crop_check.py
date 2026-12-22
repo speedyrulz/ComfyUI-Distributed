@@ -4,7 +4,9 @@ Usage: python model_patch_crop_check.py <ComfyUI checkout>
 Builds a real ModelPatcher with real DiffSynthCnetPatch and ZImageControlPatch
 objects (stub VAE and control model, no weights) and checks that
 crop_model_cond hands the sampler cropped copies while the shared patches and
-the original model stay untouched. Prints MODEL_PATCH_CROP_OK on success.
+the original model stay untouched. Then samples a tiny random Qwen-Image 2.1
+model with its real Fun control: a tile must equal a run whose ControlNet node
+got the cropped control image. Prints MODEL_PATCH_CROP_OK on success.
 """
 import importlib.util
 import sys
@@ -20,6 +22,10 @@ import comfy.options  # noqa: E402
 comfy.options.enable_args_parsing()
 import torch  # noqa: E402
 import comfy.model_patcher  # noqa: E402
+import comfy.ops  # noqa: E402
+import comfy.sample  # noqa: E402
+import comfy.supported_models  # noqa: E402
+import comfy.ldm.qwen_image21.model as qwen_image21  # noqa: E402
 import comfy_extras.nodes_model_patch as nodes_model_patch  # noqa: E402
 
 
@@ -43,6 +49,72 @@ class _VAE:
 
     def spacial_compression_encode(self):
         return 8
+
+
+class _QwenImage21VAE:
+    """Averages 16x16 pixel blocks and spreads them over the 64 latent channels."""
+
+    mix = torch.randn(3, 64, generator=torch.Generator().manual_seed(1))
+
+    def encode(self, image):
+        blocks = torch.nn.functional.avg_pool2d(image.float().movedim(-1, 1), 16)
+        return (blocks.movedim(1, -1) @ self.mix).movedim(-1, 1)
+
+    def spacial_compression_encode(self):
+        return 16
+
+
+def _patcher(model):
+    """A CPU ModelPatcher with small random weights (ComfyUI's layers start uninitialised)."""
+    generator = torch.Generator().manual_seed(2)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(0.0, 0.1, generator=generator)
+    cpu = torch.device("cpu")
+    return comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
+
+
+def check_qwen_image_21_fun_control(crop):
+    size = dict(attention_head_dim=16, mlp_ratio=2, dtype=torch.float32, operations=comfy.ops.disable_weight_init)
+    config = comfy.supported_models.QwenImage21({
+        "image_model": "qwen_image21", "num_layers": 4, "num_attention_heads": 2, "attention_head_dim": 16,
+        "context_in_dim": 8, "mlp_ratio": 2, "axes_dims_rope": (4, 6, 6)})
+    config.set_inference_dtype(torch.float32, None)
+    model = _patcher(config.get_model({}, device=torch.device("cpu")))
+    control_net = _patcher(qwen_image21.QwenImage21FunControl(num_blocks=2, inner_dim=32, **size))
+
+    generator = torch.Generator().manual_seed(3)
+    image, inpaint = (torch.rand(1, 128, 128, 3, generator=generator) for _ in range(2))
+    mask = (torch.rand(1, 128, 128, generator=generator) > 0.5).float()
+    latent = torch.zeros(1, 64, 4, 4)
+    noise = torch.randn(latent.shape, generator=generator)
+    text = [[torch.randn(1, 5, 8, generator=generator), {}]]
+
+    def apply_node(model, x1=0, y1=0, x2=128, y2=128, end_percent=1.0):
+        return nodes_model_patch.QwenImageDiffsynthControlnet().diffsynth_controlnet(
+            model, control_net, _QwenImage21VAE(), image=image[:, y1:y2, x1:x2], strength=1.0,
+            inpaint_image=inpaint[:, y1:y2, x1:x2], mask=mask[:, y1:y2, x1:x2], end_percent=end_percent)[0]
+
+    def sample(model):
+        return comfy.sample.sample(model, noise, 3, 1.0, "euler", "simple", text, text, latent,
+                                   disable_pbar=True, seed=0)
+
+    controlled = apply_node(model)
+    whole, plain = sample(controlled), sample(model)
+    assert torch.isfinite(whole).all() and not torch.allclose(whole, plain, atol=1e-3), "the control has no effect"
+    for region in ((0, 0, 64, 64), (64, 0, 128, 64), (64, 64, 128, 128)):
+        expected = sample(apply_node(model, *region))
+        assert not torch.allclose(expected, whole, atol=1e-3), region
+        with crop.crop_model_cond(controlled, region, (128, 128), (128, 128), (64, 64)) as tile_model:
+            assert torch.equal(sample(tile_model), expected), f"tile {region} does not follow its part of the control"
+    with crop.crop_model_cond(apply_node(apply_node(model)), region, (128, 128), (128, 128), (64, 64)) as tile_model:
+        stacked = sample(apply_node(apply_node(model, *region), *region))
+        assert torch.equal(sample(tile_model), stacked), "two stacked controls"
+    with crop.crop_model_cond(apply_node(model, end_percent=0.3), region, (128, 128), (128, 128), (64, 64)) as tile_model:
+        early = sample(apply_node(model, *region, end_percent=0.3))
+        assert not torch.allclose(early, expected, atol=1e-3), "end_percent has no effect"
+        assert torch.equal(sample(tile_model), early), "the tile ignores end_percent"
+    assert torch.equal(sample(controlled), whole), "cropping changed the original model"
 
 
 def main():
@@ -82,6 +154,8 @@ def main():
         assert set(p.__dict__) == set(shared[id(p)])
         assert all(p.__dict__[k] is v for k, v in shared[id(p)].items()), type(p).__name__
     assert model.model_options["transformer_options"]["patches"]["double_block"] == [diffsynth, zimage]
+    check_qwen_image_21_fun_control(crop)
+    assert skipped == [], skipped
     print("MODEL_PATCH_CROP_OK")
 
 
