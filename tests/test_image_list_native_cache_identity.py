@@ -195,7 +195,7 @@ def test_cache_miss_then_hit_delivers_current_context_token_and_values(boundarie
     prompt_a = worker_prompt(a, context_a, data)
     cached = start(boundaries, prompt_a)
     assert cached[3] == [rt.item_content_identity(data)]
-    assert 'image' not in rt._WORKER_ITEMS[a][1]  # only a small, expiring receipt remains
+    assert 'image' not in rt._WORKER_ITEMS[a][1]  # only a small receipt remains
     end(boundaries, prompt_a, cached)
     assert a not in rt._WORKER_ITEMS
     assert rt.get_master_job(context_a).results[0]['values'] == {'value_3': 0}
@@ -212,6 +212,26 @@ def test_cache_miss_then_hit_delivers_current_context_token_and_values(boundarie
     assert rt._collect_output_lists([state.results[0]], state=state, include_values=True)[3][0]['value_3'] == 0
     with pytest.raises(RuntimeError, match='missing|expired|consumed'):
         end(boundaries, prompt_b, cached)
+
+
+def test_region_running_longer_than_the_staging_deadline_still_delivers(boundaries, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(rt, 'time', types.SimpleNamespace(monotonic=lambda: clock[0]))
+    data = item()
+    token = stage(data)
+    context = master(data, token)
+    prompt = worker_prompt(token, context, data)
+    cached = start(boundaries, prompt)
+    clock[0] += rt._WORKER_ITEM_TTL_SECONDS * 20
+    rt._sweep_worker_items()
+    end(boundaries, prompt, cached)
+    assert rt.get_master_job(context).received_indexes == {0}
+    # A receipt left behind by a crashed master is still swept in the end.
+    token = stage(data)
+    start(boundaries, worker_prompt(token, context, data))
+    clock[0] += rt._WORKER_RECEIPT_TTL_SECONDS
+    rt._sweep_worker_items()
+    assert token not in rt._WORKER_ITEMS
 
 
 @pytest.mark.parametrize('miss', [False, True])

@@ -44,7 +44,7 @@ Start accepts:
 
 - **1 value** is shared by every image.
 - **One value per image** pairs them in order.
-- **Any other count** is an error. Values are never padded or repeated silently.
+- **Any other count** is an error. Values are never padded or repeated silently. A list with an empty (`None`) entry between real ones is an error too.
 
 Only `images` is split into frames. A batch connected to a value input stays a single value, so a 2-image batch can travel with each item (for example, two reference images per job). To pass a different batch to each image, connect a list with one batch per image.
 

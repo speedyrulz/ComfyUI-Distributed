@@ -166,6 +166,27 @@ class ConvertPathsForPlatformTests(unittest.TestCase):
         result = ms.convert_paths_for_platform(obj, "\\")
         self.assertNotIn("/", result["lora"])
 
+    def test_network_share_path_keeps_its_leading_pair_on_windows(self):
+        for path in (r"\\nas\share\clip.mp4", "//nas/share/clip.mp4"):
+            self.assertEqual(ms.convert_paths_for_platform({"video": path}, "\\"),
+                             {"video": r"\\nas\share\clip.mp4"})
+        self.assertEqual(ms.convert_paths_for_platform(r"\\nas\models\a.safetensors", "\\"),
+                         r"\\nas\models\a.safetensors")
+
+    def test_prompt_text_ending_in_an_embedding_is_not_rewritten(self):
+        for text in (r"miku \(vocaloid\), 1girl/solo, embedding:goodstyle.safetensors",
+                     r"(embedding:a.pt\), cat/dog, embedding:b.pt",
+                     "1girl/solo\nsee notes.txt"):
+            for separator in ("/", "\\"):
+                self.assertEqual(ms.convert_paths_for_platform(text, separator), text)
+
+    def test_embedding_names_still_get_the_worker_separator(self):
+        self.assertEqual(ms.convert_paths_for_platform(r"embedding:sub\x.safetensors", "/"),
+                         "embedding:sub/x.safetensors")
+        self.assertEqual(
+            ms.convert_paths_for_platform(r"a/b \(c\), (embedding:sub/x.pt:1.2), embedding:sub/y.pt", "\\"),
+            r"a/b \(c\), (embedding:sub\x.pt:1.2), embedding:sub\y.pt")
+
     def test_already_normalised_path_is_idempotent(self):
         obj = {"ckpt": "C:/Models/model.safetensors"}
         result = ms.convert_paths_for_platform(obj, "/")
