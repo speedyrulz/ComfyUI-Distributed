@@ -70,6 +70,9 @@ _VIDEO_RATE = 24
 # Upper bound on frames per video chunk, so one request never holds an
 # unbounded batch even when frames compress extremely well.
 MAX_VIDEO_CHUNK_FRAMES = 240
+# Still formats send one multipart field per frame, and aiohttp on the master
+# refuses a request with more than 1000 fields.
+MAX_IMAGE_CHUNK_FRAMES = 256
 # When sizing the next video chunk from observed bytes/frame, aim this far
 # below the limit so ordinary variation does not force a re-encode.
 VIDEO_CHUNK_SIZE_HEADROOM = 0.85
@@ -187,7 +190,7 @@ def encode_image_frame(frame, fmt, quality):
     elif fmt == "jpeg":
         img.save(buf, format="JPEG", quality=quality, subsampling=0 if quality >= 90 else 2)
     elif fmt == "webp":
-        img.save(buf, format="WEBP", quality=quality, method=4)
+        img.save(buf, format="WEBP", quality=quality, method=4, exact=True)  # keep colours where alpha is 0
     else:
         raise TransferCodecError(f"'{fmt}' is not a still-image transfer format")
     return buf.getvalue()
@@ -373,7 +376,7 @@ def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
 
     A frame that cannot fit in `max_frame_bytes` even on its own raises
     FrameTooLargeError. Video chunks that come out too large are re-encoded
-    with fewer frames.
+    with fewer frames. No chunk holds more frames than decode_chunk accepts.
     """
     fmt = normalize_format(fmt)
     if fmt == LEGACY_FORMAT:
@@ -389,6 +392,8 @@ def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
     channels = int(frames.shape[3]) if frames.ndim == 4 else 3
     max_chunk_bytes = max(1, int(max_chunk_bytes))
     max_frame_bytes = max_chunk_bytes if max_frame_bytes is None else max(max_chunk_bytes, int(max_frame_bytes))
+
+    frame_cap = max(1, _max_decoded_bytes() // (width * height * channels))
 
     def _chunk(start, parts, count):
         return {
@@ -409,12 +414,13 @@ def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
         )
 
     if fmt in IMAGE_FORMATS:
+        frame_cap = min(MAX_IMAGE_CHUNK_FRAMES, frame_cap)
         start, parts, size = 0, [], 0
         for i in range(total):
             data = encode_image_frame(frames[i], fmt, quality)
             if len(data) > max_frame_bytes:
                 raise _too_large(i, len(data))
-            if parts and size + len(data) > max_chunk_bytes:
+            if parts and (len(parts) >= frame_cap or size + len(data) > max_chunk_bytes):
                 yield _chunk(start, parts, len(parts))
                 start, parts, size = i, [], 0
             parts.append(data)
@@ -424,7 +430,8 @@ def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
         return
 
     start = 0
-    budget = MAX_VIDEO_CHUNK_FRAMES
+    frame_cap = min(MAX_VIDEO_CHUNK_FRAMES, frame_cap)
+    budget = frame_cap
     while start < total:
         want = min(budget, total - start)
         data, count = _encode_video_range(frames, start, want, fmt, quality, width, height, max_chunk_bytes)
@@ -432,7 +439,7 @@ def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
             yield _chunk(start, [data], count)
             start += count
             per_frame = len(data) / count
-            budget = max(1, min(MAX_VIDEO_CHUNK_FRAMES, int(max_chunk_bytes * VIDEO_CHUNK_SIZE_HEADROOM / per_frame)))
+            budget = max(1, min(frame_cap, int(max_chunk_bytes * VIDEO_CHUNK_SIZE_HEADROOM / per_frame)))
             continue
         if count == 1:
             raise _too_large(start, len(data))

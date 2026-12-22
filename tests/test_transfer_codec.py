@@ -346,3 +346,31 @@ def test_tensor_batch_to_uint8_matches_the_reference_and_leaves_input_alone():
     expected = np.ascontiguousarray(np.clip(255.0 * batch.numpy(), 0, 255).astype(np.uint8))
     assert np.array_equal(tc.tensor_batch_to_uint8(batch), expected)
     assert torch.equal(batch, before)
+
+
+# --- chunk limits shared with the receiver -------------------------------------
+
+def test_still_chunks_never_hold_more_parts_than_a_master_accepts():
+    # aiohttp refuses a multipart body with more than 1000 fields.
+    frames = np.zeros((1000, 4, 4, 3), dtype=np.uint8)
+    chunks, decoded = _round_trip(frames, "webp")
+    assert max(len(c["parts"]) for c in chunks) <= 256
+    assert [c["start_index"] for c in chunks] == [0, 256, 512, 768]
+    assert len(decoded) == 1000
+
+
+@pytest.mark.parametrize("fmt", ["png", "ffv1"])
+@pytest.mark.parametrize("limit, counts", [(16 * 16 * 3 * 2, [2, 2, 1]), (1, [1] * 5)])
+def test_chunks_stay_within_the_decoded_size_the_master_accepts(monkeypatch, fmt, limit, counts):
+    monkeypatch.setenv("COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES", str(limit))
+    chunks = list(tc.encode_chunks(np.zeros((5, 16, 16, 3), dtype=np.uint8), fmt, 90, 10**9))
+    assert [c["count"] for c in chunks] == counts
+
+
+def test_webp_keeps_colours_under_transparent_pixels():
+    frame = np.zeros((64, 64, 4), dtype=np.uint8)
+    frame[:, :, 0] = np.arange(64) * 4
+    frame[:, :, 1] = 128
+    frame[:32, :, 3] = 255  # the lower half is fully transparent
+    decoded = tc.decode_image_frame(tc.encode_image_frame(frame, "webp", 100))
+    assert np.abs(decoded[32:, :, :3].astype(int) - frame[32:, :, :3]).mean() < 4

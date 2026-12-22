@@ -203,6 +203,26 @@ class DistributedValueTests(unittest.TestCase):
         )
         self.assertEqual(result, (3,))
 
+    def test_numeric_zero_is_a_value_not_unset(self):
+        for kind, value in (("INT", 0), ("FLOAT", 0.0)):
+            result = self.node.distribute(
+                default_value="7",
+                worker_values=json.dumps({"_type": kind, "1": value}),
+                is_worker=True,
+                worker_id="worker_0",
+            )
+            self.assertEqual(result, (0,))
+
+    def test_empty_values_fall_back_to_the_default(self):
+        for value in ("", None, []):
+            result = self.node.distribute(
+                default_value="7",
+                worker_values=json.dumps({"_type": "INT", "1": value}),
+                is_worker=True,
+                worker_id="worker_0",
+            )
+            self.assertEqual(result, (7,))
+
 
 if __name__ == "__main__":
     unittest.main()

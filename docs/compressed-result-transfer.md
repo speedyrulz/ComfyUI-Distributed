@@ -4,7 +4,7 @@
 
 | `transfer_format` | Fidelity | Direct-worker transport |
 |---|---|---|
-| `legacy_png` (default) | 8-bit pixels | Original behaviour: one JSON request per frame, uncompressed PNG in base64. Compatible with legacy masters. |
+| `legacy_png` (default) | 8-bit pixels | Original behaviour: one JSON request per frame, uncompressed PNG in base64. Compatible with legacy masters. A frame too large for such a request (about 25 megapixels RGB at the default request budget) is sent as `png` instead, with the same pixels. |
 | `png` | Lossless 8-bit pixels | Compressed PNG, binary, several frames per request. |
 | `ffv1` | Lossless 8-bit pixels | FFV1 video chunks; useful for frame sequences. |
 | `jpeg`, `webp` | Lossy 8-bit images | Per-frame stills. |
@@ -27,9 +27,9 @@
 - For **non-exact compressed** formats only, the specific first-request older-master rejection (`400` with `Invalid JSON payload`) causes a retry using `legacy_png`. Other rejections, including HTTP 413, remain errors.
 - For direct video returns only, an unavailable encoder falls back to `h264` for lossy video if available, otherwise `png`; unavailable `ffv1` falls back to `png`. The worker logs this. This compatibility fallback does **not** apply to `exact` or typed serverless returns.
 - Multipart requests use a 32 MiB chunk target (`COMFYUI_DISTRIBUTED_TRANSFER_CHUNK_BYTES`) and a 96 MiB request budget (`COMFYUI_DISTRIBUTED_TRANSFER_MAX_REQUEST_BYTES`), reserving space for the envelope and accounting separately for audio. A single large frame may exceed the chunk target but must fit the request budget. Keep the request budget below the master's `--max-upload-size` (default 100 MB).
-- The master checks each received chunk against its envelope before decoding: frames up to 16384 px a side, video chunks up to 240 frames, and at most 8 GiB of decoded pixels per chunk (`COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES`). A part whose real size differs from the envelope is refused without being decoded.
+- The master checks each received chunk against its envelope before decoding: frames up to 16384 px a side, video chunks up to 240 frames, and at most 8 GiB of decoded pixels per chunk (`COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES`). Workers split chunks to stay within these limits; if you lower the decoded limit, set it on the workers too. Still-image chunks hold at most 256 frames. A part whose real size differs from the envelope is refused without being decoded.
 - Non-exact compressed chunks are all encoded before sending. Exact transfer instead plans frame sizes from shape/dtype before sending and encodes one chunk at a time. An oversized individual frame is rejected before any chunks are sent; choose another format or raise the worker and master limits together.
-- Audio is attached to the final image chunk when it fits, otherwise sent separately. Audio-only completions use the canonical JSON envelope. Direct audio uses float32 waveform bytes regardless of the image format; `exact` is an IMAGE option, not a new audio codec.
+- Audio is attached to the final image request when it fits, otherwise sent separately. It is never split, so a clip larger than the master's `--max-upload-size` on its own fails with an error naming that setting: at the default 100 MB, about 3 minutes of 48 kHz stereo per worker. `exact` also needs a higher `COMFYUI_DISTRIBUTED_TRANSFER_MAX_REQUEST_BYTES` on the worker. Audio-only completions use the canonical JSON envelope. Direct audio uses float32 waveform bytes regardless of the image format; `exact` is an IMAGE option, not a new audio codec.
 - Each worker logs the format and bytes sent. These request limits are for direct multipart transfers; serverless request/artifact limits are documented separately.
 
 ## Previously documented size example

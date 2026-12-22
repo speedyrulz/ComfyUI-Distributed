@@ -172,11 +172,11 @@ class DistributedValue:
                 idx = int(worker_id)
             key = str(idx + 1)  # worker_0 → key "1" (1-indexed)
             raw = values.get(key, "")
-            if raw:
+            if raw is not None and raw != "":  # 0 is a real value
                 coerced = self._coerce(raw, value_type)
                 debug_log(f"DistributedValue - Worker {idx}: returning '{coerced}'")
                 return (coerced,)
-        except (ValueError, IndexError) as e:
+        except (TypeError, ValueError, IndexError) as e:
             debug_log(f"DistributedValue - Error: {e}")
         debug_log(f"DistributedValue - Worker fallback: returning default '{coerced_default}'")
         return (coerced_default,)
