@@ -242,12 +242,15 @@ class StaticModeMixin:
         tile_mask = tile_masks[tile_id]
         out_bs = processed_batch.shape[0] if hasattr(processed_batch, "shape") else batch_size
         processed_items = min(batch_size, out_bs)
-        for b in range(processed_items):
-            tile_pil = tensor_to_pil(processed_batch, b)
-            if tile_pil.size != (ew, eh):
-                tile_pil = tile_pil.resize((ew, eh), Image.LANCZOS)
-            result_images[b] = self.blend_tile(result_images[b], tile_pil, x1, y1, (ew, eh), tile_mask, padding,
-                                               in_place=True)
+        # Every image is marked done, even one the sampler returned nothing for:
+        # otherwise this tile would be rendered again and again.
+        for b in range(batch_size):
+            if b < processed_items:
+                tile_pil = tensor_to_pil(processed_batch, b)
+                if tile_pil.size != (ew, eh):
+                    tile_pil = tile_pil.resize((ew, eh), Image.LANCZOS)
+                result_images[b] = self.blend_tile(result_images[b], tile_pil, x1, y1, (ew, eh), tile_mask, padding,
+                                                   in_place=True)
             global_idx = b * num_tiles_per_image + tile_id
             run_async_in_server_loop(
                 _mark_task_completed(multi_job_id, global_idx, {'batch_idx': b, 'tile_idx': tile_id}),
@@ -275,7 +278,7 @@ class StaticModeMixin:
         processed_tiles = []
         working_images = []
         for b in range(batch_size):
-            working_images.append(tensor_to_pil(upscaled_image[b:b+1], 0))
+            working_images.append(tensor_to_pil(upscaled_image[b:b+1], 0).convert('RGB'))
         tile_masks = []
         for tx, ty in all_tiles:
             tile_masks.append(self.create_tile_mask(width, height, tx, ty, tile_width, tile_height, mask_blur))
@@ -488,7 +491,7 @@ class StaticModeMixin:
         # Convert batch to PIL list for processing
         result_images = []
         for b in range(batch_size):
-            result_images.append(tensor_to_pil(upscaled_image[b:b+1], 0))
+            result_images.append(tensor_to_pil(upscaled_image[b:b+1], 0).convert('RGB'))
         
         # Initialize queue: pending queue holds tile ids (batched per tile)
         log("USDU Dist: Using tile queue distribution")
@@ -579,20 +582,21 @@ class StaticModeMixin:
                     )
                     claimed_tile = getattr(self, "_speculative_claim", None)
                     self._speculative_claim = None
-                    if claimed_tile is None:
-                        break
-                    # First result wins: the worker's copy and this one race; the first to be
-                    # marked complete is kept and the other is ignored.
-                    self._master_process_one_tile(
-                        claimed_tile, all_tiles, upscaled_image, result_images, tile_masks, multi_job_id,
-                        batch_size, num_tiles_per_image, tile_width, tile_height, padding,
-                        force_uniform_tiles, model, positive, negative, vae, seed, steps, cfg,
-                        sampler_name, scheduler, denoise, tiled_decode, width, height,
-                    )
+                    if claimed_tile is not None:
+                        # First result wins: the worker's copy and this one race; the first to be
+                        # marked complete is kept and the other is ignored.
+                        self._master_process_one_tile(
+                            claimed_tile, all_tiles, upscaled_image, result_images, tile_masks, multi_job_id,
+                            batch_size, num_tiles_per_image, tile_width, tile_height, padding,
+                            force_uniform_tiles, model, positive, negative, vae, seed, steps, cfg,
+                            sampler_name, scheduler, denoise, tiled_decode, width, height,
+                        )
+                        continue
             
-                # Check if we need to process any remaining tasks locally after collection
-                completed_count = len(collected_tasks)
-                if completed_count < total_tiles:
+                    # Check if we need to process any remaining tasks locally after collection
+                    completed_count = len(collected_tasks)
+                    if completed_count >= total_tiles:
+                        break
                     log(f"Processing remaining {total_tiles - completed_count} tasks locally after worker failures")
                 
                     # Process any remaining pending tasks (batched-per-tile)
@@ -638,12 +642,8 @@ class StaticModeMixin:
                             height,
                         )
 
-                    # A tile rendered here may have been delivered for part of the batch
-                    # before; fetch again so that part is not blended a second time.
-                    collected_tasks = run_async_in_server_loop(
-                        self._get_all_completed_tasks(multi_job_id),
-                        timeout=5.0
-                    )
+                    # The queue is empty, but a timed-out worker may have come back and taken
+                    # one of its tiles again: collect once more until every tile is there.
             else:
                 # Master processed all tiles
                 collected_tasks = run_async_in_server_loop(

@@ -8,13 +8,16 @@ waiting forever.
 import asyncio
 import concurrent.futures
 import importlib.util
+import json
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+from PIL import Image
 
 _spec = importlib.util.spec_from_file_location(
     "usdu_harness_lost_tile", Path(__file__).parent / "helpers" / "usdu_harness.py"
@@ -25,7 +28,8 @@ _spec.loader.exec_module(usdu_harness)
 
 class LostTileTests(unittest.TestCase):
     def setUp(self):
-        self.h = usdu_harness.load("nodes.distributed_upscale", "upscale.modes.static", "upscale.job_store")
+        self.h = usdu_harness.load("nodes.distributed_upscale", "upscale.modes.static", "upscale.job_store",
+                                   "upscale.job_timeout", "api.usdu_routes")
         self.addCleanup(self.h.close)
         self.static = self.h["upscale.modes.static"]
         self.job_store = self.h["upscale.job_store"]
@@ -147,6 +151,103 @@ class LostTileTests(unittest.TestCase):
             return lost, [job.pending_tasks.get_nowait() for _ in range(job.pending_tasks.qsize())]
 
         self.assertEqual(self.h.run(scenario()), ([], [1]))
+
+
+    def _run_with_revived_worker(self, job_id, after_revival):
+        """w1 times out with tiles 0 and 1; while the master renders one, w1 asks again and gets the other."""
+        image = torch.zeros(1, 32, 96, 3)
+        tiles = self.node.calculate_tiles(96, 32, 32, 32)
+        self.static.HEARTBEAT_INTERVAL = 0.1
+        self.h["upscale.job_timeout"].load_config = lambda: {
+            "settings": {"worker_timeout_seconds": 1}, "workers": []}  # nothing to probe: it really times out
+        self.static.load_config = lambda: {"settings": {"speculative_tile_reruns": False}}
+        self.revived_tile = None
+
+        def ask_for_work():
+            async def body():
+                return {"worker_id": "w1", "multi_job_id": job_id}
+            response = self.h.run(self.h["api.usdu_routes"].request_image_endpoint(types.SimpleNamespace(json=body)))
+            return json.loads(response.text)["tile_idx"]
+
+        def process(tile_batch, *_args, **_kwargs):
+            self.processed.append(tuple(_args[-2]))
+            if len(self.processed) == 2:  # the first tile rendered here after the time-out
+                self.revived_tile = ask_for_work()
+                after_revival(self.h.prompt_server.distributed_pending_tile_jobs[job_id], self.revived_tile)
+            return torch.ones_like(tile_batch)
+
+        self.node.process_tiles_batch = process
+
+        async def worker(job):
+            for _ in range(2):
+                job.assigned_to_workers["w1"].append(job.pending_tasks.get_nowait())
+
+        return self._run_master(image, job_id, tiles, worker)
+
+    def _deliver(self, job, tile_ids, value, is_last=False):
+        async def put():
+            await job.queue.put({"worker_id": "w1", "is_last": is_last, "tiles": [{
+                "image": Image.new("RGB", (48, 32), (value,) * 3), "tile_idx": tile, "global_idx": tile,
+                "batch_idx": 0, "x": max(0, min(48, 32 * tile - 8)), "y": 0, "extracted_width": 48,
+                "extracted_height": 32, "padding": 8} for tile in tile_ids]})
+        self.h.run(put())
+
+    def test_a_tile_handed_to_a_revived_worker_is_waited_for(self):
+        timers = []
+
+        def after_revival(job, tile):
+            timers.append(threading.Timer(0.8, self._deliver, (job, [tile], 128, True)))
+            timers[0].start()
+
+        result = self._run_with_revived_worker("job-revived", after_revival)
+        timers[0].join()
+        self.assertIsNotNone(self.revived_tile)
+        self.assertEqual(len(self.processed), 2)
+        x = 32 * self.revived_tile
+        self.assertAlmostEqual(result[0, 8:24, x + 12:x + 20].mean().item(), 128 / 255, places=2)
+
+    def test_a_revived_worker_that_dies_again_leaves_the_tile_to_the_master(self):
+        result = self._run_with_revived_worker("job-dies-again", lambda job, tile: None)
+        self.assertEqual(len(self.processed), 3)
+        self.assertEqual(len(set(self.processed)), 3)
+        for x in (12, 44, 76):  # the middle of each tile, away from the blended edges
+            self.assertEqual(result[0, 8:24, x:x + 8].min().item(), 1.0)
+
+    def test_a_late_copy_never_replaces_a_tile_the_master_rendered(self):
+        def after_revival(job, tile):  # w1 sends both its tiles, one of which is being rendered here
+            self._deliver(job, [0, 1], 0, True)
+
+        blended, real_blend = [], self.node.blend_tile
+        self.node.blend_tile = lambda canvas, tile, x, y, *args, **kwargs: (
+            blended.append(x), real_blend(canvas, tile, x, y, *args, **kwargs))[1]
+        self._run_with_revived_worker("job-late-copy", after_revival)
+        self.assertEqual(len(blended), 3)
+        self.assertEqual(len(set(blended)), 3)
+
+    def test_interrupt_while_waiting_for_a_revived_worker(self):
+        def after_revival(job, tile):
+            job.worker_status["w1"] = time.time() + 1000  # never times out again
+            timer = threading.Timer(0.5, self.h.model_management.interrupted.update, ({"value": True},))
+            self.addCleanup(timer.join)
+            timer.start()
+
+        with self.assertRaises(self.h.model_management.InterruptProcessingException):
+            self._run_with_revived_worker("job-interrupted", after_revival)
+        self.assertEqual(self.h.prompt_server.distributed_pending_tile_jobs, {})
+
+    def test_a_tile_rendered_with_missing_frames_is_not_rendered_forever(self):
+        def process(tile_batch, *_args, **_kwargs):
+            self.processed.append(tuple(_args[-2]))
+            return tile_batch[:1]  # a sampler that returns fewer images than it was given
+
+        self.node.process_tiles_batch = process
+        tiles = self.node.calculate_tiles(64, 64, 32, 32)
+
+        async def worker(job):
+            await job.queue.put({"worker_id": "w1", "is_last": True, "tiles": []})
+
+        self._run_master(torch.rand(2, 64, 64, 3), "job-short-batch", tiles, worker)
+        self.assertEqual(len(self.processed), 4)
 
 
 class JobReadyPollTests(unittest.TestCase):

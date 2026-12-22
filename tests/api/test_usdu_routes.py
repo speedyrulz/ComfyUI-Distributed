@@ -7,6 +7,7 @@ import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -355,6 +356,20 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queued["worker_id"], "worker-a")
         self.assertTrue(queued["is_last"])
         self.assertEqual(queued["tiles"], [])
+
+    async def test_submit_tiles_completion_signal_for_a_finished_job_is_404(self):
+        # The worker treats exactly this answer as "the master is done", not as a failure.
+        request = _FakeRequest(post_payload={
+            "multi_job_id": "gone", "worker_id": "worker-1", "is_last": "True", "batch_size": "0",
+        }, headers={"content-length": "10"})
+
+        def parse(_data):
+            raise ValueError("Missing tiles_metadata")  # what the real parser says to a bare signal
+
+        with patch.object(usdu_routes, "_parse_tiles_from_form", parse):
+            response = await usdu_routes.submit_tiles_endpoint(request)
+        self.assertEqual(response.status, 404)
+        self.assertIn("Job not found", str(vars(response)))
 
     async def test_submit_image_enqueues_processed_image_payload(self):
         prompt_server = usdu_routes._prompt_server_holder["value"]

@@ -122,6 +122,7 @@ async def submit_tiles_endpoint(request):
                     })
                     debug_log(f"Received completion signal from worker {worker_id}")
                     return web.json_response({"status": "success"})
+            return await handle_api_error(request, "Job not found", 404)
 
         try:
             # PNG decode of a whole chunk of tiles must not block the server loop.

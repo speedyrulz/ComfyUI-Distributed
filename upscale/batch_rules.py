@@ -5,9 +5,10 @@ def video_vae_temporal_factor(vae):
     """Frames per latent step for a video VAE (ComfyUI ``latent_dim`` 3), else None.
 
     ComfyUI gives a video VAE's temporal factor as ``downscale_index_formula[0]``
-    (4 for WAN and Hunyuan, 6 or 8 for some others). Image VAEs return None.
+    (4 for WAN and Hunyuan, 6 or 8 for some others). Image VAEs return None,
+    including those with 3D latents (``not_video``).
     """
-    if getattr(vae, "latent_dim", 2) != 3:
+    if getattr(vae, "latent_dim", 2) != 3 or getattr(vae, "not_video", False):
         return None
     formula = getattr(vae, "downscale_index_formula", None)
     try:
