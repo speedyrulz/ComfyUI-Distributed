@@ -187,6 +187,19 @@ async def prepare_prompt_payload(prompt_obj, *, partial_execution_targets=None, 
     return PreparedPrompt(prompt, prompt_id, targets, valid)
 
 
+def _queue_mutex():
+    mutex = getattr(prompt_server.prompt_queue, "mutex", None)
+    return mutex if mutex is not None else contextlib.nullcontext()
+
+
+def reserve_number(front=False):
+    """Take the next queue number; like ComfyUI's /prompt, a front prompt gets it negated."""
+    with _queue_mutex():
+        number = getattr(prompt_server, "number", 0)
+        prompt_server.number = number + 1
+        return -number if front else number
+
+
 async def queue_prompt_payload(
     prompt_obj,
     workflow_meta=None,
@@ -197,6 +210,9 @@ async def queue_prompt_payload(
     prompt_id=None,
     insert_if=None,
     prepared=None,
+    front=False,
+    number=None,
+    in_place_if=None,
 ):
     """Validate and queue a prompt, preserving any explicitly requested roots.
 
@@ -210,6 +226,10 @@ async def queue_prompt_payload(
 
     ``prepared`` is the result of ``prepare_prompt_payload``; the hooks and
     validation already ran, so only the insertion happens here.
+
+    ``front`` puts the prompt ahead of everything pending; ``number`` gives it
+    a number reserved earlier. ``in_place_if`` is checked together with
+    ``insert_if``: when it returns false the prompt goes last instead.
     """
     if prepared is None:
         prepared = await prepare_prompt_payload(
@@ -227,15 +247,15 @@ async def queue_prompt_payload(
         if key in extra_data:
             sensitive[key] = extra_data.pop(key)
 
-    prompt_queue = prompt_server.prompt_queue
-    mutex = getattr(prompt_queue, "mutex", None)
-    with (mutex if mutex is not None else contextlib.nullcontext()):
+    with _queue_mutex():
         if insert_if is not None and not insert_if():
             raise QueueInsertionCancelled(f"Prompt {prompt_id} was cancelled before it could be queued")
-        number = getattr(prompt_server, "number", 0)
-        prompt_server.number = number + 1
+        if in_place_if is not None and not in_place_if():
+            front, number = False, None
+        if number is None:
+            number = reserve_number(front)
         prompt_queue_item = (number, prompt_id, prompt, extra_data, valid[2], sensitive)
-        prompt_queue.put(prompt_queue_item)
+        prompt_server.prompt_queue.put(prompt_queue_item)
 
     if include_queue_metadata:
         # Like ComfyUI's /prompt: a queued prompt still reports the output

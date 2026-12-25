@@ -47,11 +47,26 @@ export function setupInterceptor(extension) {
     };
 }
 
+// Also the toast's life: a run starting sooner, as in a batch, does not repeat it.
+const FRONT_NOTE_MS = 8000;
+
+// Why a run asked to the front was queued in the normal position after all.
+function announceFrontNote(extension, queueResponse, startedAt) {
+    const note = queueResponse?.front_note;
+    if (typeof note !== "string" || !note) return;
+    const last = extension.lastFrontNote;
+    extension.lastFrontNote = { note, at: Date.now() };
+    if (last?.note === note && startedAt - last.at < FRONT_NOTE_MS) return;
+    extension.ui?.showToast?.(extension.app, "warn", "Not queued to front", note, FRONT_NOTE_MS);
+}
+
 // `number` and `queueArgs` are the caller's original queuePrompt arguments
-// (queue position and options such as partial-execution targets). They only
-// matter when execution falls back to the master's normal queue.
+// (queue position and options such as partial-execution targets). A `number`
+// of -1 is ComfyUI's "queue front"; the rest only matters when execution falls
+// back to the master's normal queue.
 export async function executeParallelDistributed(extension, promptWrapper, number = 0, ...queueArgs) {
-    const traceExecutionId = `exec_${Date.now()}_${generateUUID().slice(0, 6)}`;
+    const startedAt = Date.now();
+    const traceExecutionId = `exec_${startedAt}_${generateUUID().slice(0, 6)}`;
     try {
         const hasImageList = findNodesByClass(promptWrapper.output, NODE_CLASSES.IMAGE_LIST_START).length > 0;
         // Image-list v1 uses direct workers only; do not contact paid provider pools.
@@ -126,6 +141,7 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
             client_id: api.clientId,
             delegate_master: Boolean(extension.config?.settings?.master_delegate_only),
             auto_prepare: true,
+            front: number === -1,
             trace_execution_id: traceExecutionId,
         });
         if (queueResponse?.prompt_id) {
@@ -133,11 +149,13 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
                 `[exec:${traceExecutionId}] Distributed queue accepted by backend (prompt_id=${queueResponse.prompt_id}, workers=${queueResponse.worker_count ?? activeWorkers.length})`,
                 "debug"
             );
-            try {
-                announceSkippedWorkers(extension, queueResponse);
-            } catch (error) {
-                // The run is queued: a failed message must not turn it into an error.
-                extension.log(`Could not report skipped workers: ${error.message}`, "debug");
+            for (const announce of [announceSkippedWorkers, announceFrontNote]) {
+                try {
+                    announce(extension, queueResponse, startedAt);
+                } catch (error) {
+                    // The run is queued: a failed message must not turn it into an error.
+                    extension.log(`Could not report on the queued run: ${error.message}`, "debug");
+                }
             }
             return queueResponse;
         }

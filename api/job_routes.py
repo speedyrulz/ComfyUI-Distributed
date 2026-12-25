@@ -24,7 +24,7 @@ except ImportError:
 
     def ensure_distributed_state():
         return None
-from .queue_request import parse_queue_request_payload
+from .queue_request import FrontRequest, parse_queue_request_payload
 from .request_guard import _rejection_reason
 from .orchestration import run_notices
 
@@ -291,6 +291,7 @@ async def distributed_queue_endpoint(request):
 
     try:
         notice_run = run_notices.Run()
+        front = FrontRequest(payload.front)
         prompt_id, prompt_number, worker_count, node_errors = await orchestrate_distributed_execution(
             payload.prompt,
             payload.workflow_meta,
@@ -299,6 +300,7 @@ async def distributed_queue_endpoint(request):
             delegate_master=payload.delegate_master,
             trace_execution_id=payload.trace_execution_id,
             notice_run=notice_run,
+            front=front,
         )
         answer = {
             "prompt_id": prompt_id,
@@ -306,7 +308,10 @@ async def distributed_queue_endpoint(request):
             "node_errors": node_errors,
             "worker_count": worker_count,
             "auto_prepare_supported": True,
+            "front": front.applied,
         }
+        if front.note:
+            answer["front_note"] = front.note
         # Worker names and errors are not for other websites. Same test as
         # cross_site_rejection, without logging a refusal: the run was queued.
         if _rejection_reason(request) is None:

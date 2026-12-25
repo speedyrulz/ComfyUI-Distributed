@@ -266,6 +266,7 @@ async def dispatch_worker_prompt(
     return_prompt_id=False,
     *,
     partial_execution_targets=None,
+    front=False,
 ):
     """Send the prepared prompt to a worker ComfyUI instance."""
     worker_url = build_worker_url(worker)
@@ -284,6 +285,11 @@ async def dispatch_worker_prompt(
         # Without a client ComfyUI does not announce execution errors, so the
         # worker could not report a failed run back to the master.
         payload["client_id"] = client_id
+    if front:
+        # Always over HTTP: ComfyUI's own /prompt knows the flag, while an older
+        # Distributed's websocket handler would ignore it and queue the prompt last.
+        payload["front"] = True
+        use_websocket = False
 
     if use_websocket:
         try:

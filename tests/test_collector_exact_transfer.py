@@ -76,7 +76,7 @@ def transport(monkeypatch):
     module(f"{PKG}.utils.async_helpers", run_async_in_server_loop=asyncio.run)
     module(f"{PKG}.api.queue_orchestration", ensure_distributed_state=lambda: None,
            orchestrate_distributed_execution=AsyncMock())
-    module(f"{PKG}.api.queue_request", parse_queue_request_payload=lambda value: value)
+    module(f"{PKG}.api.queue_request", FrontRequest=object, parse_queue_request_payload=lambda value: value)
     for name in ("utils.constants", "utils.image", "utils.audio_payload", "utils.transfer_codec"):
         load(name)
     bridge_codec = load("serverless_bridge.codec")

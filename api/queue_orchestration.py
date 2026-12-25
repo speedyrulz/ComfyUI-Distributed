@@ -1,11 +1,12 @@
 import asyncio
 import copy
+import json
 import time
 import uuid
 
 import server
 
-from ..utils.async_helpers import prepare_prompt_payload, queue_prompt_payload
+from ..utils.async_helpers import prepare_prompt_payload, queue_prompt_payload, reserve_number
 from ..utils.config import load_config
 from ..utils.constants import (
     ORCHESTRATION_MEDIA_SYNC_CONCURRENCY,
@@ -16,6 +17,7 @@ from ..utils.constants import (
 from ..utils.logging import debug_log, log
 from ..utils.network import build_master_url, build_master_callback_url
 from ..utils.trace_logger import trace_debug
+from .queue_request import FrontRequest
 from .schemas import parse_positive_float, parse_positive_int
 from .orchestration.dispatch import (
     dispatch_worker_prompt,
@@ -199,6 +201,47 @@ def _local_queue_remaining():
     return None
 
 
+def _waits_behind_upscale(workers, needs_idle=False):
+    """Why the master must not wait for ``workers`` ahead of its pending prompts, or None.
+
+    A worker given an Ultimate SD Upscale waits until the master starts it. A
+    Collector that passes that upscale in the master queue waits for the same
+    worker, so neither would move. Call it under the queue mutex to act on it.
+
+    ``needs_idle`` is for an image list on an orchestrator-only master: it fails
+    when no worker is idle, so a pending Collector's worker counts as well.
+    """
+    # Serverless jobs never wait for the master.
+    worker_ids = {str(worker.get("id")) for worker in workers if worker.get("type") != "serverless"}
+    if not worker_ids:
+        return None
+    try:
+        prompt_queue = prompt_server.prompt_queue
+        with prompt_queue.mutex:
+            prompts = [item[2] for item in prompt_queue.queue]
+        blockers = ("UltimateSDUpscaleDistributed", *(("DistributedCollector",) if needs_idle else ()))
+        nodes = [node for prompt in prompts for node in prompt.values()
+                 if isinstance(node, dict) and node.get("class_type") in blockers]
+    except Exception as exc:
+        debug_log(f"Could not read the master queue: {exc}")
+        return "Queued in normal order: the master's queue could not be read."
+    for node in nodes:
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict) or not inputs.get("multi_job_id"):
+            continue  # runs on the master alone
+        try:
+            enabled_ids = json.loads(inputs.get("enabled_worker_ids"))
+        except (TypeError, ValueError):
+            continue  # not a run this extension sent to workers
+        if isinstance(enabled_ids, list) and worker_ids & {str(worker_id) for worker_id in enabled_ids}:
+            if needs_idle:
+                return ("Queued in normal order: a worker this image list needs still has work from a run "
+                        "that is waiting in the queue.")
+            return ("Queued in normal order: a worker this run needs may already be waiting for an "
+                    "Ultimate SD Upscale that is still in the queue.")
+    return None
+
+
 def _is_prompt_validation_error(exc):
     """ComfyUI refused the prompt (``PromptValidationError``), as opposed to a transport or code error."""
     return isinstance(getattr(exc, "validation_error", None), dict)
@@ -356,7 +399,8 @@ async def _prepare_worker_payload(
 
 def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_run, master_url, config,
                           workflow_meta, client_id, use_websocket, media_sync_timeout_seconds,
-                          execution_trace_id, dispatched_worker=None, prompt_id=None, notice_run=None):
+                          execution_trace_id, front, dispatched_worker=None, prompt_id=None, number=0,
+                          notice_run=None):
     """Register a load-balanced run with the next-free-GPU dispatcher.
 
     Returns the prompt id the run is tracked under. Without ``dispatched_worker``
@@ -367,7 +411,8 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
 
     With ``dispatched_worker`` the run is already being sent to that worker
     while the master participates: nothing is queued on the master now, and
-    the dispatcher queues the delegate prompt once the worker delivers.
+    the dispatcher queues the delegate prompt once the worker delivers, under
+    the ``number`` reserved for it.
     """
     from .orchestration.load_balance_queue import PendingRun, get_load_balance_queue
 
@@ -397,6 +442,7 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
             client_id,
             use_websocket=use_websocket,
             trace_execution_id=execution_trace_id,
+            **({"front": True} if front.applied else {}),
         )
 
     async def requeue_as_delegate(worker):
@@ -408,6 +454,9 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
         await queue_prompt_payload(
             delegate_prompt, workflow_meta, client_id, prompt_id=prompt_id,
             insert_if=lambda: not record.cancelled,
+            # Back in its old place, unless it would wait there for a worker held by an upscale.
+            number=record.number,
+            in_place_if=lambda: record.delivered or _waits_behind_upscale([worker]) is None,
         )
 
     record = PendingRun(
@@ -421,6 +470,7 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
         trace_execution_id=execution_trace_id,
     )
     record.notice_run = notice_run
+    record.number = number
     if dispatched_worker is not None:
         get_load_balance_queue().register_dispatched(record, dispatched_worker)
     else:
@@ -428,12 +478,13 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
     return prompt_id
 
 
-def _waiting_run_queued(prompt_id):
-    """The master prompt is in the queue: the dispatcher may now hand it out."""
+def _waiting_run_queued(prompt_id, number):
+    """The master prompt is in the queue under ``number``: the dispatcher may now hand it out."""
     from .orchestration.load_balance_queue import get_load_balance_queue
     queue = get_load_balance_queue()
     record = queue._records.get(str(prompt_id))
     if record is not None:
+        record.number = number
         queue.mark_queued(record)
 
 
@@ -465,8 +516,11 @@ async def orchestrate_distributed_execution(
     delegate_master=None,
     trace_execution_id=None,
     notice_run=None,
+    front=None,
 ):
     """Core orchestration logic for the /distributed/queue endpoint.
+
+    ``front`` is a ``FrontRequest``; it is refused when the run cannot go first.
 
     Returns:
         tuple[str, int, int, dict]: (prompt_id, number, worker_count, node_errors)
@@ -474,6 +528,7 @@ async def orchestrate_distributed_execution(
     ensure_distributed_state()
     execution_trace_id = trace_execution_id or _generate_execution_trace_id()
     notice_run = notice_run or run_notices.Run()
+    front = front or FrontRequest()
 
     config = load_config()
     if delegate_master is None:
@@ -764,6 +819,7 @@ async def orchestrate_distributed_execution(
             workflow_meta,
             client_id,
             include_queue_metadata=True,
+            **({"front": True} if front.applied else {}),
             **target_kwargs,
         )
         return (
@@ -883,9 +939,36 @@ async def orchestrate_distributed_execution(
         for job_id in job_id_map.values():
             await _ensure_distributed_queue(job_id)
 
+    has_upscale = bool(prompt_index.nodes_for_class("UltimateSDUpscaleDistributed"))
+    # The workers the master prompt would block on: it can only go first while none is held.
+    awaited_workers = []
+    needs_idle_worker = False
+    if hold_delegate_for_worker is None:
+        if wait_for_free_participant:
+            awaited_workers = deferred_candidates if delegate_master else []
+        elif image_list_mode:
+            # With a serverless slot the region starts without an idle worker.
+            needs_idle_worker = delegate_master and not any(
+                worker.get("type") == "serverless" for worker in active_workers)
+            awaited_workers = active_workers if needs_idle_worker else []
+        elif any(not prompt_index.has_upstream(node_id, "UltimateSDUpscaleDistributed")
+                 for node_id in prompt_index.nodes_for_class("DistributedCollector")):
+            awaited_workers = active_workers
+
+    def may_go_first():
+        note = _waits_behind_upscale(awaited_workers, needs_idle_worker)
+        if note:
+            front.refuse(note)
+        return note is None
+
+    if front.applied:
+        may_go_first()
+
     held_prompt_id = None
+    held_number = None
     if hold_delegate_for_worker is not None:
         # Register before dispatching so the worker's result is never missed.
+        held_number = reserve_number(front.applied)
         held_prompt_id = _register_waiting_run(
             prompt_index,
             job_id_map,
@@ -898,7 +981,9 @@ async def orchestrate_distributed_execution(
             use_websocket=use_websocket,
             media_sync_timeout_seconds=media_sync_timeout_seconds,
             execution_trace_id=execution_trace_id,
+            front=front,
             dispatched_worker=hold_delegate_for_worker,
+            number=held_number,
             notice_run=notice_run,
         )
 
@@ -918,6 +1003,9 @@ async def orchestrate_distributed_execution(
                         use_websocket=use_websocket,
                         trace_execution_id=execution_trace_id,
                         **({"return_prompt_id": True} if track_worker_runs else {}),
+                        # An upscale must not pass a run the master may already be collecting:
+                        # its worker would wait for the master, and the master for that run.
+                        **({"front": True} if front.applied and not has_upscale else {}),
                     )
                     for worker, wprompt in regular_payloads
                 ],
@@ -955,7 +1043,7 @@ async def orchestrate_distributed_execution(
             f"Orchestration complete: prompt_id={held_prompt_id} runs on worker "
             f"{hold_delegate_for_worker.get('id')}; master collector queued when it delivers.",
         )
-        return held_prompt_id, getattr(prompt_server, "number", 0), len(worker_payloads), {}
+        return held_prompt_id, held_number, len(worker_payloads), {}
 
     if wait_for_free_participant:
         target_kwargs["prompt_id"] = _register_waiting_run(
@@ -970,6 +1058,7 @@ async def orchestrate_distributed_execution(
             use_websocket=use_websocket,
             media_sync_timeout_seconds=media_sync_timeout_seconds,
             execution_trace_id=execution_trace_id,
+            front=front,
             prompt_id=planned_prompt_id,
             notice_run=notice_run,
         )
@@ -981,6 +1070,8 @@ async def orchestrate_distributed_execution(
             client_id,
             include_queue_metadata=True,
             prepared=prepared_master,
+            # Checked again at insertion: an upscale can have been queued during the dispatch.
+            **({"front": True, "in_place_if": may_go_first} if front.applied else {}),
             **target_kwargs,
         )
     except Exception:
@@ -996,7 +1087,7 @@ async def orchestrate_distributed_execution(
     if dispatched_runs and collector_queues_created:
         get_tracker().register(job_id_map.values(), dispatched_runs)
     if wait_for_free_participant:
-        _waiting_run_queued(prompt_id)
+        _waiting_run_queued(prompt_id, queue_result["number"])
     elif collector_queues_created:
         # Load-balanced runs leave the master queue on purpose and are released
         # by LoadBalanceQueue; tie every other run's queues to its master

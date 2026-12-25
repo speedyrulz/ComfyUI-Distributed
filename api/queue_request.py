@@ -11,6 +11,19 @@ class QueueRequestPayload:
     enabled_worker_ids: List[str]
     auto_prepare: bool
     trace_execution_id: Optional[str]
+    front: bool = False
+
+
+class FrontRequest:
+    """Whether a run goes to the front of the queue; orchestration refuses it with the reason."""
+
+    def __init__(self, requested=False):
+        self.applied = bool(requested)
+        self.note = None
+
+    def refuse(self, note):
+        self.applied = False
+        self.note = note
 
 
 def parse_queue_request_payload(data: Any) -> QueueRequestPayload:
@@ -57,6 +70,10 @@ def parse_queue_request_payload(data: Any) -> QueueRequestPayload:
     if delegate_master is not None and not isinstance(delegate_master, bool):
         raise ValueError("delegate_master must be a boolean when provided")
 
+    front = data.get("front", False)
+    if not isinstance(front, bool):
+        raise ValueError("front must be a boolean when provided")
+
     client_id = data.get("client_id")
     if not isinstance(client_id, str) or not client_id.strip():
         raise ValueError("client_id required")
@@ -76,4 +93,5 @@ def parse_queue_request_payload(data: Any) -> QueueRequestPayload:
         enabled_worker_ids=enabled_ids,
         auto_prepare=auto_prepare,
         trace_execution_id=trace_execution_id,
+        front=front,
     )
