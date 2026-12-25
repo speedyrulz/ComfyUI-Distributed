@@ -26,9 +26,15 @@ OBJECT_INFO_TTL_SECONDS = 30.0
 OBJECT_INFO_CONCURRENCY = 8
 # Media inputs are checked (and uploaded) by media sync, not here.
 _SKIPPED_INPUTS = frozenset({"image", "video", "audio", "file"})
-_MODEL_EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pt", ".pt2", ".pth", ".bin", ".gguf", ".onnx", ".pkl")
+MODEL_EXTENSIONS = (".safetensors", ".sft", ".ckpt", ".pt", ".pt2", ".pth", ".bin", ".gguf", ".onnx", ".pkl")
 
 _cache = {}  # (worker id, class type) -> (expires, info or None)
+
+
+def forget():
+    """Ask every worker again: a file was sent to one, and several may share its folders."""
+    global _cache
+    _cache = {}  # a new one, so a question asked before this does not put its old answer back
 
 
 def resolve_policy(settings):
@@ -124,8 +130,8 @@ def missing_choices(info, choices, class_type=None):
 async def _object_info(worker, class_type, semaphore):
     from ...utils.network import build_worker_url, get_client_session
     import aiohttp
-    key = (str(worker.get("id")), class_type)
-    cached = _cache.get(key)
+    cache, key = _cache, (str(worker.get("id")), class_type)
+    cached = cache.get(key)
     if cached and cached[0] > time.monotonic():
         return cached[1]
     info = None
@@ -139,7 +145,7 @@ async def _object_info(worker, class_type, semaphore):
                     info = payload.get(class_type) if isinstance(payload, dict) else None
     except Exception as exc:
         debug_log(f"[Distributed] Model preflight could not read {class_type} on worker {worker.get('id')}: {exc}")
-    _cache[key] = (time.monotonic() + OBJECT_INFO_TTL_SECONDS, info)
+    cache[key] = (time.monotonic() + OBJECT_INFO_TTL_SECONDS, info)
     return info
 
 
@@ -183,7 +189,7 @@ def _locate(entries):
 
 
 def _is_model(entry):
-    return bool(entry.get("folder")) or entry["value"].lower().endswith(_MODEL_EXTENSIONS)
+    return bool(entry.get("folder")) or entry["value"].lower().endswith(MODEL_EXTENSIONS)
 
 
 async def _note_missing(notice_run, worker_id, problems, level):

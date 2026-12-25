@@ -137,6 +137,26 @@ class TunnelStartStopTests(TunnelTestCase):
         self.assertEqual((await asyncio.wait_for(manager.stop_tunnel(), timeout=5))["status"], "stopped")
         self.assertIsNone(self._tunnel_config().get("pid"))
 
+    async def test_cloudflared_does_not_get_the_model_transfer_variables(self):
+        secrets = {"COMFYUI_DISTRIBUTED_MODEL_KEY": "k" * 40, "COMFYUI_DISTRIBUTED_ACCEPT_MODELS": "1"}
+        given = {}
+
+        def popen(cmd, **kwargs):
+            given.update(kwargs["env"])
+            raise FileNotFoundError
+
+        fake_subprocess = types.SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT)
+        self._start_patches([
+            patch.dict(os.environ, {**secrets, "COMFYUI_OTHER": "stays"}),
+            patch.object(tunnel_module, "subprocess", fake_subprocess),
+            patch.object(tunnel_module, "ensure_binary", return_value=sys.executable),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "not found"):
+            await asyncio.wait_for(tunnel_module.CloudflareTunnelManager().start_tunnel(), timeout=5)
+        self.assertFalse(set(secrets) & set(given))
+        self.assertEqual(given["COMFYUI_OTHER"], "stays")
+        self.assertEqual(os.environ["COMFYUI_DISTRIBUTED_ACCEPT_MODELS"], "1")  # a restart still has it
+
     async def test_start_timeout_terminates_the_spawned_cloudflared(self):
         self._start_patches(self._fake_cloudflared(_SLEEP_SCRIPT))
         manager = tunnel_module.CloudflareTunnelManager()

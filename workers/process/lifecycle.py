@@ -9,6 +9,7 @@ import time
 from ...utils.config import config_update, load_config
 from ...utils.constants import PROCESS_TERMINATION_TIMEOUT, PROCESS_WAIT_TIMEOUT, WORKER_CHECK_INTERVAL
 from ...utils.logging import debug_log, log
+from ...utils.model_transfer import SECRET_VARIABLES
 from ...utils.network import get_server_port
 from ...utils.process import (
     create_times_match,
@@ -179,6 +180,8 @@ class ProcessLifecycle:
         visible_devices = cuda_visible_devices(worker_config.get("cuda_device", 0))
 
         env = os.environ.copy()
+        for name in SECRET_VARIABLES:
+            env.pop(name, None)
         env["CUDA_VISIBLE_DEVICES"] = visible_devices
         # A master started with --cuda-device or --default-device has also set
         # these (ROCm, Ascend); inherited, they would pick the master's GPU.

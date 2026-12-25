@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover - psutil ships with ComfyUI installs
 
 from ..constants import TUNNEL_START_TIMEOUT
 from ..logging import debug_log
+from ..model_transfer import SECRET_VARIABLES
 from ..network import get_server_host, get_server_port, normalize_host
 from ..process import get_process_create_time, get_process_start_id, open_verified_process, terminate_process
 from .binary import ensure_binary
@@ -193,6 +194,8 @@ class CloudflareTunnelManager:
                     stderr=subprocess.STDOUT,
                     text=True,
                     bufsize=1,
+                    # A downloaded program has no business with the model key.
+                    env={name: value for name, value in os.environ.items() if name not in SECRET_VARIABLES},
                 )
             except FileNotFoundError:
                 self.status = "error"

@@ -1,6 +1,7 @@
 // Why the latest run left out or lost a worker: the line on its card, the list
 // of missing model files and the toast after a run. All server text is set as
 // textContent.
+import { canSendModels, isTransferRunning, openSendDialog } from "./modelTransfer.js";
 
 function readModels(models) {
     return (Array.isArray(models) ? models : [])
@@ -96,10 +97,21 @@ function createFileList(extension, workerId, notice) {
     return details;
 }
 
+function createSendButton(extension, worker, notice) {
+    const send = textElement("button", "dist-send", "Send models…");
+    send.type = "button";
+    send.id = `send-models-${worker.id}`;
+    send.classList.toggle("is-hidden", isTransferRunning(extension.state.getWorker(worker.id).transfer));
+    send.addEventListener("click", () => openSendDialog(extension, worker, notice.id));
+    return send;
+}
+
 function fillNotice(box, extension, worker) {
     const notice = worker.enabled ? extension.state.getWorker(worker.id).notice : null;
-    const hadFocus = document.activeElement?.id === `worker-notice-summary-${worker.id}`;
+    const focused = document.activeElement?.id;
+    const hadFocus = focused === `worker-notice-summary-${worker.id}` || focused === `send-models-${worker.id}`;
     box.querySelector("details")?.remove();
+    box.querySelector(".dist-send")?.remove();
     box.classList.toggle("dist-worker-notice--shown", Boolean(notice));
     box.classList.toggle("dist-worker-notice--failed", notice?.level === "failed");
     // The same live region is kept, so a new notice is announced once.
@@ -109,9 +121,13 @@ function fillNotice(box, extension, worker) {
     if (notice?.models.length) {
         box.appendChild(createFileList(extension, worker.id, notice));
     }
+    if (notice && canSendModels(worker, notice)) {
+        box.appendChild(createSendButton(extension, worker, notice));
+    }
     if (hadFocus) {
         // Without a list the card's own row is the nearest place to keep focus.
-        (document.getElementById(`worker-notice-summary-${worker.id}`)
+        (document.getElementById(focused)
+            ?? document.getElementById(`worker-notice-summary-${worker.id}`)
             ?? document.getElementById(`settings-toggle-${worker.id}`))?.focus();
     }
 }

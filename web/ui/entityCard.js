@@ -3,6 +3,7 @@ import { isRemoteWorker } from "../workerSettings.js";
 import { makeKeyboardActivatable } from "./buttonHelpers.js";
 import { createWorkerNotice } from "./workerNotice.js";
 import { createProgress } from "./workerProgress.js";
+import { createWorkerTransfer } from "./modelTransfer.js";
 
 export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
     const config = cardConfigs[entityType] || {};
@@ -127,6 +128,7 @@ export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
     }
     if (isWorker && data.type !== "serverless") {
         rightColumn.appendChild(createWorkerNotice(extension, data));
+        rightColumn.appendChild(createWorkerTransfer(extension, data));
     }
 
     if (config.hover === true) {

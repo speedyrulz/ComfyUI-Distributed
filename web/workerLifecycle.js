@@ -4,6 +4,7 @@ import { isRemoteWorker } from './workerSettings.js';
 import { applyProbeResultToWorkerDot } from './workerUtils.js';
 import { setStatusLabel } from './ui/statusLabel.js';
 import { applyWorkerNotice } from './ui/workerNotice.js';
+import { applyWorkerTransfer, isTransferRunning } from './ui/modelTransfer.js';
 import { describeElapsed, describeProgress, showProgress, QUEUED_STATES, RUNNING_STATES } from './ui/workerProgress.js';
 
 export { normalizeWorkerUrl };
@@ -192,7 +193,8 @@ export async function checkAllWorkerStatuses(extension) {
         let isActive = extension.state.getMasterStatus() === "processing";
         extension.config?.workers?.forEach((worker) => {
             const workerState = extension.state.getWorker(worker.id);
-            if (workerState.launching || workerState.status?.processing) {
+            if (workerState.launching || workerState.status?.processing
+                || (worker.enabled && isTransferRunning(workerState.transfer))) {
                 isActive = true;
             }
         });
@@ -363,6 +365,7 @@ export async function checkWorkerStatus(extension, worker, fetchStatus = () => r
     // left out of the answer keeps what it has.
     if (entry && state !== "unsupported") {
         applyWorkerNotice(extension, worker, entry.notice);
+        applyWorkerTransfer(extension, worker, entry.transfer);
     }
     if (state === "online") {
         const queueRemaining = Number(entry.queue_remaining) || 0;

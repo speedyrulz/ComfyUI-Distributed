@@ -261,7 +261,7 @@ non-exact compatibility fallbacks and request limits.
 
 If you call the API from a browser page on another site (not from a backend), ensure the master ComfyUI is started with `--enable-cors-header`. The bare flag lets any website use the master's routes, so prefer `--enable-cors-header <your page's origin>`, for example `http://192.168.1.20:3000`.
 
-The extension's config, worker-process, worker status and command, tunnel, serverless-settings and log routes refuse browser requests from other websites with HTTP 403. Call them from the master's own ComfyUI page, or from a script or server, which sends no `Origin` header.
+The extension's config, worker-process, worker status and command, model transfer, tunnel, serverless-settings and log routes refuse browser requests from other websites with HTTP 403. Call them from the master's own ComfyUI page, or from a script or server, which sends no `Origin` header.
 
 ---
 
@@ -317,6 +317,7 @@ The state and progress of each direct (not serverless) worker that is enabled or
 - `queue_remaining` — the worker's queue length; `0` unless it is online and reported one.
 - `age_ms` — how old the answer is, or `null` if there is none.
 - `notice` — present only when a recent run left the worker out or lost it. It is there in every `state`.
+- `transfer` — present only while missing models are being sent to this worker, or shortly after; see [Sending missing models](#sending-missing-models). It is there in every `state`.
 - `node` — what the worker says it is running; only when `online` and there is something to say. `name` is the node's display name (at most 60 characters). `value` and `max` are the steps of its current pass, and `left_ms` the estimated time left in that pass; each is absent when unknown. Like `queue_remaining` it is `age_ms` old. A worker with an older version of ComfyUI-Distributed sends none.
 - `work` — what the master counts for the running run, so it also works with older workers; only when `online`. `kind` is:
   - `tiles` — an Ultimate SD Upscale: `done` of `total` tiles are rendered, `here` of them by this worker. A tile covers the whole batch, so `total` is the tiles per image. `left_ms`, when present, is the estimated time until every tile of this upscale is rendered.
@@ -384,6 +385,46 @@ Body: `{"worker_id": "..."}`. The master posts `{}` to the worker's `/interrupt`
 - `502` — `{"status": "error", "message": "..."}`: the worker did not answer, or answered with a redirect or an error. A `404` from `clear_memory` means ComfyUI-Distributed on the worker needs an update.
 
 ---
+
+## Sending missing models
+
+The master can send a remote or cloud worker the model files that a run found missing. How to set it up, and what the key protects, is in the [setup guide](worker-setup-guides.md#send-missing-models). All five routes refuse browser requests from other websites with HTTP 403.
+
+### Routes on the master
+
+Bodies are JSON. Errors are `{"error": "..."}`: `400` for a bad request or a worker of another type, `404` for an unknown worker, `409` when the request no longer fits, for example because the list is out of date or a transfer is running.
+
+- `POST /distributed/models/plan` — `{"worker_id": "...", "notice_id": "..."}`, the `id` of the worker's current `missing_models` [notice](#worker-notices). It asks the worker what it would take; nothing is sent or written. File names in the request are ignored.
+
+  ```json
+  {"status": "success", "plan_id": "...", "address": "http://192.168.1.20:8188", "encrypted": false,
+   "machine": "studio-pc-2", "total": 12700000000,
+   "files": [{"value": "flux.safetensors", "folder": "diffusion_models", "size": 12700000000,
+              "received": 0, "into": "/comfy/models/diffusion_models"}],
+   "by_hand": [{"value": "old.ckpt", "reason": ".ckpt files can contain code, so they are never sent"}]}
+  ```
+
+  `received` is what the worker already has from an earlier try. With an empty `files` there is nothing to send. If the worker cannot be asked, the answer is `{"status": "success", "problem": "...", "address": "..."}` with `no_key`, `not_accepting`, `old_version`, `no_proof` or `offline`.
+- `POST /distributed/models/send` — `{"worker_id": "...", "plan_id": "..."}` starts exactly that plan, which is valid for 10 minutes and only once.
+- `POST /distributed/models/cancel` — `{"worker_id": "..."}` stops the transfer and deletes the unfinished file on the worker. It can take about 30 seconds.
+
+### `transfer` in the worker status
+
+```json
+{"id": "...", "state": "sending", "file": "flux.safetensors", "index": 1, "count": 2, "sent": 5800000000,
+ "size": 12700000000, "rate": 104000000, "left_s": 67, "message": "", "by_hand": 1}
+```
+
+- `state` — `waiting`, `sending`, `retrying`, `checking`, `done`, `failed` or `cancelled`. `done` and `cancelled` disappear after 10 minutes, `failed` with the next plan, or once a later run no longer finds files missing.
+- `file`, `sent`, `size`, `rate` and `left_s` — the current file, number `index` of `count`. `sent` includes what was already there. `rate` (bytes per second) and `left_s` can be `null`.
+- `message` — why it failed, as plain text. It can also be filled for `cancelled` and `retrying`.
+- `by_hand` — how many missing files this plan does not bring. Files that are already on the worker do not count.
+
+Transfers are kept in memory only. After a restart of the master, a new plan continues with what the worker has. An unfinished file that nobody continues is deleted after 3 days.
+
+### Routes on the worker
+
+`POST /distributed/models/hello` and `POST /distributed/models/receive` are for the master, not for scripts. The worker proves that it knows the key before it gets a file name, and it acts only on requests signed with that key. Without a usable key and `COMFYUI_DISTRIBUTED_ACCEPT_MODELS` the first answers `403` `{"code": "not_accepting"}`, and the second always `403` `{"code": "refused"}`.
 
 ## Retrying a lost worker's images
 
@@ -463,6 +504,8 @@ Set these before starting ComfyUI. Defaults are in brackets.
 - `COMFYUI_MAX_PAYLOAD_SIZE` — largest upscale tile or image request in bytes [52428800].
 - `COMFYUI_MAX_AUDIO_PAYLOAD_BYTES` — largest audio waveform in a result, in float32 bytes [268435456].
 - `COMFYUI_ORCHESTRATION_WORKER_PROBE_CONCURRENCY` [8], `COMFYUI_ORCHESTRATION_WORKER_PREP_CONCURRENCY` [4], `COMFYUI_ORCHESTRATION_MEDIA_SYNC_CONCURRENCY` [2], `COMFYUI_ORCHESTRATION_MEDIA_SYNC_TIMEOUT` [120 seconds] — used only when the matching `settings` key (`worker_probe_concurrency`, `worker_prep_concurrency`, `media_sync_concurrency`, `media_sync_timeout_seconds`) is not a positive number. The saved config holds these keys with the same defaults, so change them there.
+- `COMFYUI_DISTRIBUTED_MODEL_KEY` — the secret that lets a master [send missing models](worker-setup-guides.md#send-missing-models); the same on master and worker. At least 32 characters and 10 different ones, else it counts as not set. Make it with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+- `COMFYUI_DISTRIBUTED_ACCEPT_MODELS` — set it on the worker to accept models [off]. `1`, `true`, `yes` or `on` accepts them from every master with the key. A full address such as `http://192.168.1.20:8188` accepts them only from a master that reaches this worker at exactly that address. Anything else is off, and the log says so. Workers started from a Distributed panel never accept models, and do not get either variable.
 - `COMFYUI_DISTRIBUTED_TRANSFER_CHUNK_BYTES`, `COMFYUI_DISTRIBUTED_TRANSFER_MAX_REQUEST_BYTES`, `COMFYUI_DISTRIBUTED_TRANSFER_MAX_DECODED_BYTES` — result transfer limits, see [result transfer](compressed-result-transfer.md).
 
 ---

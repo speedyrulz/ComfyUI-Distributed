@@ -31,6 +31,8 @@ def initialize():
     install_collector_queue_sweeper(server.PromptServer.instance)
     from ..workers.error_reporter import install_worker_error_reporter
     install_worker_error_reporter(server.PromptServer.instance)
+    from ..api.orchestration.model_receiver import start_receiving
+    start_receiving()
 
     if not os.environ.get('COMFYUI_IS_WORKER'):
         atexit.register(sync_cleanup)

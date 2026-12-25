@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 _REPO = Path(__file__).resolve().parents[2]
 _PACKAGE = "dist_request_guard_testpkg"
 _ROUTE_MODULES = ("config_routes", "worker_routes", "tunnel_routes", "serverless_routes",
-                  "job_routes", "usdu_routes", "image_list_routes")
+                  "job_routes", "usdu_routes", "image_list_routes", "model_routes", "model_send_routes")
 
 
 class _RecordingRoutes:
@@ -161,6 +161,12 @@ GUARDED = {
     ("GET", "/distributed/worker_log/{worker_id}"),
     ("GET", "/distributed/remote_worker_log/{worker_id}"),
     ("GET", "/distributed/worker_ws"),
+    # A model transfer. The first two also need the key; masters send no browser headers.
+    ("POST", "/distributed/models/hello"),
+    ("POST", "/distributed/models/receive"),
+    ("POST", "/distributed/models/plan"),
+    ("POST", "/distributed/models/send"),
+    ("POST", "/distributed/models/cancel"),
 }
 
 
