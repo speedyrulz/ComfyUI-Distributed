@@ -22,9 +22,26 @@ This document describes the **public HTTP API** added to ComfyUI-Distributed to 
   - Probes and dispatches workers through `/distributed/worker_ws` by default.
   - If `settings.websocket_orchestration=false`, probes with `GET /prompt` and dispatches with `POST /prompt` instead.
   - Queues the master workflow in ComfyUI’s prompt queue.
-  - If any `DistributedCollector` has `load_balance=true`, runs the prompt on one free participant. When every participant is busy, the prompt waits in the master queue (under the returned `prompt_id`) and is handed to whichever worker frees up first, or taken by the master when it participates. When a participating master hands a run to a worker, the master's collect-only prompt is queued only once the worker's result arrives, so the master GPU keeps running other queued prompts meanwhile; until then the `prompt_id` is not in `/queue` or `/history`. Prompts with `UltimateSDUpscaleDistributed` nodes or serverless workers keep the queue-depth selection instead.
+  - If any `DistributedCollector` has `load_balance=true`, runs the prompt on one free participant.
 
-If a load-balanced worker submission loses its acknowledgement, the master holds the run until a result arrives or that job is found in the worker's queue/history. Missing history—even on repeated checks—does not prove rejection: history may have been truncated, cleared, or lost on restart. Such a run is **not automatically retried or dropped** and may remain on hold indefinitely; the master logs this condition. Check the worker's actual execution/output before manually submitting a replacement, which could otherwise duplicate completed work.
+If a load-balanced worker submission loses its acknowledgement, the run is held and **not automatically retried or dropped**. Check the worker's actual execution and output before you submit a replacement, which could otherwise duplicate completed work.
+
+<details>
+<summary>How load balancing queues and holds runs</summary>
+
+**Queueing**
+
+- When every participant is busy, the prompt waits in the master queue (under the returned `prompt_id`) and is handed to whichever worker frees up first, or taken by the master when it participates.
+- When a participating master hands a run to a worker, the master's collect-only prompt is queued only once the worker's result arrives, so the master GPU keeps running other queued prompts meanwhile. Until then the `prompt_id` is not in `/queue` or `/history`.
+- Prompts with `UltimateSDUpscaleDistributed` nodes or serverless workers keep the queue-depth selection instead.
+
+**Lost acknowledgements**
+
+- The master holds the run until a result arrives or that job is found in the worker's queue/history.
+- Missing history, even on repeated checks, does not prove rejection: history may have been truncated, cleared, or lost on restart.
+- Such a run may remain on hold indefinitely. The master logs this condition.
+
+</details>
 
 ### What it does *not* add
 
@@ -73,6 +90,7 @@ Queue a workflow for distributed execution.
 - `delegate_master` (optional, boolean)
   - If `true`, attempts “workers-only” execution for workflows based on `DistributedCollector`.
   - Current limitation: delegate-only mode **does not support** `UltimateSDUpscaleDistributed` and will fall back to running the full prompt on master.
+  - The run is refused with status `400` if a node after the Collector needs a sampler's output from before it, because the master does not sample. Send that result through a Distributed Collector, or let the master take part.
 - `enabled_worker_ids` (required, array of strings)
   - The explicit worker IDs to consider for this run.
 - `workers` (optional, array of strings or objects with `id`)
@@ -124,7 +142,9 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
 ### Status Codes
 
 - `200` — queued.
-- `400` — invalid JSON or invalid body.
+- `400` — the request was refused:
+  - Invalid JSON, an invalid body, or a run that cannot proceed as asked (for example a missing `client_id`, or a worker missing a model when `model_preflight` is `fail`): `{"error": "..."}`.
+  - The workflow failed prompt validation: `{"status": "error", "message": "...", "error": {...}, "node_errors": {...}}`. `node_errors` lists the failing nodes, as ComfyUI's `/prompt` does.
 - `500` — orchestration/dispatch failure (see server logs for details).
 
 ---
@@ -149,7 +169,10 @@ Also, for collector-based flows:
 
 - Workers will send results back to the master via `POST /distributed/job_complete` (that route must be reachable from workers).
 
-Remote and cloud workers are started with `--listen --enable-cors-header` (see the [setup guide](worker-setup-guides.md)), because the Distributed panel in your browser checks and controls each worker directly. The bare `--enable-cors-header` lets any website use that ComfyUI's own routes from a browser, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check this worker only from that address.
+Remote and cloud workers are started with `--listen --enable-cors-header` (see the [setup guide](worker-setup-guides.md)), because the Distributed panel in your browser checks and controls each worker directly.
+
+- The bare `--enable-cors-header` lets any website use that ComfyUI's own routes from a browser.
+- Prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with. The panel can then check this worker only from that address.
 
 ---
 
@@ -250,10 +273,10 @@ Proxy endpoint on master that fetches logs from a configured remote/cloud worker
 The panel uses these routes; scripts can call them too. Bodies are JSON.
 
 - `GET /distributed/config` — the saved config. API keys are never returned.
-- `POST /distributed/config/update_setting` — `{"key": "...", "value": ...}` for one of `worker_timeout_seconds`, `debug`, `auto_launch_workers`, `stop_workers_on_master_exit`, `master_delegate_only`, `websocket_orchestration`.
+- `POST /distributed/config/update_setting` — `{"key": "...", "value": ...}` for one of `worker_timeout_seconds`, `debug`, `auto_launch_workers`, `stop_workers_on_master_exit`, `master_delegate_only`, `websocket_orchestration`, `model_preflight`, `speculative_tile_reruns`. The last two are described in [Settings without a panel control](#settings-without-a-panel-control).
 - `POST /distributed/config/update_worker` — `{"worker_id": "...", ...}` with the fields to change (`enabled`, `name`, `type`, `host`, `port`, `cuda_device`, `extra_args`); an unknown ID adds a worker. Serverless fields are described in [Serverless workers](serverless-workers.md).
 - `POST /distributed/config/delete_worker` — `{"worker_id": "..."}`.
-- `POST /distributed/config/update_master` — any of `name`, `host`, `port`, `cuda_device`, `extra_args`. `host` is saved without a scheme or path.
+- `POST /distributed/config/update_master` — any of `name`, `host`, `port`, `cuda_device`, `extra_args`. An `https://` `host` keeps its scheme and path; see [operational notes](#operational-notes--gotchas).
 - `POST /distributed/launch_worker` and `POST /distributed/stop_worker` — `{"worker_id": "..."}`; local worker processes launched by this master only.
 - `GET /distributed/managed_workers` — local worker processes this master launched.
 - `GET /distributed/local-worker-status` — online, processing and queue count for each enabled local worker.
@@ -261,6 +284,18 @@ The panel uses these routes; scripts can call them too. Bodies are JSON.
 - `GET /distributed/tunnel/status`, `POST /distributed/tunnel/start`, `POST /distributed/tunnel/stop` — the master's Cloudflare tunnel. Start sets the master's host to the tunnel address; stop puts the previous host back.
 - `POST /distributed/serverless/test` and `POST /distributed/serverless/cancel` — `{"worker_id": "..."}`. Test checks the saved endpoint's health and API key without running inference; cancel requests cancellation of this master's jobs on that endpoint. Status and recovery routes are in [Serverless workers](serverless-workers.md#reconcile-or-acknowledge-recovery).
 - `GET /distributed/queue_status/{job_id}` — `{"exists": ..., "job_id": ...}` for an Ultimate SD Upscale tile job.
+
+## Settings without a panel control
+
+These keys live under `settings` in `gpu_config.json`.
+
+| Key | Values (default first) | What it does |
+|---|---|---|
+| `model_preflight` | `"skip"`, `"fail"`, `"off"` | Before a Collector or upscale run is dispatched, checks that each direct worker has the models the workflow names in its dropdown inputs. `skip` leaves a worker with a missing model out of the run and writes it to the master's log. `fail` refuses the run. `off` does not check. |
+| `speculative_tile_reruns` | `true`, `false` | Lets an idle GPU re-render a slow Ultimate SD Upscale tile; the first result wins. Two GPUs may produce slightly different pixels for the same tile, so set `false` if you need repeatable tiles. |
+| `image_list_job_timeout_seconds` | `0`, or a positive number | Overall deadline for an image-list region. See [time and size limits](image-list-queue.md#time-and-size-limits). |
+
+`/distributed/config/update_setting` accepts the first two, but not `image_list_job_timeout_seconds`.
 
 ## Environment variables
 
@@ -271,6 +306,7 @@ Set these before starting ComfyUI. Defaults are in brackets.
 - `COMFYUI_ROOT` — ComfyUI folder used to launch local workers. It overrides automatic detection when it contains `main.py`.
 - `COMFYUI_HEARTBEAT_TIMEOUT` — default worker timeout in seconds when the **Worker timeout** setting is not saved [60].
 - `COMFYUI_HEARTBEAT_INTERVAL` — seconds between the master's worker timeout checks [10].
+- `COMFYUI_JOB_POLL_MAX_ATTEMPTS` — how many seconds a worker waits for the master to open an Ultimate SD Upscale job, at one check a second [600]. Set it on the worker. A worker gives up sooner if the master stops answering.
 - `COMFYUI_MAX_BATCH` — most upscale tiles a worker sends in one request [20].
 - `COMFYUI_MAX_PAYLOAD_SIZE` — largest upscale tile or image request in bytes [52428800].
 - `COMFYUI_MAX_AUDIO_PAYLOAD_BYTES` — largest audio waveform in a result, in float32 bytes [268435456].
@@ -354,7 +390,10 @@ console.log(await resp.json());
 
 - If the workflow contains **no distributed nodes**, the endpoint falls back to normal master queueing and returns `worker_count: 0`.
 - Worker selection is “best-effort”: offline workers are skipped.
-- For public URLs/tunnels: the panel and `/distributed/config/update_master` save `master.host` without a scheme or path. Workers then use `https` when the host has port 443 (for example `my-host.example.com:443`) or ends in `.trycloudflare.com`, `.cloudflare.dev`, `.proxy.runpod.net`, `.ngrok-free.app`, `.ngrok-free.dev` or `.ngrok.io`, and `http` otherwise. A scheme is kept only if you write it into `gpu_config.json` yourself.
+- For public URLs/tunnels, what the panel and `/distributed/config/update_master` save as `master.host` depends on what you enter:
+  - An `https://` address keeps its scheme, port and path, and workers call it as written. Use this for a reverse proxy or a named tunnel. Hosts ending in `.trycloudflare.com` or `.cloudflare.dev` are saved without the scheme and path, and are called over `https` anyway.
+  - Anything else is saved without a scheme or path. Workers then use `https` when the host has port 443 (for example `my-host.example.com:443`) or ends in `.trycloudflare.com`, `.cloudflare.dev`, `.proxy.runpod.net`, `.ngrok-free.app`, `.ngrok-free.dev` or `.ngrok.io`, and `http` otherwise.
+  - An `http://` scheme is kept only if you write it into `gpu_config.json` yourself.
 
 ---
 

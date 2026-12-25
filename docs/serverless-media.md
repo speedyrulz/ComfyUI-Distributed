@@ -1,17 +1,12 @@
 # Serverless images and audio
 
-**Distributed Collector** (`DistributedCollector`) collects `IMAGE` and/or `AUDIO`
-from direct workers and serverless pools. There is no separate
-`DistributedMediaCollector`; replace that removed node with `DistributedCollector`
-for image/audio workflows. The Collector has no MASK, STRING, or native VIDEO
-output sockets.
+**Distributed Collector** (`DistributedCollector`) collects `IMAGE` and/or `AUDIO` from direct workers and serverless pools.
 
-`comfy-media-v1` is an **explicit endpoint profile**, not an automatically detected
-capability. It returns typed image/audio items to the Collector. The standalone
-bridge's generic contract also supports `MASK`, `STRING`, and native ComfyUI
-`VIDEO`, but that does not add those outputs to the Collector. Omitting
-`media_profile` still selects the image-only `legacy-image-v1` contract.
-See [legacy serverless setup](serverless-workers.md) for credentials and recovery.
+- There is no separate `DistributedMediaCollector`; replace that removed node with `DistributedCollector` for image/audio workflows.
+- The Collector has no MASK, STRING, or native VIDEO output sockets.
+- `comfy-media-v1` is an **explicit endpoint profile**, not an automatically detected capability. It returns typed image/audio items to the Collector.
+- The standalone bridge's generic contract also supports `MASK`, `STRING`, and native ComfyUI `VIDEO`, but that does not add those outputs to the Collector.
+- Omitting `media_profile` still selects the image-only `legacy-image-v1` contract. See [legacy serverless setup](serverless-workers.md) for credentials and recovery.
 
 ## Use the Collector with a typed endpoint
 
@@ -41,41 +36,39 @@ inputs, and returns two ordinary outputs—not list outputs:
 | `images` / 0 | `IMAGE` | Concatenate BHWC tensors along the batch dimension |
 | `audio` / 1 | `AUDIO` | Concatenate waveforms along the sample dimension |
 
-For each connected socket, order is **master first, then prepared participant
-order, then that participant's item order**—never completion order. Orchestrator-only
-mode omits the master. Image dimensions/channels and audio batch/channel dimensions
-must be compatible for concatenation. Use a common audio sample rate; the Collector
-does not resample or align streams. Audio-only collection returns `None` for images;
-when no audio is supplied it returns a silent placeholder, not an empty list.
+For each connected socket, order is **master first, then prepared participant order, then that participant's item order**, never completion order. Orchestrator-only mode omits the master.
 
-The typed wire contract carries 1–64 items per connected socket. The entire remote
-response is validated and decoded before any of its results are delivered;
-missing, duplicate, mismatched, or corrupt typed results fail collection. Validated
-wire lists are then combined into the Collector's ordinary outputs.
+- Image dimensions/channels and audio batch/channel dimensions must be compatible for concatenation.
+- Use a common audio sample rate; the Collector does not resample or align streams.
+- Audio-only collection returns `None` for images. When no audio is supplied it returns a silent placeholder, not an empty list.
 
-Direct workers, `legacy-image-v1` pools and `comfy-media-v1` pools can share an
-image-only Collector run. Audio requires direct workers or `comfy-media-v1` pools.
-If any Collector requests `exact`, a selected `legacy-image-v1` pool is rejected
-before dispatch instead of silently returning 8-bit images.
+Direct workers, `legacy-image-v1` pools and `comfy-media-v1` pools can share an image-only Collector run. Audio requires direct workers or `comfy-media-v1` pools. If any Collector requests `exact`, a selected `legacy-image-v1` pool is rejected before dispatch instead of silently returning 8-bit images.
+
+<details>
+<summary>How typed results are validated</summary>
+
+The typed wire contract carries 1–64 items per connected socket. The entire remote response is validated and decoded before any of its results are delivered; missing, duplicate, mismatched, or corrupt typed results fail collection. Validated wire lists are then combined into the Collector's ordinary outputs.
+
+</details>
 
 ## Image return format and quality
 
-The Collector's saved `transfer_format` default remains **`legacy_png`**, with
-`transfer_quality` **90**. For `comfy-media-v1`, the compiler maps `legacy_png` to
-**`png`**, so normal serverless returns use compressed 8-bit PNG. `exact` is opt-in.
-These controls affect **remote IMAGE returns only**, not master-local images,
-uploaded inputs or AUDIO. The bridge's generic MASK, STRING and native VIDEO
-codecs are also unaffected.
+- The Collector's saved `transfer_format` default remains **`legacy_png`**, with `transfer_quality` **90**.
+- For `comfy-media-v1`, the compiler maps `legacy_png` to **`png`**, so normal serverless returns use compressed 8-bit PNG. `exact` is opt-in.
+- These controls affect **remote IMAGE returns only**, not master-local images, uploaded inputs or AUDIO. The bridge's generic MASK, STRING and native VIDEO codecs are also unaffected.
+
+The formats:
 
 - `exact`: preserve supported floating-point dtype and values, with no image
   quantization. Available for direct workers and `comfy-media-v1` pools; it is
   never downgraded to an 8-bit format. An older master that rejects exact transfer
   causes an error, not a legacy retry. Update both sides before selecting it.
 - `legacy_png`, `png`, `ffv1`: lossless **8-bit image pixels**, not exact float
-  tensors. For typed serverless returns, image values are clipped to [0,1] and
-  quantized; `legacy_png` is sent as `png`. Direct workers retain the original
-  JSON/base64 framing for `legacy_png`, except for frames too large for one request,
-  which are sent as `png`.
+  tensors.
+  - For typed serverless returns, image values are clipped to [0,1] and
+    quantized; `legacy_png` is sent as `png`.
+  - Direct workers retain the original JSON/base64 framing for `legacy_png`, except
+    for frames too large for one request, which are sent as `png`.
 - `jpeg`, `webp`: lossy still-image compression.
 - `h264`, `h265` (**experimental**), `av1`: lossy video encoding of each IMAGE
   tensor's frame batch. This is an image-return encoding, not a native VIDEO output.
@@ -84,33 +77,34 @@ codecs are also unaffected.
   are preserved for typed serverless returns; alpha is carried separately where
   needed, not silently dropped.
 
-Both master and endpoint must have this bridge revision for compressed image
-returns. Pillow handles still formats and CPU/software PyAV encoders handle video;
-unavailable codecs fail clearly rather than silently changing the selection.
-Compression can reduce result egress and inline response size, but does not relax
-encoded/decoded byte budgets or the input request limit. Compressed IMAGE batches
-are capped at 240 frames and 8192 pixels per dimension, with a conservative
-256 MiB aggregate decode budget (including codec scratch and alpha). Direct
-workers have different limits and non-exact compatibility fallbacks; see
-[result transfer](compressed-result-transfer.md). The bridge's internal
-`MediaExportV1` default is still `exact` for generic callers that omit controls;
-the Collector compiler explicitly supplies `png` for the normal saved default.
+Both master and endpoint must have this bridge revision for compressed image returns. Unavailable codecs fail clearly rather than silently changing the selection.
+
+<details>
+<summary>Codecs and limits for compressed returns</summary>
+
+- Pillow handles still formats and CPU/software PyAV encoders handle video.
+- Compression can reduce result egress and inline response size, but does not relax encoded/decoded byte budgets or the input request limit.
+- Compressed IMAGE batches are capped at 240 frames and 8192 pixels per dimension, with a conservative 256 MiB aggregate decode budget (including codec scratch and alpha).
+- Direct workers have different limits and non-exact compatibility fallbacks; see [result transfer](compressed-result-transfer.md).
+- The bridge's internal `MediaExportV1` default is still `exact` for generic callers that omit controls; the Collector compiler explicitly supplies `png` for the normal saved default.
+
+</details>
 
 ## Inputs and fidelity
 
-Automatic local-file transfer supports stock image loaders, plus explicit stock
-`LoadAudio` (`audio` filename) and `LoadVideo` (`file` filename) adapters. Audio and
-video loaders require a literal filename, no extra controls, and output slot 0.
-Files must be under ComfyUI's input/output/temp roots. Custom file loaders are not
-supported for audio and video; detected unsupported file references fail rather
-than silently becoming endpoint-local paths. Models and custom nodes are never transferred.
+Automatic local-file transfer supports stock image loaders, plus explicit stock `LoadAudio` (`audio` filename) and `LoadVideo` (`file` filename) adapters.
+
+- Audio and video loaders require a literal filename, no extra controls, and output slot 0.
+- Files must be under ComfyUI's input/output/temp roots.
+- Custom file loaders are not supported for audio and video; detected unsupported file references fail rather than silently becoming endpoint-local paths.
+- Models and custom nodes are never transferred.
+- After updating the master, also update `serverless_bridge` in the endpoint image: an older copy only stages `LoadImage` and refuses workflows with input names containing spaces or symbols.
+
+How values are transferred:
 
 - `LoadImage` uses the existing bounded file/base64 image staging path. Other
   loaders with a literal `image` or `file` input naming an image file, such as
   `LoadImageMask`, are staged the same way.
-- After updating the master, also update `serverless_bridge` in the endpoint
-  image: an older copy only stages `LoadImage` and refuses workflows with input
-  names containing spaces or symbols.
 - `LoadAudio` is decoded on the master using native PCM semantics with bounded
   accumulation, then transferred as a waveform and sample rate. It does not
   resample; integer PCM conversion follows ComfyUI's `f32_pcm` behavior.
@@ -125,9 +119,10 @@ than silently becoming endpoint-local paths. Models and custom nodes are never t
 
 ### Bridge-level native VIDEO support
 
-The generic bridge can import/export native VIDEO, and the typed input adapter
-can stage `LoadVideo` for upstream processing. This is not a Collector VIDEO
-output or a generic video converter.
+The generic bridge can import/export native VIDEO, and the typed input adapter can stage `LoadVideo` for upstream processing. This is not a Collector VIDEO output or a generic video converter.
+
+<details>
+<summary>Supported VIDEO classes and rejections</summary>
 
 The adapter supports the pinned native classes **exactly**, not arbitrary
 subclasses or objects exposing `save_to()` / `get_components()`:
@@ -149,10 +144,13 @@ container. Decoded file-backed VIDEO values own independent `BytesIO` storage;
 component tensors also own their storage, so staging-file cleanup cannot
 invalidate a returned VIDEO.
 
+</details>
+
 ## Size and operational limits
 
 - The typed contract caps each artifact at **256 MiB**, aggregate artifact bytes
-  at **512 MiB**, and each artifact list at **128** entries. A response's
+  at **512 MiB**, and each artifact list at **128** entries.
+- A response's
   decoded size is capped at **512 MiB** too: compressed images count at their
   decoded size (shape × dtype from the descriptor), checked before anything is
   downloaded or decoded. These are validation ceilings, not a promise that
@@ -160,22 +158,30 @@ invalidate a returned VIDEO.
 - The built-in master packs inputs inline and enforces **10,000,000 bytes for the
   complete serialized Runpod `/run` request**, including workflow, policy and
   base64. Legacy image reads also retain their 10,000,000-byte aggregate guard.
-  There is **no built-in master-side large-input uploader** in PR2.
+  There is **no built-in master-side large-input uploader**.
 - The endpoint defaults to inline results and caps its result JSON at
   **10,000,000 bytes**. Larger results require an operator-supplied publisher
   returning expiring public HTTPS artifact URLs. See the bridge guide for
   bounded download/upload responsibilities and retention.
 - The generic five-kind typed envelope is a serverless bridge contract. Direct
   workers support Collector images/audio, including opt-in exact IMAGE transport,
-  not generic MASK/STRING/VIDEO Collector outputs. The typed compiler rejects
+  not generic MASK/STRING/VIDEO Collector outputs.
+- The typed compiler rejects
   unsupported distributed/batch nodes and collector-to-collector dependencies.
-  Downstream processing stays on the master. [Image-list scheduling](image-list-queue.md)
+  Downstream processing stays on the master.
+- [Image-list scheduling](image-list-queue.md)
   is a separate execution mode.
 
 ## Timeout is not proof that Comfy stopped
 
-Provider cancellation, a handler timeout, or cancellation of its Python task
-**does not establish that the local Comfy prompt stopped**. The bridge never
+Provider cancellation, a handler timeout, or cancellation of its Python task **does not establish that the local Comfy prompt stopped**.
+
+The endpoint operator must **quarantine the owning worker/environment, reconcile the local prompt and readers or terminate that environment, and establish that they have stopped before cleanup or worker reuse**. Do not automatically retry the request or turn every handler exception into a safely reusable terminal provider job. Master-side provider status/reconciliation alone is not proof that a surviving local Comfy process or callback has stopped.
+
+<details>
+<summary>Why, and what the bridge keeps</summary>
+
+The bridge never
 posts `/interrupt`: the pinned core route checks a queue snapshot and then
 interrupts globally, so even a prompt ID does not make it race-free.
 
@@ -186,12 +192,7 @@ Callback teardown has a separate 10-second grace; late callback exit does not
 clean retained files. Callbacks must be cooperative async code; synchronous
 event-loop blocking cannot be hard-timed-out.
 
-The endpoint operator must **quarantine the owning worker/environment, reconcile
-the local prompt and readers or terminate that environment, and establish that
-they have stopped before cleanup or worker reuse**. Do not automatically retry
-the request or turn every handler exception into a safely reusable terminal
-provider job. Master-side provider status/reconciliation alone is not proof
-that a surviving local Comfy process or callback has stopped.
+</details>
 
 These docs describe the implementation, not a test result or live Runpod/provider
 or GPU end-to-end validation.

@@ -1,12 +1,10 @@
 # Runpod serverless workers (preview)
 
-A **Serverless (Runpod)** worker is a queue-based endpoint, not a permanent
-ComfyUI machine. Runpod chooses the actual GPU workers. This page describes the
-default **`legacy-image-v1`** profile: Distributed submits normal ComfyUI API
-workflows and collects returned image files. For image/audio collection and
-opt-in exact IMAGE returns, use [the `comfy-media-v1` profile](serverless-media.md)
-with the same **Distributed Collector** (`DistributedCollector`). The endpoint
-workers do not need the full ComfyUI-Distributed extension installed.
+A **Serverless (Runpod)** worker is a queue-based endpoint, not a permanent ComfyUI machine. Runpod chooses the actual GPU workers.
+
+- This page describes the default **`legacy-image-v1`** profile: Distributed submits normal ComfyUI API workflows and collects returned image files.
+- For image/audio collection and opt-in exact IMAGE returns, use [the `comfy-media-v1` profile](serverless-media.md) with the same **Distributed Collector** (`DistributedCollector`).
+- The endpoint workers do not need the full ComfyUI-Distributed extension installed.
 
 ## Setup
 
@@ -21,14 +19,20 @@ workers do not need the full ComfyUI-Distributed extension installed.
    Distributed as usual. Leave `audio` unconnected for this legacy profile.
    To collect without generating on the master, uncheck the master's checkbox in the **Distributed** panel (orchestrator-only mode).
 
-Keys are write-only. Leave the key field blank to retain a saved key, or select
-**Clear saved API key** to remove it. The checkbox is unavailable while the
-worker is enabled, so turn the worker off first. A saved key is required before
-enabling a worker. Use HTTPS or a trusted local connection when
-entering keys. Like ComfyUI itself, the panel must not be exposed to untrusted
-users: anyone able to queue arbitrary workflows can run code and spend endpoint credits.
+**API keys and security**
+
+- Anyone able to queue arbitrary workflows can run code and spend endpoint credits. Like ComfyUI itself, the panel must not be exposed to untrusted users.
+- Use HTTPS or a trusted local connection when entering keys.
+- Keys are write-only. Leave the key field blank to retain a saved key.
+- A saved key is required before enabling a worker.
+- To remove a key, select **Clear saved API key**. The checkbox is unavailable while the worker is enabled, so turn the worker off first.
 
 ## Endpoint contract
+
+The endpoint takes a generic `workflow` plus `images` input and returns image records in `output.images`. A custom handler must follow this contract.
+
+<details>
+<summary>Request and result format</summary>
 
 The endpoint must accept this generic input shape; named application modes are
 not used:
@@ -75,6 +79,8 @@ A Runpod job marked `COMPLETED` is still rejected if `output.error` or
 artifacts are invalid. Failures are surfaced rather than silently returning an
 incomplete serverless batch.
 
+</details>
+
 ## Scheduling and cancellation
 
 - **Images per run** (1–16) is how many separate Runpod jobs this worker submits
@@ -107,20 +113,33 @@ incomplete serverless batch.
 
 ## Persistence and recovery
 
-Credentials live outside `gpu_config.json` and Git in the master ComfyUI user
-folder under `distributed/serverless/credentials.json`, with restrictive POSIX
-permissions. They are omitted from public configuration, workflow exports, and
-browser configuration state. The first version requires a POSIX (Linux/macOS)
-master for serverless secret storage; existing non-serverless workers remain
-available on Windows.
+- Storing serverless secrets requires a POSIX (Linux/macOS) master. Existing non-serverless workers remain available on Windows.
+- A restarted master cannot resume an interrupted collector, and does not automatically resubmit jobs.
+- Unresolved jobs keep the worker's settings locked until they are reconciled.
+- **Disabling a worker does not cancel its jobs.** Cancellation is best-effort, so check Runpod if in doubt.
+
+<details>
+<summary>Where state is kept and what survives a restart</summary>
+
+**Secrets**
+
+Credentials live outside `gpu_config.json` and Git in the master ComfyUI user folder under `distributed/serverless/credentials.json`, with restrictive POSIX permissions. They are omitted from public configuration, workflow exports, and browser configuration state. The first version requires a POSIX (Linux/macOS) master for serverless secret storage.
+
+**Job ledger**
 
 `distributed/serverless/jobs.json` records provider job IDs and sanitized states,
 not image data, workflow payloads, or API keys. A restarted master cannot resume
-an interrupted collector. It does not automatically resubmit jobs. Retained
+an interrupted collector. It does not automatically resubmit jobs.
+
+**After a restart**
+
+Retained
 IDs are available through `/distributed/serverless/status/<worker_id>`; the worker's
 cancel action can request cancellation of known pre-restart jobs. If no job ID
 was received, check Runpod manually. Cancellation is best-effort and may race
 with completion; `CANCEL_REQUESTED` is not a provider-confirmed cancellation.
+
+**Unresolved records**
 
 Unresolved records protect the worker's endpoint, API key, worker type,
 and deletion even when no local task remains. Disabling the worker is still allowed;
@@ -128,9 +147,14 @@ it does not cancel existing jobs. On restart, never-submitted `WAITING` slots ar
 closed locally, while interrupted `SUBMITTING` records without IDs become
 `UNKNOWN` and remain protected.
 
+</details>
+
 ### Reconcile or acknowledge recovery
 
-Recovery uses the same trusted-master API as the panel; it never resubmits a job.
+Recovery uses the same trusted-master API as the panel; it never resubmits a job. Before you resolve a job by hand, verify on Runpod that it is no longer running or queued: an unverified job can still be billable.
+
+<details>
+<summary>Recovery steps</summary>
 
 1. Read `GET /distributed/serverless/status/<worker_id>`. The `jobs` list includes
    every unresolved record with its local `record_id`, provider `job_id` (if
@@ -160,6 +184,8 @@ Recovery uses the same trusted-master API as the panel; it never resubmits a job
 
 Worker setting changes become available once all its local tasks and unresolved records
 are finished. No credentials or ledger files need to be edited by hand.
+
+</details>
 
 ## Legacy profile limits
 

@@ -2,6 +2,8 @@
 
 **Accelerated Creative Video Upscaler On Runpod:**
 
+The pod template is published by the upstream project and has not been checked against this fork. Make sure the pod's `custom_nodes/ComfyUI-Distributed` is the same version as on your other machines.
+
 1. Use the [ComfyUI Distributed Pod](https://console.runpod.io/deploy?template=m21ynvo8yo&ref=0bw29uf3ug0p) template.
 2. Filter instances by CUDA 12.8 (add filter in Additional Filters at the top of the page).
 3. Choose 4x 5090s
@@ -15,6 +17,6 @@
 7. In ComfyUI, open the **Distributed** panel on the left.
 > If you set SAGE_ATTENTION to true, add `--use-sage-attention` to **Extra arguments** on the workers.
 8. Launch the workers.
-9. [Load the workflow.](https://github.com/robertvoy/ComfyUI-Distributed/blob/main/workflows/distributed-upscale-video.json)
+9. [Load the workflow.](../workflows/distributed-upscale-video.json)
 10. Upload video, add prompt and run workflow.
 11. Right-click the Video Combine node and click Save Preview to save the video.

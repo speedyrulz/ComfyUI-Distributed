@@ -11,9 +11,9 @@ that API; there is no V1 registration fallback.
   optional `transfer_format` / `transfer_quality` inputs and per-GPU outputs.
   Existing execution algorithms remain in the private collector, utilities and
   upscale modules.
-- The package now registers twelve nodes. Distributed Image List Start, End and
-  Get Value, and the internal Distributed Worker Sink (hidden from search), are
-  V3-only and have no V1 form.
+- The package now registers thirteen nodes. Distributed Batch Size, Distributed
+  Image List Start, End and Get Value, and the internal Distributed Worker Sink
+  (hidden from search), are V3-only and have no V1 form.
 - The image/audio dividers explicitly declare ten typed outputs. Their existing
   frontend extensions still show only the selected number of outputs. This
   replaces the V1 `ByPassTypeTuple` indexing workaround without changing saved
