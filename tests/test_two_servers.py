@@ -206,6 +206,26 @@ def test_front_run_does_not_overtake_an_upscale_its_worker_waits_for(servers):
     assert _finish_order(cluster, 2) == (runs[1:], [82, 84]), cluster.logs()
 
 
+def test_waiting_load_balanced_run_is_not_stuck_behind_a_later_upscale(servers):
+    """Orchestrator-only: the master waits for the worker, which must not already wait for the upscale."""
+    cluster = servers[0]
+    master, (worker,), ids = cluster.master, cluster.workers, cluster.worker_ids
+    _queue(worker, local_prompt(86, 60.0, gate="handout"))
+    _wait_until(cluster, lambda: worker.queued_ids("running"), "the worker is busy")
+    first, second = [_queue(master, seed_prompt(seed, load_balance=True), ids, delegate_master=True)
+                     for seed in (87, 88)]
+    _wait_until(cluster, lambda: master.queued_ids("running") == [first["prompt_id"]], "the master waits for a worker")
+    upscale = _queue(master, upscale_prompt(89), ids)
+
+    worker.open_gate("handout")
+    runs = [run["prompt_id"] for run in (first, second, upscale)]
+    entries = [master.wait_history(run, timeout=20) for run in runs]
+    # DistributedSeed on the first worker adds 1.
+    assert [master.read_seeds(entry) for entry in entries] == [[88], [89], [89]], cluster.logs()
+    _wait_until(cluster, lambda: worker.finished_seeds()[-4:] == [86, 87, 88, 89], "the worker keeps the order")
+    assert _finish_order(cluster, 3)[0] == runs, cluster.logs()
+
+
 # Kills the shared worker: tests that need it go above.
 def test_killed_worker_leaves_the_master_result(servers):
     cluster = servers[0]

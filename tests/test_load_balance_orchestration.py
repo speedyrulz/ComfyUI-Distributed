@@ -1,5 +1,6 @@
 """Queue orchestration keeps a load-balanced run waiting when every GPU is busy."""
 import asyncio
+import contextlib
 import importlib.util
 import json
 import sys
@@ -14,6 +15,18 @@ class FakeLoadBalanceQueue:
     def __init__(self):
         self.records = []
         self.queued = []
+
+    async def wait_for_upscales(self, workers, sent_only=False):
+        pass
+
+    def upscale_targets(self):
+        return set()
+
+    def sending_upscale(self, workers):
+        return contextlib.nullcontext()
+
+    async def hand_out_before_upscale(self, window, held, timeout):
+        pass
 
     def register(self, record):
         self.records.append(record)
@@ -50,6 +63,7 @@ class FakePendingRun:
         self.master_may_run = master_may_run
         self.prepare_for_worker = prepare_for_worker
         self.send_to_worker = send_to_worker
+        self.delivered = False
         self.requeue_as_delegate = requeue_as_delegate
         self.unresolved = None
         self.cancelled = False
