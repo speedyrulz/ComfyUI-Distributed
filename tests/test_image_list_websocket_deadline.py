@@ -19,7 +19,7 @@ def _load_dispatch_module():
 
     for suffix in ("", ".api", ".api.orchestration", ".utils"):
         package = types.ModuleType(package_name + suffix)
-        package.__path__ = []
+        package.__path__ = [str(module_path.parent)] if suffix == ".api.orchestration" else []
         package_modules[package_name + suffix] = package
 
     logging_module = types.ModuleType(f"{package_name}.utils.logging")

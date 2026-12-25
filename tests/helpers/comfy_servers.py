@@ -41,6 +41,22 @@ import time
 
 import torch
 import comfy.model_management
+import folder_paths
+
+
+class DistTestModel:
+    """Names a checkpoint file without loading it."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"images": ("IMAGE",), "ckpt_name": (folder_paths.get_filename_list("checkpoints"),)}}
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "passthrough"
+    CATEGORY = "testing"
+
+    def passthrough(self, images, ckpt_name):
+        return (images,)
 
 
 class DistTestImage:
@@ -64,7 +80,7 @@ class DistTestImage:
         return (torch.full((1, 16, 16, 3), (seed % 256 + 0.25) / 255.0),)
 
 
-NODE_CLASS_MAPPINGS = {"DistTestImage": DistTestImage}
+NODE_CLASS_MAPPINGS = {"DistTestImage": DistTestImage, "DistTestModel": DistTestModel}
 '''
 
 # Requests stay on this machine whatever proxy the environment names.

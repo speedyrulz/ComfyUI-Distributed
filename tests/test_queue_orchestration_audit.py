@@ -1,5 +1,6 @@
 """Load-balanced orchestration: the collect-only master prompt is validated before a worker gets
 the run, and the master's own queue depth is read locally instead of over HTTP."""
+import asyncio
 import importlib.util
 import json
 import sys
@@ -65,8 +66,8 @@ class _OrchestrationCase(unittest.IsolatedAsyncioTestCase):
             "3": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "local"}},
         }
 
-    async def _run(self):
-        return await self.q.orchestrate_distributed_execution(self.prompt, None, "client")
+    async def _run(self, **kwargs):
+        return await self.q.orchestrate_distributed_execution(self.prompt, None, "client", **kwargs)
 
 
 class DelegatePromptValidationTests(_OrchestrationCase):
@@ -112,7 +113,7 @@ class DelegatePromptValidationTests(_OrchestrationCase):
 class SharedRunTests(_OrchestrationCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.preflight = AsyncMock(side_effect=lambda workers, _build, _policy: (workers, {}))
+        self.preflight = AsyncMock(side_effect=lambda workers, _build, _policy, **_: (workers, {}))
         self.q.preflight_workers = self.preflight
 
     async def test_batch_shares_add_up_when_another_run_records_speeds_meanwhile(self):
@@ -224,6 +225,74 @@ class OrchestrationLimitsTests(unittest.TestCase):
                 self.assertEqual(limits[3], default)
         limits = q._resolve_orchestration_limits({"settings": {"media_sync_timeout_seconds": 12.5}})
         self.assertEqual(limits[3], 12.5)
+
+
+class _Refused(RuntimeError):
+    worker_rejected = True
+
+
+class _HttpRefused(Exception):
+    """Shaped like aiohttp.ClientResponseError: str() has the URL, .message does not."""
+
+    status = 400
+    message = "Bad Request: node 3: Value not in list"
+
+    def __str__(self):
+        return "400, message='Bad Request', url='http://user:secret@10.0.0.9:8188/prompt'"
+
+
+class AmbiguousDispatchError(RuntimeError):
+    pass
+
+
+class DispatchFailureNoticeTests(_OrchestrationCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.notices = self.q.run_notices
+        self.notices.reset()
+        self.workers = [dict(self.worker, id=f"w{index}", name=f"Worker {index}", port=8188 + index)
+                        for index in range(1, 7)]
+        self.q.load_config = lambda: {"workers": self.workers, "settings": self.settings}
+        self.q.cancel_runs = AsyncMock()
+        self.q.queue_prompt_payload = AsyncMock(return_value={"prompt_id": "p", "number": 1})
+        self.outcomes = {
+            "w2": _Refused("Worker rejected websocket dispatch. | node_errors={'3': 'no'}"),
+            "w3": _HttpRefused(),
+            "w4": AmbiguousDispatchError("closed before acknowledgement http://user:secret@h"),
+            "w5": OSError("cannot connect to http://user:secret@10.0.0.9:8188"),
+            "w6": asyncio.CancelledError(),
+        }
+
+        async def send(worker, *_args, **_kwargs):
+            outcome = self.outcomes.get(worker["id"])
+            if outcome is not None:
+                raise outcome
+            return f"prompt-{worker['id']}"
+
+        self.q.dispatch_worker_prompt = send
+        self.prompt["2"]["inputs"]["load_balance"] = False
+
+    async def test_each_failed_worker_is_noted_before_the_run_is_refused(self):
+        run = self.notices.Run()
+        with self.assertRaises(_Refused):
+            await self._run(notice_run=run)
+
+        notices = self.notices.snapshot()
+        self.assertEqual({key: (value["code"], value["level"]) for key, value in notices.items()}, {
+            "w2": ("rejected", "failed"), "w3": ("rejected", "failed"),
+            "w4": ("maybe_accepted", "failed"), "w5": ("send_failed", "failed"),
+        })
+        self.assertEqual(notices["w3"]["message"], "rejected the prompt: Bad Request: node 3: Value not in list")
+        self.assertIn("node_errors", notices["w2"]["message"])
+        self.assertNotIn("secret", json.dumps(notices))
+        self.assertEqual(sorted(entry["id"] for entry in self.notices.skipped(run)), ["w2", "w3", "w4", "w5"])
+
+    async def test_the_next_run_clears_them(self):
+        with self.assertRaises(_Refused):
+            await self._run()
+        self.outcomes = {}
+        await self._run()
+        self.assertEqual(self.notices.snapshot(), {})
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ def _load_dispatch_module():
     sys.modules[f"{package_name}.api"] = api_pkg
 
     orch_pkg = types.ModuleType(f"{package_name}.api.orchestration")
-    orch_pkg.__path__ = []
+    orch_pkg.__path__ = [str(module_path.parent)]  # real, so run_notices resolves
     sys.modules[f"{package_name}.api.orchestration"] = orch_pkg
 
     utils_pkg = types.ModuleType(f"{package_name}.utils")
@@ -709,6 +709,27 @@ class ImageListDirectWorkerResolutionTests(unittest.TestCase):
 
     def test_explicit_serverless_selection_is_excluded(self):
         self.assertEqual(prompt_transform._resolve_direct_workers_for_image_list(self.config, ["serverless"]), [])
+
+
+class OfflineNoticeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_offline_workers_are_noted_for_their_run(self):
+        notices = dispatch.run_notices
+        notices.reset()
+        workers = [{"id": "w1", "name": "One"}, {"id": "w2", "name": "Two"}]
+        run = notices.Run()
+        notices.begin(run, workers)
+
+        async def probe(worker, *_args):
+            return worker, worker["id"] == "w1"
+
+        with patch.object(dispatch, "_probe_worker_active", probe):
+            active, _ = await dispatch.select_active_workers(workers, False, False, notice_run=run)
+
+        self.assertEqual([worker["id"] for worker in active], ["w1"])
+        self.assertEqual(list(notices.snapshot()), ["w2"])
+        entry = notices.skipped(run)[0]
+        self.assertEqual((entry["id"], entry["name"], entry["code"], entry["level"]),
+                         ("w2", "Two", "offline", "skipped"))
 
 
 if __name__ == "__main__":

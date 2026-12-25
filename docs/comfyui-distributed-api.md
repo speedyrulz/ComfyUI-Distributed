@@ -129,7 +129,10 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
   "number": 12,
   "node_errors": {},
   "worker_count": 2,
-  "auto_prepare_supported": true
+  "auto_prepare_supported": true,
+  "skipped_workers": [
+    {"id": "2", "name": "Box B", "code": "offline", "level": "skipped", "message": "offline: it did not answer the master"}
+  ]
 }
 ```
 
@@ -138,6 +141,7 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
 - `node_errors` — ComfyUI's validation errors per node; empty when the prompt is valid.
 - `worker_count` — number of workers that received a dispatched prompt (only those that passed the health check).
 - `auto_prepare_supported` — always `true`; kept for older clients.
+- `skipped_workers` — the direct workers this run left out or lost before the answer, `[]` when none. Each has `id`, `name`, `code`, `level`, `message` and, for `missing_models`, `models` and `models_total` (see [notices](#worker-notices)). The key is absent for a browser request from another website. What happens later (during the run, or to a run waiting for a free worker) shows only in `GET /distributed/worker_status`. An error answer does not have the key; read the reasons from that route.
 
 ### Status Codes
 
@@ -291,11 +295,44 @@ The state of each direct (not serverless) worker that is enabled or still launch
   - `unconfigured` — a remote or cloud worker with no host; it is not called.
 - `queue_remaining` — the worker's queue length; `0` unless it is online and reported one.
 - `age_ms` — how old the answer is, or `null` if there is none.
+- `notice` — present only when a recent run left the worker out or lost it. It is there in every `state`.
 - More fields may be added to an entry; ignore the ones you do not know.
 
 Callers share one probe per worker, and a result under 0.8 seconds old is reused. The route waits about 0.8 seconds for probes; a worker that is slower keeps its previous result for up to about 10 seconds, then shows `checking`. With `?fresh=1` it waits for a probe of every worker sent after the request (each has a 3 second limit). `settings.worker_probe_concurrency` limits how many run at once, so with many unreachable workers an answer can take longer with `fresh=1`, or show `checking` without it.
 
 `online` means only that `/prompt` answered. It does not check the ComfyUI-Distributed routes a run uses.
+
+#### Worker notices
+
+```json
+{
+  "id": "9f0c...", "code": "missing_models", "level": "skipped", "age_ms": 5400,
+  "message": "missing model x.safetensors (and 1 more)",
+  "models": [{"class_type": "LoraLoader", "node_id": "7", "input": "lora_name", "value": "x.safetensors",
+              "folder": "loras", "on_master": true}],
+  "models_total": 2
+}
+```
+
+- `id` — unique per notice.
+- `age_ms` — how old the notice is, by the master's clock.
+- `level` — `skipped`: the run went on without the worker. `failed`: the worker was meant to do work, or the run was refused because of it.
+- `code`:
+
+| `code` | `level` | Meaning |
+| --- | --- | --- |
+| `offline` | `skipped` | It did not answer. |
+| `missing_models` | `skipped`; `failed` with `model_preflight` `fail` | It does not have a model, or another dropdown value, that the workflow names. |
+| `rejected` | `failed`; `skipped` when load balancing goes on with another participant | It refused the prompt. |
+| `send_failed` | `failed` | The prompt could not be sent. |
+| `maybe_accepted` | `failed` | It did not confirm the prompt and may be running it. |
+| `no_result` | `failed` | The Collector stopped waiting for its result. |
+| `worker_error` | `failed` | Its run failed. |
+
+- `message` — plain text of up to 300 characters. For `rejected` and `worker_error` it can include the worker's own error text, so show it as text, not markup.
+- `models`, `models_total` — only for `missing_models`: up to 50 entries, and the full count. `folder` is the model folder, or `null` unless exactly one folder on the master has the file. `on_master` says whether the master offers the value.
+
+A new run clears the notices of the workers it requests. With several runs queued (a batch count above 1), a failure in an earlier one is still recorded, unless a later run already has its own notice for that worker. Notices are kept in memory only, so a restart of the master drops them. There is none for serverless workers, for a worker that load balancing simply did not choose, or for a run you cancel. Only Collector runs report `no_result` and `worker_error`.
 
 ### `POST /distributed/worker/interrupt` and `POST /distributed/worker/clear_memory`
 

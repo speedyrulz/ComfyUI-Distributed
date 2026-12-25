@@ -78,7 +78,7 @@ class FakePromptQueue:
 def _load_module(prompt_queue):
     for suffix in ("", ".api", ".api.orchestration", ".utils"):
         package = types.ModuleType(PKG + suffix)
-        package.__path__ = []
+        package.__path__ = [str(ROOT / "api" / "orchestration")] if suffix == ".api.orchestration" else []
         sys.modules[PKG + suffix] = package
     ps = types.SimpleNamespace(prompt_queue=prompt_queue)
     sys.modules["server"] = _module("server", PromptServer=types.SimpleNamespace(instance=ps))
@@ -1058,6 +1058,93 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
         first = self.lb.get_load_balance_queue(self.ps)
         self.assertIs(first, self.lb.get_load_balance_queue(self.ps))
         self.assertIs(first._prompt_queue(), self.prompt_queue)
+
+
+class _Refused(RuntimeError):
+    worker_rejected = True
+
+
+class NoticeTests(unittest.IsolatedAsyncioTestCase):
+    """What the panel is told when a hand-off fails."""
+
+    asyncSetUp = LoadBalanceQueueTests.asyncSetUp
+
+    def _run_with(self, outcomes, *, master_may_run=False, workers=None):
+        notices = self.lb.run_notices
+        notices.reset()
+        run = notices.Run()
+        workers = workers or self.workers
+        notices.begin(run, workers)
+
+        async def send(worker, _payload):
+            self.dispatched.append(worker["id"])
+            if outcomes:
+                outcome = outcomes.pop(0)
+                if outcome is not None:
+                    raise outcome
+
+        async def done(*_args):
+            return None
+
+        record = self.lb.PendingRun("p1", ["job-p1"], workers, master_may_run, done, send, done)
+        record.notice_run = run
+        self.pending_jobs["job-p1"] = asyncio.Queue()
+        self.prompt_queue.put((1, "p1", {}, {}, [], {}))
+        self.queue.register(record)
+        self.queue.mark_queued(record)
+        return notices, record
+
+    async def _cycle(self):
+        self.queue._recent_dispatch.clear()
+        await self.queue.run_cycle()
+
+    def _summary(self, notices):
+        return {key: (value["code"], value["level"]) for key, value in notices.snapshot().items()}
+
+    async def test_rejection_is_skipped_while_another_can_run_and_failed_when_none_can(self):
+        notices, _ = self._run_with([_Refused("no such node"), _Refused("no such node")])
+        self.remaining = {"w1": 0, "w2": 1}
+        await self._cycle()
+        self.assertEqual(self._summary(notices), {"w1": ("rejected", "skipped")})
+        self.remaining = {"w1": 1, "w2": 0}
+        await self._cycle()
+        self.assertEqual(self._summary(notices)["w2"], ("rejected", "failed"))
+
+    async def test_a_later_successful_retry_leaves_no_notice(self):
+        notices, record = self._run_with([OSError("http://user:secret@w1"), None], workers=self.workers[:1])
+        self.remaining = {"w1": 0}
+        await self._cycle()
+        self.assertEqual(self._summary(notices), {"w1": ("send_failed", "failed")})
+        self.assertNotIn("secret", str(notices.snapshot()))
+        await self._cycle()
+        self.assertEqual(self.dispatched, ["w1", "w1"])
+        self.assertEqual(notices.snapshot(), {})
+        self.assertEqual(notices.skipped(record.notice_run), [])
+
+    async def test_a_run_cancelled_during_the_hand_off_notes_nothing(self):
+        for outcome in (OSError("down"), _Refused("no"), self.lb.AmbiguousDispatchError("lost")):
+            with self.subTest(outcome=type(outcome).__name__):
+                await self.asyncSetUp()
+                notices, record = self._run_with([], workers=self.workers[:1])
+
+                async def send(_worker, _payload):
+                    record.cancelled = True
+                    raise outcome
+
+                record.send_to_worker = send
+                self.remaining = {"w1": 0}
+                await self._cycle()
+                self.assertEqual(notices.snapshot(), {})
+
+    async def test_ambiguous_submission_is_noted_until_the_worker_confirms_it(self):
+        notices, record = self._run_with([self.lb.AmbiguousDispatchError("lost")], workers=self.workers[:1])
+        self.remaining = {"w1": 0}
+        await self._cycle()
+        self.assertEqual(self._summary(notices), {"w1": ("maybe_accepted", "failed")})
+        self.queue.result_delivered("job-p1")
+        await self._cycle()
+        self.assertIsNone(record.unresolved)
+        self.assertEqual(notices.snapshot(), {})
 
 
 if __name__ == "__main__":

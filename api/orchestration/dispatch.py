@@ -6,6 +6,7 @@ import aiohttp
 
 from ...utils.logging import debug_log, log
 from ...utils.network import build_worker_url, get_client_session, probe_worker
+from . import run_notices
 # Must match image_list.runtime.PROTOCOL_VERSION (kept local so this module
 # stays importable without the image-list runtime; a test pins them equal).
 IMAGE_LIST_PROTOCOL_VERSION = 2
@@ -467,6 +468,7 @@ async def select_active_workers(
     trace_execution_id=None,
     probe_concurrency=8,
     depth_cache=None,
+    notice_run=None,
 ):
     """Probe workers and return (active_workers, updated_delegate_master).
 
@@ -495,6 +497,7 @@ async def select_active_workers(
         if is_active:
             active_workers.append(worker)
         else:
+            run_notices.note(notice_run, worker["id"], "offline", "offline: it did not answer the master")
             if trace_execution_id:
                 trace_info(trace_execution_id, f"Worker {worker['name']} ({worker['id']}) is offline, skipping.")
             else:

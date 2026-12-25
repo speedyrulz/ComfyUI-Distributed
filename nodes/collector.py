@@ -1059,6 +1059,19 @@ class DistributedCollectorNode:
             debug_log(f"Collector probe failed for worker {wid}: {e}")
         return False
 
+    @staticmethod
+    def _note_no_result(multi_job_id, worker_ids):
+        """Tell the panel which workers the Collector gave up on (not after a user's interrupt)."""
+        try:
+            if getattr(comfy.model_management, "processing_interrupted", lambda: False)():
+                return
+            from ..api.orchestration import run_notices
+            for worker_id in worker_ids:
+                run_notices.note_job(multi_job_id, worker_id, "no_result",
+                                     "sent no result in time, so the run stopped waiting for it")
+        except Exception as exc:
+            debug_log(f"Collector - Run notice not recorded: {exc}")
+
     async def _collect_on_master(self, images, audio, multi_job_id, enabled_worker_ids, delegate_only,
                                  transfer_format):
         """Master mode: collect images and audio from the expected workers."""
@@ -1302,6 +1315,7 @@ class DistributedCollectorNode:
                                     break
                     for item in remaining_items:
                         consume_result(item)
+                    self._note_no_result(multi_job_id, sorted(missing_regular - workers_done))
                     break
 
             if exact_requested and workers_done != expected_workers:
