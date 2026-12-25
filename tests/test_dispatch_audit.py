@@ -24,7 +24,7 @@ def _load_dispatch():
             del sys.modules[name]
     for suffix in ("", ".api", ".api.orchestration", ".utils"):
         package = types.ModuleType(PKG + suffix)
-        package.__path__ = []
+        package.__path__ = [str(ROOT / "api" / "orchestration")] if suffix == ".api.orchestration" else []
         sys.modules[PKG + suffix] = package
     logging_module = types.ModuleType(PKG + ".utils.logging")
     logging_module.debug_log = lambda *_args, **_kwargs: None

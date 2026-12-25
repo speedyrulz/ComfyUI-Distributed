@@ -95,15 +95,50 @@ def test_clear_memory_goes_through_the_master(servers):
     assert answer == {"status": "success"}
 
 
+def _queue_run(cluster, prompt):
+    body = {"prompt": prompt, "client_id": "two-servers", "enabled_worker_ids": cluster.worker_ids}
+    answer = cluster.master.json("/distributed/queue", body, timeout=60)
+    return answer, cluster.master.wait_history(answer["prompt_id"])
+
+
+def test_worker_without_the_model_is_skipped_and_says_so(servers):
+    cluster = servers[0]
+    folder = cluster.master.base / "models" / "checkpoints"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "only_master.safetensors").write_bytes(b"not a model")
+    prompt = seed_prompt(50)
+    prompt["5"] = {"class_type": "DistTestModel",
+                   "inputs": {"images": ["2", 0], "ckpt_name": "only_master.safetensors"}}
+    prompt["3"]["inputs"]["images"] = ["5", 0]
+
+    answer, entry = _queue_run(cluster, prompt)
+
+    assert cluster.master.read_seeds(entry) == [50], cluster.logs()
+    (skipped,) = answer["skipped_workers"]
+    assert (skipped["id"], skipped["code"], skipped["level"], skipped["models_total"]) == (
+        "w1", "missing_models", "skipped", 1), cluster.logs()
+    assert skipped["message"] == "missing model only_master.safetensors"
+    assert skipped["models"] == [{"class_type": "DistTestModel", "node_id": "5", "input": "ckpt_name",
+                                  "value": "only_master.safetensors", "folder": "checkpoints", "on_master": True}]
+    assert _worker_status(cluster)["notice"]["code"] == "missing_models"
+
+    # The next run that includes the worker clears it.
+    answer, _ = _queue_run(cluster, seed_prompt(51))
+    assert answer["skipped_workers"] == []
+    assert "notice" not in _worker_status(cluster)
+
+
 # Kills the shared worker: tests that need it go above.
 def test_killed_worker_leaves_the_master_result(servers):
     cluster = servers[0]
     cluster.workers[0].kill()
 
-    entry = cluster.master.run(seed_prompt(90), cluster.worker_ids)
+    answer, entry = _queue_run(cluster, seed_prompt(90))
 
     assert cluster.master.read_seeds(entry) == [90], cluster.logs()
-    assert _worker_status(cluster)["state"] == "offline"
+    assert [(w["id"], w["code"]) for w in answer["skipped_workers"]] == [("w1", "offline")]
+    status = _worker_status(cluster)
+    assert (status["state"], status["notice"]["code"]) == ("offline", "offline")
 
 
 def test_nothing_written_to_the_repository_or_comfyui(servers):

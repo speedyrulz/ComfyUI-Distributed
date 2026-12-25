@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import sys
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -102,8 +103,71 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         usable, skipped = await self.run_preflight()
         self.assertEqual([w["id"] for w in usable], ["w1"])
         self.assertEqual(list(skipped), ["w2"])
-        self.assertIn("'flux.safetensors' is not an available ckpt_name", skipped["w2"][0])
-        self.assertTrue(any("Skipping worker w2" in line for line in self.pf.logs))
+        self.assertEqual(skipped["w2"], [{"class_type": "CheckpointLoaderSimple", "node_id": "1",
+                                          "input": "ckpt_name", "value": "flux.safetensors"}])
+        # The log line reads as it did when the problems were strings.
+        self.assertIn("[Distributed] Skipping worker w2: CheckpointLoaderSimple #1: "
+                      "'flux.safetensors' is not an available ckpt_name", self.pf.logs)
+
+    async def test_skipped_worker_gets_a_notice_listing_every_model(self):
+        class Loader:
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"ckpt_name": (["flux.safetensors", "both.safetensors"],)}}
+
+        listed = {"checkpoints": ["flux.safetensors", "both.safetensors"], "diffusion_models": ["both.safetensors"],
+                  "custom_nodes": ["flux.safetensors"]}
+        folder_paths = types.ModuleType("folder_paths")
+        folder_paths.folder_names_and_paths = listed
+        threads = []
+
+        def get_filename_list(category):
+            threads.append(threading.get_ident())
+            return listed[category]
+
+        folder_paths.get_filename_list = get_filename_list
+        master = types.ModuleType("nodes")
+        master.NODE_CLASS_MAPPINGS = {"CheckpointLoaderSimple": Loader}
+        prompt = {str(number): {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": name}}
+                  for number, name in enumerate(["flux.safetensors", "both.safetensors", "gone.safetensors"], 1)}
+        info = checkpoint_info("other.safetensors")
+        self.serve(w1={"CheckpointLoaderSimple": checkpoint_info(
+            "flux.safetensors", "both.safetensors", "gone.safetensors")}, w2={"CheckpointLoaderSimple": info})
+        notices = self.pf.run_notices
+        notices.reset()
+        run = notices.Run()
+        notices.begin(run, self.workers)
+
+        with mock.patch.dict(sys.modules, {"nodes": master, "folder_paths": folder_paths}):
+            await self.pf.preflight_workers(self.workers, lambda worker: prompt, "skip", notice_run=run)
+
+        notice = notices.snapshot()["w2"]
+        self.assertEqual((notice["code"], notice["level"], notice["message"], notice["models_total"]),
+                         ("missing_models", "skipped", "missing model flux.safetensors (and 2 more)", 3))
+        self.assertEqual([(m["value"], m["folder"], m["on_master"]) for m in notice["models"]], [
+            ("flux.safetensors", "checkpoints", True),
+            ("both.safetensors", None, True),       # two folders hold it: do not guess
+            ("gone.safetensors", None, False),
+        ])
+        self.assertNotIn(threading.get_ident(), threads)  # scanned off the event loop
+        self.assertEqual([entry["id"] for entry in notices.skipped(run)], ["w2"])
+
+    async def test_fail_policy_records_the_notice_before_it_raises(self):
+        self.serve(w1={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors")},
+                   w2={"CheckpointLoaderSimple": checkpoint_info("other.safetensors")})
+        self.pf.run_notices.reset()
+        with self.assertRaises(ValueError):
+            await self.run_preflight("fail")
+        self.assertEqual(self.pf.run_notices.snapshot()["w2"]["level"], "failed")
+
+    async def test_a_missing_option_is_not_called_a_model(self):
+        info = {"input": {"required": {"sampler_name": [["euler"]]}}}
+        self.serve(w1={"KSampler": info}, w2={"KSampler": info})
+        prompt = {"3": {"class_type": "KSampler", "inputs": {"sampler_name": "res_multistep"}}}
+        self.pf.run_notices.reset()
+        await self.run_preflight(prompt=prompt)
+        self.assertEqual(self.pf.run_notices.snapshot()["w1"]["message"],
+                         "does not offer 'res_multistep' for sampler_name")
 
     async def test_fail_policy_refuses_the_run_naming_worker_and_model(self):
         self.serve(w1={"CheckpointLoaderSimple": checkpoint_info("flux.safetensors")},

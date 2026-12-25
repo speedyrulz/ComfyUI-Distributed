@@ -25,6 +25,8 @@ except ImportError:
     def ensure_distributed_state():
         return None
 from .queue_request import parse_queue_request_payload
+from .request_guard import _rejection_reason
+from .orchestration import run_notices
 
 prompt_server = server.PromptServer.instance
 
@@ -288,6 +290,7 @@ async def distributed_queue_endpoint(request):
         return await handle_api_error(request, exc, 400)
 
     try:
+        notice_run = run_notices.Run()
         prompt_id, prompt_number, worker_count, node_errors = await orchestrate_distributed_execution(
             payload.prompt,
             payload.workflow_meta,
@@ -295,14 +298,20 @@ async def distributed_queue_endpoint(request):
             enabled_worker_ids=payload.enabled_worker_ids,
             delegate_master=payload.delegate_master,
             trace_execution_id=payload.trace_execution_id,
+            notice_run=notice_run,
         )
-        return web.json_response({
+        answer = {
             "prompt_id": prompt_id,
             "number": prompt_number,
             "node_errors": node_errors,
             "worker_count": worker_count,
             "auto_prepare_supported": True,
-        })
+        }
+        # Worker names and errors are not for other websites. Same test as
+        # cross_site_rejection, without logging a refusal: the run was queued.
+        if _rejection_reason(request) is None:
+            answer["skipped_workers"] = run_notices.skipped(notice_run)
+        return web.json_response(answer)
     except Exception as exc:
         validation_error = getattr(exc, "validation_error", None)
         if isinstance(validation_error, dict):
@@ -585,7 +594,20 @@ async def _worker_error_completion(request, data):
     )
     if queue_size is None:
         return await handle_api_error(request, "job not initialized", 404)
+    if message != run_notices.INTERRUPTED_MESSAGE:  # an interrupt is a cancel, not a failure
+        _note_worker_error(job_id.strip(), worker_id.strip(), description)
     return web.json_response({"status": "success"})
+
+
+def _note_worker_error(job_id, worker_id, description):
+    """Keep the report for the panel; the caller of this route is not trusted to name workers."""
+    try:
+        from ..utils.config import load_config
+        if any(str(worker.get("id")) == worker_id and worker.get("type") != "serverless"
+               for worker in load_config().get("workers", [])):
+            run_notices.note_job(job_id, worker_id, "worker_error", f"failed while running: {description}")
+    except Exception as exc:
+        debug_log(f"Run notice not recorded: {exc}")
 
 
 @server.PromptServer.instance.routes.post("/distributed/job_complete")

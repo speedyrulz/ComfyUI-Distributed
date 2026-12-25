@@ -64,7 +64,8 @@ def _load_job_routes_module():
     sys.modules[package_name] = root_pkg
 
     api_pkg = types.ModuleType(f"{package_name}.api")
-    api_pkg.__path__ = []
+    # The real api folder, so request_guard and run_notices resolve.
+    api_pkg.__path__ = [str(module_path.parent)]
     sys.modules[f"{package_name}.api"] = api_pkg
 
     utils_pkg = types.ModuleType(f"{package_name}.utils")
@@ -249,6 +250,17 @@ def _load_job_routes_module():
 job_routes = _load_job_routes_module()
 
 
+def _load_error_reporter():
+    path = Path(__file__).resolve().parents[2] / "workers" / "error_reporter.py"
+    spec = importlib.util.spec_from_file_location("dist_queue_error_reporter", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+describe_error = _load_error_reporter().describe_error
+
+
 class DistributedQueueEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_distributed_queue_happy_path_returns_prompt_metadata(self):
         request = _FakeRequest(
@@ -293,6 +305,82 @@ class DistributedQueueEndpointTests(unittest.IsolatedAsyncioTestCase):
         response = await job_routes.distributed_queue_endpoint(request)
         self.assertEqual(response.status, 400)
         self.assertIn("enabled_worker_ids", response.payload.get("message", "").lower())
+
+
+class _HeaderRequest(_FakeRequest):
+    path = "/distributed/queue"
+
+    def __init__(self, payload, headers):
+        super().__init__(payload)
+        self.headers = headers
+
+
+class SkippedWorkersTests(unittest.IsolatedAsyncioTestCase):
+    async def _queue(self, headers):
+        notices = job_routes.run_notices
+
+        async def orchestrate(*_args, notice_run, **_kwargs):
+            notices.begin(notice_run, [{"id": "w1", "name": "One"}])
+            notices.note(notice_run, "w1", "offline", "offline: it did not answer the master")
+            # A second run starting now must not empty this one's answer.
+            notices.begin(notices.Run(), [{"id": "w1"}])
+            return "prompt", 1, 0, {}
+
+        payload = {"prompt": {}, "enabled_worker_ids": ["w1"], "client_id": "c",
+                   "trace_execution_id": "chosen-by-the-caller"}
+        notices.reset()
+        with patch.object(job_routes, "orchestrate_distributed_execution", new=orchestrate):
+            response = await job_routes.distributed_queue_endpoint(_HeaderRequest(payload, headers))
+        self.assertEqual(response.status, 200)
+        return response.payload
+
+    async def test_headerless_and_same_origin_callers_get_this_runs_skipped_workers(self):
+        for headers in ({}, {"Sec-Fetch-Site": "same-origin"},
+                        {"Origin": "http://master:8188", "Host": "master:8188"}):
+            with self.subTest(headers=headers):
+                self.assertEqual((await self._queue(headers))["skipped_workers"], [
+                    {"id": "w1", "name": "One", "code": "offline", "level": "skipped",
+                     "message": "offline: it did not answer the master"}])
+
+    async def test_another_website_does_not_get_them(self):
+        for headers in ({"Sec-Fetch-Site": "cross-site"}, {"Origin": "http://evil", "Host": "master:8188"}):
+            with self.subTest(headers=headers):
+                body = await self._queue(headers)
+                self.assertNotIn("skipped_workers", body)
+                self.assertEqual(body["prompt_id"], "prompt")
+
+
+class WorkerErrorNoticeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.notices = job_routes.run_notices
+        self.notices.reset()
+        job_routes.prompt_server.distributed_jobs_lock = asyncio.Lock()
+        job_routes.prompt_server.distributed_pending_jobs = {"job-1": asyncio.Queue()}
+        config = types.ModuleType("dist_api_queue_testpkg.utils.config")
+        config.load_config = lambda: {"workers": [{"id": "w1"}, {"id": "pool", "type": "serverless"}]}
+        patcher = patch.dict(sys.modules, {config.__name__: config})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def _report(self, worker_id, job_id="job-1", message="boom http://user:secret@host/x <b>"):
+        return await job_routes.job_complete_endpoint(_FakeRequest(
+            {"job_id": job_id, "worker_id": worker_id, "is_last": True,
+             "worker_error": {"message": message, "node_type": "KSampler", "node_id": "3"}}))
+
+    async def test_a_configured_workers_error_is_noted(self):
+        self.assertEqual((await self._report("w1")).status, 200)
+        notice = self.notices.snapshot()["w1"]
+        self.assertEqual((notice["code"], notice["level"]), ("worker_error", "failed"))
+        self.assertEqual(notice["message"], "failed while running: boom http://host/x <b> (KSampler #3)")
+
+    async def test_unknown_ids_serverless_slots_missing_jobs_and_interrupts_are_not(self):
+        for worker_id in ("made-up", "pool", "serverless:pool:1"):
+            await self._report(worker_id)
+        with patch.object(job_routes, "JOB_INIT_GRACE_PERIOD", 0.0):
+            self.assertEqual((await self._report("w1", job_id="gone")).status, 404)
+        interrupted = describe_error("execution_interrupted", {})["message"]
+        self.assertEqual((await self._report("w1", message=interrupted)).status, 200)
+        self.assertEqual(self.notices.snapshot(), {})
 
 
 class JobCompleteAudioPayloadTests(unittest.IsolatedAsyncioTestCase):

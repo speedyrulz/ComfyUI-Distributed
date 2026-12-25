@@ -41,6 +41,7 @@ from .orchestration.prompt_transform import (
 from .orchestration.collector_queues import register_queue_owner, release_queues
 from .orchestration.worker_runs import cancel_runs, get_tracker
 from .orchestration.model_preflight import preflight_workers, resolve_policy
+from .orchestration import run_notices
 from ..image_list.runtime import validate_image_list_regions, _has_selected_serverless_workers
 from ..image_list.execution_plan import prepare_image_list_execution
 
@@ -355,7 +356,7 @@ async def _prepare_worker_payload(
 
 def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_run, master_url, config,
                           workflow_meta, client_id, use_websocket, media_sync_timeout_seconds,
-                          execution_trace_id, dispatched_worker=None, prompt_id=None):
+                          execution_trace_id, dispatched_worker=None, prompt_id=None, notice_run=None):
     """Register a load-balanced run with the next-free-GPU dispatcher.
 
     Returns the prompt id the run is tracked under. Without ``dispatched_worker``
@@ -419,6 +420,7 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
         requeue_as_delegate,
         trace_execution_id=execution_trace_id,
     )
+    record.notice_run = notice_run
     if dispatched_worker is not None:
         get_load_balance_queue().register_dispatched(record, dispatched_worker)
     else:
@@ -462,6 +464,7 @@ async def orchestrate_distributed_execution(
     enabled_worker_ids=None,
     delegate_master=None,
     trace_execution_id=None,
+    notice_run=None,
 ):
     """Core orchestration logic for the /distributed/queue endpoint.
 
@@ -470,6 +473,7 @@ async def orchestrate_distributed_execution(
     """
     ensure_distributed_state()
     execution_trace_id = trace_execution_id or _generate_execution_trace_id()
+    notice_run = notice_run or run_notices.Run()
 
     config = load_config()
     if delegate_master is None:
@@ -530,6 +534,7 @@ async def orchestrate_distributed_execution(
             # integer keys to strings), before probing or dispatching workers.
             for node_id in prompt_obj:
                 identifier(node_id)
+    run_notices.begin(notice_run, workers)
     load_balance_requested = _prompt_requests_load_balance(prompt_index)
     trace_debug(
         execution_trace_id,
@@ -565,6 +570,7 @@ async def orchestrate_distributed_execution(
         False if image_list_mode else delegate_master,
         trace_execution_id=execution_trace_id,
         probe_concurrency=worker_probe_concurrency,
+        notice_run=notice_run,
         **({"depth_cache": depth_cache} if single_probe else {}),
     )
     if image_list_mode:
@@ -604,7 +610,7 @@ async def orchestrate_distributed_execution(
                 )
 
             active_workers, models_missing = await preflight_workers(
-                active_workers, build_preflight_prompt, model_policy)
+                active_workers, build_preflight_prompt, model_policy, notice_run=notice_run)
             if models_missing and not active_workers and delegate_master:
                 # Every worker was skipped: let the master run the workflow itself.
                 delegate_master = False
@@ -662,6 +668,8 @@ async def orchestrate_distributed_execution(
 
         def drop_candidates(unreachable):
             gone = {str(worker.get("id")) for worker in unreachable}
+            for worker_id in gone:
+                run_notices.note(notice_run, worker_id, "offline", "offline: its websocket did not answer the master")
             candidate_workers[:] = [w for w in candidate_workers if str(w.get("id")) not in gone]
             active_workers[:] = [w for w in active_workers if str(w.get("id")) not in gone]
 
@@ -747,6 +755,7 @@ async def orchestrate_distributed_execution(
 
     discovery_prefix = f"exec_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
     job_id_map = generate_job_id_map(prompt_index, discovery_prefix)
+    run_notices.bind_jobs(notice_run, job_id_map.values())
 
     if not job_id_map:
         trace_debug(execution_trace_id, "No distributed nodes detected; queueing prompt on master only.")
@@ -890,6 +899,7 @@ async def orchestrate_distributed_execution(
             media_sync_timeout_seconds=media_sync_timeout_seconds,
             execution_trace_id=execution_trace_id,
             dispatched_worker=hold_delegate_for_worker,
+            notice_run=notice_run,
         )
 
     # Remember each worker's prompt id so a cancel can reach it. A run handed
@@ -917,6 +927,9 @@ async def orchestrate_distributed_execution(
             if track_worker_runs:
                 dispatched_runs = [(worker, prompt) for (worker, _), prompt in zip(regular_payloads, results)
                                    if isinstance(prompt, str) and prompt]
+            for (worker, _), result in zip(regular_payloads, results):
+                if isinstance(result, Exception):
+                    run_notices.note_dispatch_failure(notice_run, worker["id"], result)
             if failures:
                 # Workers that already accepted the run would otherwise keep rendering it.
                 await cancel_runs(dispatched_runs)
@@ -958,6 +971,7 @@ async def orchestrate_distributed_execution(
             media_sync_timeout_seconds=media_sync_timeout_seconds,
             execution_trace_id=execution_trace_id,
             prompt_id=planned_prompt_id,
+            notice_run=notice_run,
         )
 
     try:

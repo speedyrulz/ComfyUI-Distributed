@@ -27,6 +27,7 @@ from ..workers.ports import allocate_worker_ports
 from .schemas import require_fields, validate_worker_id
 from .request_guard import same_origin_only
 from .orchestration.worker_status import WorkerStatusCache, is_unconfigured
+from .orchestration import run_notices
 from ..workers.detection import (
     get_machine_id,
     is_docker_environment,
@@ -722,6 +723,9 @@ async def get_worker_status_endpoint(request):
             concurrency,
             fresh=request.query.get("fresh") == "1",
         )
+        for worker_id, notice in run_notices.snapshot().items():
+            if worker_id in workers:
+                workers[worker_id]["notice"] = notice
         return web.json_response({"status": "success", "workers": workers})
     except Exception as e:
         return await handle_api_error(request, e, 500)

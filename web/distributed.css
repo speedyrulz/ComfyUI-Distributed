@@ -280,6 +280,49 @@
     margin-top: 2px;
 }
 
+/* Why the latest run left out or lost a worker, lined up under the status word. */
+.dist-worker-notice {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--dist-card-title);
+}
+
+.dist-worker-notice--shown {
+    margin: 0 12px 10px 42px;
+    padding-left: 8px;
+    border-left: 3px solid var(--master-badge-delegate-text);
+}
+
+.dist-worker-notice--failed {
+    border-left-color: var(--dist-focus-ring);
+}
+
+.dist-worker-notice__line {
+    display: block;
+    font-size: inherit;
+}
+
+.dist-worker-notice__summary {
+    margin-top: 4px;
+    cursor: pointer;
+}
+
+.dist-worker-notice__files {
+    margin: 4px 0;
+    padding-left: 16px;
+}
+
+.dist-worker-notice__files li {
+    margin-bottom: 4px;
+}
+
+.dist-worker-notice__file,
+.dist-worker-notice__where {
+    display: block;
+}
+
 .dist-panel-alert {
     margin-bottom: 12px;
     padding: 8px 12px;

@@ -3,6 +3,7 @@ import { normalizeWorkerUrl } from './urlUtils.js';
 import { isRemoteWorker } from './workerSettings.js';
 import { applyProbeResultToWorkerDot } from './workerUtils.js';
 import { setStatusLabel } from './ui/statusLabel.js';
+import { applyWorkerNotice } from './ui/workerNotice.js';
 
 export { normalizeWorkerUrl };
 
@@ -342,6 +343,11 @@ export async function checkWorkerStatus(extension, worker, fetchStatus = () => r
     }
 
     const state = entry?.state;
+    // Before the early return below: a notice comes with every state. A worker
+    // left out of the answer keeps what it has.
+    if (entry && state !== "unsupported") {
+        applyWorkerNotice(extension, worker, entry.notice);
+    }
     if (state === "online") {
         const queueRemaining = Number(entry.queue_remaining) || 0;
 

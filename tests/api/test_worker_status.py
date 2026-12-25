@@ -374,6 +374,33 @@ class CommandRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((body["status"], entry["state"], entry["queue_remaining"]), ("success", "online", 3))
         self.assertEqual(self.received, [("GET", "/prompt", "")])
 
+    async def test_status_route_adds_the_notice_in_every_state(self):
+        notices = routes.run_notices
+        notices.reset()
+        self.addCleanup(notices.reset)
+        self.workers[:] = [_worker(host="127.0.0.1", port=self.server.port), _worker("empty", host=""),
+                           _worker("slow", host="10.255.255.1"), _worker("fine", host="")]
+        for worker_id in ("w1", "empty", "slow", "gone"):
+            notices.note(None, worker_id, "offline", "offline")
+        self.reply = lambda: web.json_response({"exec_info": {"queue_remaining": 0}})
+
+        async def probe(url):
+            if "10.255" in url:
+                await asyncio.sleep(0.3)
+            return {"exec_info": {}}
+
+        cache = status.WorkerStatusCache(probe, network.build_worker_url)
+        manager = types.SimpleNamespace(processes={})
+        with patch.object(routes, "get_worker_manager", return_value=manager), \
+                patch.object(routes, "_worker_status_cache", cache), patch.object(status, "WAIT_SECONDS", 0.05):
+            response = await routes.get_worker_status_endpoint(_Request())
+
+        workers = json.loads(response.text)["workers"]
+        self.assertEqual({key: (entry["state"], "notice" in entry) for key, entry in workers.items()},
+                         {"w1": ("online", True), "empty": ("unconfigured", True),
+                          "slow": ("checking", True), "fine": ("unconfigured", False)})
+        self.assertEqual(set(workers["w1"]["notice"]), {"id", "code", "level", "message", "age_ms"})
+
 
 if __name__ == "__main__":
     unittest.main()

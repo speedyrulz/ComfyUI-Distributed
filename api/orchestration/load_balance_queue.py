@@ -49,6 +49,7 @@ import server
 
 from ...utils.logging import debug_log, log
 from ...utils.network import build_worker_url
+from . import run_notices
 from .dispatch import _probe_worker_queue
 from .dispatch import _select_idle_round_robin
 
@@ -275,6 +276,7 @@ class PendingRun:
         # async (worker) -> None: queue the delegate master prompt under prompt_id.
         self.requeue_as_delegate = requeue_as_delegate
         self.trace_execution_id = trace_execution_id
+        self.notice_run = None  # run_notices.Run of the request that queued this run
         self.assigned = None  # None | MASTER | worker dict
         self.claiming = False
         # False until the master prompt is actually in the ComfyUI queue; the
@@ -883,6 +885,7 @@ class LoadBalanceQueue:
         worker, item = record.unresolved, record.unresolved_item
         record.unresolved = None
         record.unresolved_item = None
+        run_notices.withdraw(record.notice_run, _worker_key(worker))
         log(f"[Distributed] Load balance: worker {_worker_key(worker)} {how}; run {record.prompt_id[:8]} is confirmed there")
         if record.cancelled:
             record._assign(worker)
@@ -929,6 +932,9 @@ class LoadBalanceQueue:
         key = _worker_key(worker)
         record.candidates = [candidate for candidate in record.candidates if _worker_key(candidate) != key]
         worker_label = f"{worker.get('name')} ({worker.get('id')})"
+        if not record.cancelled:
+            run_notices.note_dispatch_failure(record.notice_run, key, exc,
+                                              level="skipped" if record.candidates or record.master_may_run else None)
         if record.candidates or record.master_may_run:
             log(
                 f"[Distributed] Load balance: {worker_label} rejected run {record.prompt_id[:8]} ({exc}); "
@@ -974,6 +980,8 @@ class LoadBalanceQueue:
             try:
                 await record.send_to_worker(worker, payload)
             except AmbiguousDispatchError as exc:
+                if not record.cancelled:
+                    run_notices.note_dispatch_failure(record.notice_run, _worker_key(worker), exc)
                 log(
                     f"[Distributed] Load balance: {worker_label} may have accepted run {record.prompt_id[:8]} "
                     f"({exc}); holding it until the worker confirms, it is not re-sent anywhere."
@@ -984,12 +992,15 @@ class LoadBalanceQueue:
                 if _is_definite_rejection(exc):
                     self._drop_rejecting_candidate(record, worker, exc)
                 else:
+                    if not record.cancelled:
+                        run_notices.note_dispatch_failure(record.notice_run, _worker_key(worker), exc)
                     log(f"[Distributed] Load balance: dispatch to {worker_label} failed ({exc}); run {record.prompt_id[:8]} keeps waiting")
                 if record.cancelled:
                     self._discard(record)
                 elif item is not None:
                     self._restore(item)
                 return False
+            run_notices.withdraw(record.notice_run, _worker_key(worker))  # an earlier attempt may have failed
             if record.cancelled:
                 # Accepted, then cleared: keep ownership until the worker is done.
                 record._assign(worker)

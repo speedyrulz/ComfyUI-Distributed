@@ -1,6 +1,7 @@
 import { updateWorkerControls, toggleWorkerExpanded, formatServerlessStatus } from "../workerLifecycle.js";
 import { isRemoteWorker } from "../workerSettings.js";
 import { makeKeyboardActivatable } from "./buttonHelpers.js";
+import { createWorkerNotice } from "./workerNotice.js";
 
 export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
     const config = cardConfigs[entityType] || {};
@@ -120,6 +121,9 @@ export function renderEntityCard(ui, cardConfigs, entityType, data, extension) {
     }
 
     rightColumn.appendChild(infoRow);
+    if (isWorker && data.type !== "serverless") {
+        rightColumn.appendChild(createWorkerNotice(extension, data));
+    }
 
     if (config.hover === true) {
         rightColumn.classList.add("entity-card-content--hoverable");

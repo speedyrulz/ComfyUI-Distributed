@@ -402,5 +402,27 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lb_queue.records, [])
 
 
+class UnreachableWebsocketNoticeTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = DeferredLoadBalanceTests.asyncSetUp
+
+    async def test_a_candidate_without_a_websocket_is_noted_offline(self):
+        self.q.load_config = lambda: {"workers": [self.worker], "settings": {
+            "master_delegate_only": False, "websocket_orchestration": True}}
+
+        async def ws_check(_worker):
+            return False
+
+        sys.modules[PKG + ".api.orchestration.dispatch"].worker_ws_is_active = ws_check
+        notices = self.q.run_notices
+        notices.reset()
+        run = notices.Run()
+
+        await self.q.orchestrate_distributed_execution(self.prompt, None, "client", notice_run=run)
+
+        self.assertEqual([(e["id"], e["code"], e["level"]) for e in notices.skipped(run)],
+                         [("w1", "offline", "skipped")])
+        self.assertEqual(self.lb_queue.records[0].notice_run, run)
+
+
 if __name__ == "__main__":
     unittest.main()
