@@ -5,6 +5,7 @@ import asyncio
 import aiohttp
 import re
 import server
+from urllib.parse import urlsplit
 from aiohttp import web
 from .logging import debug_log
 
@@ -115,12 +116,43 @@ def _inherits_listen_address(worker, host):
     )
 
 
+class WorkerAddressError(ValueError):
+    """A saved worker address that endpoint paths cannot safely be appended to.
+
+    Messages never quote the address: it may hold credentials.
+    """
+
+
+def _check_worker_base(base):
+    # '?' or '#' would turn the appended path into a query or fragment. Checked
+    # on the text because urlsplit silently drops tabs and newlines.
+    if any(char in "?#\\" or char.isspace() or not char.isprintable() for char in base):
+        raise WorkerAddressError(
+            "invalid address: it must not contain '?', '#', a backslash, spaces or control characters"
+        )
+    try:
+        parts = urlsplit(base)
+        # A second "://" means another scheme was typed and taken for a host name.
+        valid = (base.count("://") == 1 and parts.scheme in ("http", "https")
+                 and parts.hostname and parts.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise WorkerAddressError("invalid address: expected an http(s) host name or IP with a valid port")
+
+
 def build_worker_url(worker, endpoint=""):
     """Construct the worker base URL with optional endpoint."""
     if worker.get("type") == "serverless":
         raise ValueError("Serverless workers have no ComfyUI worker URL")
-    host = (worker.get("host") or "").strip()
-    port = int(worker.get("port", worker.get("listen_port", 8188)) or 8188)
+    host = worker.get("host") or ""
+    if not isinstance(host, str):
+        raise WorkerAddressError("invalid address: the host must be text")
+    host = host.strip()
+    try:
+        port = int(worker.get("port", worker.get("listen_port", 8188)) or 8188)
+    except (TypeError, ValueError, OverflowError):
+        raise WorkerAddressError("invalid address: the port must be a number") from None
 
     if not host or _inherits_listen_address(worker, host):
         host = _server_host(server.PromptServer.instance)
@@ -138,6 +170,7 @@ def build_worker_url(worker, endpoint=""):
         port_part = "" if port == default_port else f":{port}"
         base = f"{scheme}://{host}{port_part}"
 
+    _check_worker_base(base)
     return f"{base}{endpoint}"
 
 

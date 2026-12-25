@@ -95,6 +95,7 @@ def _load_modules():
 
     network.handle_api_error = handle_api_error
     network.normalize_host = lambda value: value
+    network.build_worker_url = lambda worker, endpoint="": endpoint
     sys.modules[network.__name__] = network
 
     routes = load_file(f"{package_name}.api.config_routes", repo / "api" / "config_routes.py")
