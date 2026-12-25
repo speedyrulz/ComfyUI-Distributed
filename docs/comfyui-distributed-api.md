@@ -169,10 +169,12 @@ Also, for collector-based flows:
 
 - Workers will send results back to the master via `POST /distributed/job_complete` (that route must be reachable from workers).
 
-Remote and cloud workers are started with `--listen --enable-cors-header` (see the [setup guide](worker-setup-guides.md)), because the Distributed panel in your browser checks and controls each worker directly.
+Remote and cloud workers need `--listen` (see the [setup guide](worker-setup-guides.md)). This panel no longer needs `--enable-cors-header` on a worker for its status dots, **Interrupt** or **Clear worker VRAM**: the browser asks the master, and the master calls the worker ([worker routes](#worker-status-and-commands)).
+
+An older panel, including one still loaded in a browser tab from before the master was updated, checks and controls each worker directly and needs the header.
 
 - The bare `--enable-cors-header` lets any website use that ComfyUI's own routes from a browser.
-- Prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with. The panel can then check this worker only from that address.
+- If you need it for an older panel, prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with.
 
 ---
 
@@ -238,7 +240,7 @@ non-exact compatibility fallbacks and request limits.
 
 If you call the API from a browser page on another site (not from a backend), ensure the master ComfyUI is started with `--enable-cors-header`. The bare flag lets any website use the master's routes, so prefer `--enable-cors-header <your page's origin>`, for example `http://192.168.1.20:3000`.
 
-The extension's config, worker-process, tunnel, serverless-settings and log routes refuse browser requests from other websites with HTTP 403. Call them from the master's own ComfyUI page, or from a script or server, which sends no `Origin` header.
+The extension's config, worker-process, worker status and command, tunnel, serverless-settings and log routes refuse browser requests from other websites with HTTP 403. Call them from the master's own ComfyUI page, or from a script or server, which sends no `Origin` header.
 
 ---
 
@@ -268,6 +270,44 @@ Proxy endpoint on master that fetches logs from a configured remote/cloud worker
 
 ---
 
+## Worker status and commands
+
+The master calls its workers for the panel, using the same worker address as dispatch. These routes refuse browser requests from other websites.
+
+Anyone who can open the master's UI, for example through its tunnel, can use them to interrupt a worker or clear its memory.
+
+### `GET /distributed/worker_status`
+
+The state of each direct (not serverless) worker that is enabled or still launching.
+
+```json
+{"status": "success", "workers": {"1": {"state": "online", "queue_remaining": 0, "age_ms": 120}}}
+```
+
+- `state`:
+  - `online` — the worker's `GET /prompt` answered.
+  - `offline` — it did not answer, or its saved address cannot be used.
+  - `checking` — no recent answer yet.
+  - `unconfigured` — a remote or cloud worker with no host; it is not called.
+- `queue_remaining` — the worker's queue length; `0` unless it is online and reported one.
+- `age_ms` — how old the answer is, or `null` if there is none.
+- More fields may be added to an entry; ignore the ones you do not know.
+
+Callers share one probe per worker, and a result under 0.8 seconds old is reused. The route waits about 0.8 seconds for probes; a worker that is slower keeps its previous result for up to about 10 seconds, then shows `checking`. With `?fresh=1` it waits for a probe of every worker sent after the request (each has a 3 second limit). `settings.worker_probe_concurrency` limits how many run at once, so with many unreachable workers an answer can take longer with `fresh=1`, or show `checking` without it.
+
+`online` means only that `/prompt` answered. It does not check the ComfyUI-Distributed routes a run uses.
+
+### `POST /distributed/worker/interrupt` and `POST /distributed/worker/clear_memory`
+
+Body: `{"worker_id": "..."}`. The master posts `{}` to the worker's `/interrupt` (which stops whatever it is running) or `/distributed/clear_memory`. Only a configured worker can be named; it may be disabled. Redirects are not followed, the worker's response body is not returned, and the limit is 4 seconds.
+
+- `200` — `{"status": "success"}`: the worker accepted the request.
+- `400` — bad body, a serverless worker, no host, or an unusable saved address.
+- `404` — unknown worker ID.
+- `502` — `{"status": "error", "message": "..."}`: the worker did not answer, or answered with a redirect or an error. A `404` from `clear_memory` means ComfyUI-Distributed on the worker needs an update.
+
+---
+
 ## Other endpoints
 
 The panel uses these routes; scripts can call them too. Bodies are JSON.
@@ -283,7 +323,7 @@ The panel uses these routes; scripts can call them too. Bodies are JSON.
 - `POST /distributed/launch_worker` and `POST /distributed/stop_worker` — `{"worker_id": "..."}`; local worker processes launched by this master only.
 - `GET /distributed/managed_workers` — local worker processes this master launched.
 - `GET /distributed/local-worker-status` — online, processing and queue count for each enabled local worker.
-- `POST /distributed/clear_memory` — asks the instance that receives it to unload models and free VRAM, like ComfyUI's own `/free`. It happens as soon as no prompt is running there, so a run in progress is never disturbed. **Clear worker VRAM** in the panel calls it on each worker.
+- `POST /distributed/clear_memory` — asks the instance that receives it to unload models and free VRAM, like ComfyUI's own `/free`. It happens as soon as no prompt is running there, so a run in progress is never disturbed. **Clear worker VRAM** in the panel reaches it on each worker through the master's `POST /distributed/worker/clear_memory`.
 - `GET /distributed/tunnel/status`, `POST /distributed/tunnel/start`, `POST /distributed/tunnel/stop` — the master's Cloudflare tunnel. Start sets the master's host to the tunnel address; stop puts the previous host back.
 - `POST /distributed/serverless/test` and `POST /distributed/serverless/cancel` — `{"worker_id": "..."}`. Test checks the saved endpoint's health and API key without running inference; cancel requests cancellation of this master's jobs on that endpoint. Status and recovery routes are in [Serverless workers](serverless-workers.md#reconcile-or-acknowledge-recovery).
 - `GET /distributed/queue_status/{job_id}` — `{"exists": ..., "job_id": ...}` for an Ultimate SD Upscale tile job.

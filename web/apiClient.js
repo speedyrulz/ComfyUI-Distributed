@@ -1,4 +1,4 @@
-import { TIMEOUTS } from './constants.js';
+import { TIMEOUTS, ENDPOINTS } from './constants.js';
 import { normalizeWorkerUrl } from './urlUtils.js';
 
 // A 4xx answer (bad request, not found, conflict...) will not change on retry;
@@ -85,36 +85,24 @@ export function createApiClient(baseUrl) {
         throw lastError;
     };
 
-    const requestUrl = async (
-        url,
-        options = {},
-        { retries = TIMEOUTS.MAX_RETRIES, retry = true } = {},
-    ) => {
-        const maxAttempts = retry ? retries : 1;
-        let lastError;
-        let delay = TIMEOUTS.RETRY_DELAY;
-
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-            try {
-                const response = await fetch(url, options);
-                if (!response.ok) {
-                    throw await errorFromResponse(response);
-                }
-                return await response.json();
-            } catch (error) {
-                lastError = error;
-                console.log(`API Error (attempt ${attempt + 1}/${maxAttempts}): ${url} - ${error.message}`);
-                if (!isRetryableError(error)) {
-                    break;
-                }
-                if (attempt < maxAttempts - 1) {
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    delay *= 2;
-                }
-            }
+    // One try that gives up after timeoutMs, or earlier when the caller's signal fires.
+    const requestOnce = async (endpoint, options, timeoutMs, signal = null) => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await request(endpoint, {
+                ...options,
+                signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+            }, { retry: false });
+        } finally {
+            clearTimeout(timeoutId);
         }
-        throw lastError;
     };
+
+    const postWorkerAction = (endpoint, workerId) => requestOnce(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ worker_id: workerId }),
+    }, TIMEOUTS.WORKER_ACTION);
     
     return {
         // Config endpoints
@@ -244,6 +232,21 @@ export function createApiClient(baseUrl) {
             }, { retry: false });
         },
 
+        // The master talks to the workers: this page never calls them itself.
+        async getWorkerStatus({ fresh = false, signal = null } = {}) {
+            const query = fresh ? '?fresh=1' : '';
+            return requestOnce(`${ENDPOINTS.WORKER_STATUS}${query}`, { cache: 'no-store' }, TIMEOUTS.DEFAULT_FETCH, signal);
+        },
+
+        async interruptWorker(workerId) {
+            return postWorkerAction(ENDPOINTS.INTERRUPT, workerId);
+        },
+
+        async clearWorkerMemory(workerId) {
+            return postWorkerAction(ENDPOINTS.CLEAR_MEMORY, workerId);
+        },
+
+        // For the master's own status dot.
         async probeWorker(workerUrl, timeoutMs = TIMEOUTS.STATUS_CHECK, signal = null) {
             const normalizedWorkerUrl = normalizeWorkerUrl(workerUrl);
             const controller = new AbortController();
@@ -290,59 +293,16 @@ export function createApiClient(baseUrl) {
                     status: response.status,
                     queueRemaining: Math.max(0, queueRemaining),
                 };
-            } catch (error) {
-                if (error?.name === "TypeError" && await isBlockedByCsp(normalizedWorkerUrl)) {
-                    return { ok: false, blocked: true, status: null, queueRemaining: null };
-                }
-                throw error;
             } finally {
                 clearTimeout(timeoutId);
             }
         },
 
-        async dispatchToWorker(workerUrl, promptPayload) {
-            const normalizedWorkerUrl = normalizeWorkerUrl(workerUrl);
-            return requestUrl(`${normalizedWorkerUrl}/prompt`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                mode: 'cors',
-                body: JSON.stringify(promptPayload),
-            }, { retry: false });
-        },
-        
         // Network info
         async getNetworkInfo() {
             return request('/distributed/network_info');
         },
         
-        // Status checking (with timeout)
-        async checkStatus(url, timeout = TIMEOUTS.DEFAULT_FETCH) {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), timeout);
-            
-            try {
-                const response = await fetch(url, {
-                    method: 'GET',
-                    mode: 'cors',
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-                
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                return await response.json();
-            } catch (error) {
-                clearTimeout(timeoutId);
-                throw error;
-            }
-        },
-        
-        // Batch status checking
-        async checkMultipleStatuses(urls) {
-            return Promise.allSettled(
-                urls.map(url => this.checkStatus(url))
-            );
-        },
-
         // Cloudflare tunnel management
         async startTunnel() {
             return request('/distributed/tunnel/start', {

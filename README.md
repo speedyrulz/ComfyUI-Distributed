@@ -74,8 +74,7 @@ ComfyUI Distributed supports four types of workers:
    ```
    
 2. **Restart ComfyUI**
-   - If you'll be using remote/cloud workers, add `--enable-cors-header` to your launch arguments on the master
-   - The bare flag lets any website use that ComfyUI's own routes, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check workers only from that address
+   - Workers do not need `--enable-cors-header`: the panel only talks to the master, and the master talks to the workers. The master needs it only in the [Cloudflare tunnel case](/docs/worker-setup-guides.md#when---enable-cors-header-is-still-needed)
 
 3. Read the [setup guide](/docs/worker-setup-guides.md) for adding workers
 

@@ -26,12 +26,19 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 - **Cloud workers**: GPUs hosted on cloud services like Runpod
 - **Serverless workers**: Runpod Serverless endpoints that start on demand; see [Serverless workers](serverless-workers.md)
 
-### Workers shown as "Not checked"
+### Worker status, Interrupt and Clear worker VRAM
 
-If the master's ComfyUI runs with `--offline` or `--disable-api-nodes`, its page cannot reach workers directly:
+The panel only talks to the master's ComfyUI, and the master talks to the workers. This also works when the master runs with `--offline` or `--disable-api-nodes`, over https and through a tunnel.
 
-- The panel shows them as **Not checked**. Runs still use the workers ComfyUI can reach.
-- Panel buttons that call workers directly, such as **Clear worker VRAM**, fail on them. Open each worker's own ComfyUI page, or restart the master without that option.
+- The status dots show what the **master** can reach. A worker your browser can open but the master cannot is **Offline**, and a run would skip it.
+- **No host set** means a remote or cloud worker has no address yet.
+- **Not checked** means ComfyUI-Distributed was updated on the master but ComfyUI was not restarted. Restart it.
+
+### When `--enable-cors-header` is still needed
+
+Workers do not need it. The master needs it in one case: its host is a `*.trycloudflare.com` or `*.cloudflare.dev` address and you open its UI on a different address, such as `http://127.0.0.1:8188`. Before a run the page then checks that the tunnel is up, and without the flag the run stops with "cloudflare tunnel may be down" (with `--offline` or `--disable-api-nodes` the page cannot check and the run goes on). Either open the UI through the tunnel address, or add `--enable-cors-header http://<address you open the UI with>` to the master. The bare flag works too, but lets any website use that ComfyUI's own routes.
+
+A master that still runs an older ComfyUI-Distributed calls workers from the browser, so its workers still need the flag. Keep all machines on the same version.
 
 ## Local workers
 
@@ -62,9 +69,8 @@ If the master's ComfyUI runs with `--offline` or `--disable-api-nodes`, its page
 📺 [Watch Tutorial](https://youtu.be/p6eE3IlAbOs?si=Oxj3EzPyf4jKDvfG&t=140)
 
 **On the Remote Worker Machine:**
-1. **Launch** ComfyUI with the `--listen --enable-cors-header` arguments. ⚠️ **Required!**
+1. **Launch** ComfyUI with the `--listen` argument. ⚠️ **Required!**
    - This ComfyUI instance will serve as a worker for your main master.
-   - The bare `--enable-cors-header` lets any website use this ComfyUI's own routes, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check this worker only from that address.
 2. *Optionally* add additional local workers on this machine if it has multiple GPUs:
    - Access the Distributed panel in this ComfyUI instance
    - Add workers for any additional GPUs (if they haven't been added automatically)
@@ -73,7 +79,7 @@ If the master's ComfyUI runs with `--offline` or `--disable-api-nodes`, its page
 3. **Open** the ComfyUI port (e.g., 8188) and any additional worker ports (e.g., 8189, 8190) in the firewall.
   
 **On the Main Machine:**
-1. **Launch** ComfyUI with `--enable-cors-header` launch argument.
+1. **Launch** ComfyUI.
 2. **Open** the Distributed panel (sidebar on the left).
 3. **Click** **Add worker**.
 4. **Choose** "Remote".
@@ -96,7 +102,7 @@ For faster result transfers and lower bandwidth usage, see [Compressed Result Tr
 📺 [Watch Tutorial](https://www.youtube.com/watch?v=wxKKWMQhYTk)
 
 **On Runpod:**
-> If using your own template, launch ComfyUI with `--listen --enable-cors-header` and clone `ComfyUI-Distributed` into `custom_nodes`. ⚠️ **Required!** Use the same version as on the master; for this fork that is `https://github.com/speedyrulz/ComfyUI-Distributed.git`.
+> If using your own template, launch ComfyUI with `--listen` and clone `ComfyUI-Distributed` into `custom_nodes`. ⚠️ **Required!** Use the same version as on the master; for this fork that is `https://github.com/speedyrulz/ComfyUI-Distributed.git`.
 >
 > The pod template below is published by the upstream project and has not been checked against this fork.
 
@@ -123,7 +129,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 10. Download any additional custom nodes you need using the ComfyUI Manager.
 
 **On the Main Machine:**
-1. **Launch** ComfyUI with `--enable-cors-header` launch argument.
+1. **Launch** ComfyUI (see [when `--enable-cors-header` is still needed](#when---enable-cors-header-is-still-needed)).
 2. **Open** the Distributed panel (sidebar on the left).
 3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
@@ -144,14 +150,13 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
    - Your cloud worker container needs to have the same models and custom nodes as the workflow you want to run on your local machine.
    - If your cloud platform doesn't provide a secure connection, use Cloudflare to create a tunnel for the worker. Each GPU needs their own tunnel for their respective port.
 	- For example: `./cloudflared tunnel --url http://localhost:8188`
-1. **Launch** ComfyUI with the `--listen --enable-cors-header` arguments. ⚠️ **Required!**
-   - The bare `--enable-cors-header` lets any website use this ComfyUI's own routes, so prefer `--enable-cors-header http://<master address>:<port>`, using the exact address you open the master's UI with; the panel can then check this worker only from that address.
+1. **Launch** ComfyUI with the `--listen` argument. ⚠️ **Required!**
 2. **Add** workers in the UI panel if the cloud machine has more than one GPU.
    - Make sure that they also have `--listen` set in `Extra arguments`.
    - Then launch them.
   
 **On the Main Machine:**
-1. **Launch** ComfyUI with `--enable-cors-header` launch argument.
+1. **Launch** ComfyUI (see [when `--enable-cors-header` is still needed](#when---enable-cors-header-is-still-needed)).
 2. **Open** the Distributed panel (sidebar on the left).
 3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.

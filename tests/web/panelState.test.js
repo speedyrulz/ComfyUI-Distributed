@@ -55,6 +55,8 @@ function fakeServer(config = serverConfig()) {
                 return reply({ status: "success" });
             }
             case "/prompt": return reply({ exec_info: { queue_remaining: 0 } });
+            case "/distributed/worker_status": return reply({ status: "success", workers: Object.fromEntries(
+                server.config.workers.filter((w) => w.enabled).map((w) => [w.id, { state: "online", queue_remaining: 0 }])) });
             default: return reply({ status: "success" });
         }
     });
