@@ -1,5 +1,5 @@
 import { TIMEOUTS, STATUS_COLORS } from './constants.js';
-import { buildWorkerUrl, normalizeWorkerUrl } from './urlUtils.js';
+import { normalizeWorkerUrl } from './urlUtils.js';
 import { isRemoteWorker } from './workerSettings.js';
 import { applyProbeResultToWorkerDot } from './workerUtils.js';
 import { setStatusLabel } from './ui/statusLabel.js';
@@ -162,11 +162,14 @@ export async function checkAllWorkerStatuses(extension) {
         await checkMasterStatus(extension);
 
         if (extension.config?.workers) {
+            // One status request answers for every direct worker in this cycle.
+            let request = null;
+            const cycleStatus = () => request ??= requestWorkerStatus(extension, false);
             await Promise.all(
                 extension.config.workers.map(async (worker) => {
                     if (!worker.enabled && !extension.state.isWorkerLaunching(worker.id)) return;
                     if (worker.type !== "serverless") {
-                        await checkWorkerStatus(extension, worker);
+                        await checkWorkerStatus(extension, worker, cycleStatus);
                     } else if (!serverlessChecksInFlight.has(worker.id)) {
                         // Runpod can take minutes to answer; the other dots must not wait.
                         serverlessChecksInFlight.add(worker.id);
@@ -252,26 +255,29 @@ export async function checkMasterStatus(extension) {
     }
 }
 
-// Helper to build worker URL
-export function getWorkerUrl(extension, worker, endpoint = "") {
-    if (worker?.type === "serverless") {
-        return null;
-    }
-    return buildWorkerUrl(worker, endpoint, window.location);
+function requestWorkerStatus(extension, fresh) {
+    return extension.api.getWorkerStatus({ fresh, signal: extension.statusCheckAbortController?.signal || null });
 }
 
-function showNotChecked(workerId) {
+// A dot state that is neither Online nor Offline, with its words.
+function showUnknown(workerId, label, title) {
     const dot = document.getElementById(`status-${workerId}`);
     if (!dot) return;
     dot.classList.remove("status-pulsing");
     setStatusDotClass(dot, "worker-status--unknown");
-    setStatusLabel(dot, "Not checked");
-    dot.title = "Not checked: ComfyUI was started with --offline or --disable-api-nodes, "
-        + "so this page cannot reach workers. Runs still use the workers ComfyUI can reach.";
-    dot.setAttribute?.("aria-label", dot.title);
+    setStatusLabel(dot, label);
+    if (title) {
+        dot.title = title;
+        dot.setAttribute?.("aria-label", title);
+    }
 }
 
-export async function checkWorkerStatus(extension, worker) {
+// blocked: the dot already says why, so updateWorkerCard must not paint it Offline.
+const NOT_ONLINE_UNKNOWN = { online: false, processing: false, queueCount: 0, blocked: true };
+
+// A single check follows an action (Stop, Launch, a toggle): `fresh` makes the
+// master probe again, so its answer is never from before the action.
+export async function checkWorkerStatus(extension, worker, fetchStatus = () => requestWorkerStatus(extension, true)) {
     // Assume caller ensured enabled; proceed with check
     if (worker.type === "serverless") {
         try {
@@ -319,61 +325,45 @@ export async function checkWorkerStatus(extension, worker) {
         return;
     }
 
-    const workerUrl = getWorkerUrl(extension, worker);
-
+    let entry;
     try {
-        const signal = extension.statusCheckAbortController?.signal || null;
-        const probeResult = await extension.api.probeWorker(
-            workerUrl,
-            TIMEOUTS.STATUS_CHECK,
-            signal,
-        );
-        if (probeResult.blocked) {
-            extension.state.setWorkerStatus(worker.id, {
-                online: false, processing: false, queueCount: 0, blocked: true,
-            });
-            showNotChecked(worker.id);
-            // A launch restored after a reload has no timer, and no probe can end it.
-            if (extension.state.isWorkerLaunching(worker.id) && !launchTimers.has(worker.id)) {
-                extension.state.setWorkerLaunching(worker.id, false);
-                clearLaunchingFlag(extension, worker.id);
-            }
-        } else if (!probeResult.ok) {
-            throw new Error(`HTTP ${probeResult.status}`);
-        } else {
-            const queueRemaining = probeResult.queueRemaining || 0;
-            const isProcessing = queueRemaining > 0;
-
-            // Update status
-            extension.state.setWorkerStatus(worker.id, {
-                online: true,
-                processing: isProcessing,
-                queueCount: queueRemaining,
-            });
-
-            // Update status dot based on probe result
-            applyProbeResultToWorkerDot(worker.id, probeResult);
-
-            // Clear launching state since worker is now online
-            if (extension.state.isWorkerLaunching(worker.id)) {
-                extension.state.setWorkerLaunching(worker.id, false);
-                clearLaunchingFlag(extension, worker.id);
-            }
-        }
+        const result = await fetchStatus();
+        entry = result?.workers?.[String(worker.id)];
     } catch (error) {
-        // Don't process aborted requests
-        if (error.name === "AbortError") {
+        if (error?.status !== 404) {
+            // The master did not answer: that says nothing about the worker.
+            if (error?.name !== "AbortError") {
+                extension.log(`Worker ${worker.id} status not available: ${error.message}`, "debug");
+            }
             return;
         }
+        // No such route: ComfyUI still runs the Python code from before the update.
+        entry = { state: "unsupported" };
+    }
 
-        // Worker is offline or unreachable
+    const state = entry?.state;
+    if (state === "online") {
+        const queueRemaining = Number(entry.queue_remaining) || 0;
+
+        extension.state.setWorkerStatus(worker.id, {
+            online: true,
+            processing: queueRemaining > 0,
+            queueCount: queueRemaining,
+        });
+        applyProbeResultToWorkerDot(worker.id, { ok: true, queueRemaining });
+
+        // Clear launching state since worker is now online
+        if (extension.state.isWorkerLaunching(worker.id)) {
+            extension.state.setWorkerLaunching(worker.id, false);
+            clearLaunchingFlag(extension, worker.id);
+        }
+    } else if (state === "offline") {
         extension.state.setWorkerStatus(worker.id, {
             online: false,
             processing: false,
             queueCount: 0,
         });
 
-        // Check if worker is launching
         if (extension.state.isWorkerLaunching(worker.id)) {
             extension.ui.updateStatusDot(worker.id, STATUS_COLORS.PROCESSING_YELLOW, "Launching…", true);
         } else if (worker.enabled) {
@@ -381,8 +371,21 @@ export async function checkWorkerStatus(extension, worker) {
             applyProbeResultToWorkerDot(worker.id, { ok: false });
         }
         // If disabled, don't update the dot (leave it gray)
-
-        extension.log(`Worker ${worker.id} status check failed: ${error.message}`, "debug");
+    } else if (state === "unconfigured") {
+        extension.state.setWorkerStatus(worker.id, { ...NOT_ONLINE_UNKNOWN });
+        showUnknown(worker.id, "No host set");
+    } else if (state === "unsupported") {
+        extension.state.setWorkerStatus(worker.id, { ...NOT_ONLINE_UNKNOWN });
+        // No check can ever confirm a launch now.
+        if (extension.state.isWorkerLaunching(worker.id)) {
+            clearLaunching(extension, worker.id);
+            clearLaunchingFlag(extension, worker.id);
+        }
+        showUnknown(worker.id, "Not checked",
+            "Not checked: restart ComfyUI. The panel was updated, but the running server was not.");
+    } else {
+        // "checking", or a worker the master left out: keep what is shown.
+        return;
     }
 
     // Update control buttons based on new status

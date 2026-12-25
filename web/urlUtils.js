@@ -1,5 +1,3 @@
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]);
-
 export function normalizeWorkerUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== "string") {
         return "";
@@ -44,37 +42,6 @@ export function parseHostInput(value) {
     } catch (error) {
         return { host: cleaned, port: null };
     }
-}
-
-export function buildWorkerUrl(worker, endpoint = "", windowLocation = window.location) {
-    const parsed = parseHostInput(worker?.host);
-    // A local worker runs next to the master, so "localhost" is only right in a
-    // browser on that PC. Use the address this page was opened on instead.
-    const isLocal = !worker?.type || worker.type === "local";
-    const savedHost = isLocal && LOOPBACK_HOSTS.has(parsed.host.toLowerCase()) ? "" : parsed.host;
-    const host = savedHost || windowLocation.hostname;
-    const resolvedPort = parsed.port || worker?.port || 8188;
-
-    const isCloud = worker?.type === "cloud";
-    const isRunpodProxy = host.endsWith(".proxy.runpod.net");
-
-    let finalHost = host;
-    if (!savedHost && isRunpodProxy) {
-        const match = host.match(/^(.*)\.proxy\.runpod\.net$/);
-        if (match) {
-            finalHost = `${match[1]}-${resolvedPort}.proxy.runpod.net`;
-        } else {
-            console.error(`[Distributed] Failed to parse Runpod proxy host: ${host}`);
-        }
-    }
-
-    const useHttps = isCloud || isRunpodProxy || resolvedPort === 443;
-    const protocol = useHttps ? "https" : "http";
-    const defaultPort = useHttps ? 443 : 80;
-    const needsPort = !isRunpodProxy && resolvedPort !== defaultPort;
-    const portPart = needsPort ? `:${resolvedPort}` : "";
-
-    return normalizeWorkerUrl(`${protocol}://${finalHost}${portPart}${endpoint}`);
 }
 
 export function buildWorkerWebSocketUrl(workerUrl) {

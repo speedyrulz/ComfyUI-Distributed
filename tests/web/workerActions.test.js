@@ -4,6 +4,7 @@ import { STATUS_COLORS, TIMEOUTS } from "../../web/constants.js";
 import { createStateManager } from "../../web/stateManager.js";
 import { checkMasterStatus, launchWorker, stopWorker, viewWorkerLog } from "../../web/workerLifecycle.js";
 import { applyProbeResultToWorkerDot, handleClearMemory, handleInterruptWorkers } from "../../web/workerUtils.js";
+import { createApiClient } from "../../web/apiClient.js";
 import { installFakeDom } from "./fakeDom.js";
 
 function actionButton(text) {
@@ -92,9 +93,10 @@ describe("worker actions", () => {
     });
 
     it("keeps the real button label when pressed again during the result message", async () => {
-        vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: "success" }) }));
         const button = actionButton("Interrupt workers");
-        const extension = { enabledWorkers: [{ id: "a", name: "A", type: "local", port: 8189 }], log: vi.fn(), api: {} };
+        const extension = { enabledWorkers: [{ id: "a", name: "A", type: "local", port: 8189 }], log: vi.fn(),
+            api: createApiClient("http://127.0.0.1:8188") };
 
         await handleInterruptWorkers(extension, button);
         expect(button.disabled).toBe(true);                // busy until the message clears
@@ -117,17 +119,17 @@ describe("worker actions", () => {
         const toast = vi.fn();
         const extension = {
             enabledWorkers: [{ id: "a", name: "Studio PC", type: "remote", host: "10.255.255.1", port: 8188 }],
-            log: vi.fn(), api: {}, app: { extensionManager: { toast: { add: toast } } },
+            log: vi.fn(), api: createApiClient("http://127.0.0.1:8188"), app: { extensionManager: { toast: { add: toast } } },
         };
 
         handleInterruptWorkers(extension, button);
-        await vi.advanceTimersByTimeAsync(TIMEOUTS.DEFAULT_FETCH + 100);
+        await vi.advanceTimersByTimeAsync(TIMEOUTS.WORKER_ACTION + 100);
 
         expect(button.textContent).not.toMatch(/Interrupting/);
         expect(button.textContent).not.toMatch(/!/);
         expect(toast).toHaveBeenCalledWith(expect.objectContaining({
             severity: "error",
-            detail: expect.stringMatching(/Studio PC.*running and reachable/s),
+            detail: expect.stringMatching(/Studio PC.*master can reach this worker/s),
         }));
         await vi.advanceTimersByTimeAsync(TIMEOUTS.BUTTON_RESET);
         expect(button.textContent).toBe("Interrupt workers");
@@ -162,6 +164,23 @@ describe("worker actions", () => {
         expect(extension.app.extensionManager.toast.add).toHaveBeenLastCalledWith(expect.objectContaining({
             summary: "Log not loaded", detail: expect.stringMatching(/GPU 1.*Log file not found/s),
         }));
+    });
+
+    it("shows the master's reason for each worker that failed", async () => {
+        const toast = vi.fn();
+        const refused = (message, status) => Object.assign(new Error(message), { status });
+        const extension = {
+            enabledWorkers: [{ id: "a", name: "A", type: "remote" }, { id: "b", name: "B", type: "local" },
+                { id: "c", name: "C", type: "local" }],
+            log: vi.fn(), app: { extensionManager: { toast: { add: toast } } },
+            api: { clearWorkerMemory: vi.fn()
+                .mockRejectedValueOnce(refused("Update ComfyUI-Distributed on the worker.", 502))
+                .mockRejectedValueOnce(refused("HTTP 405", 405))
+                .mockResolvedValue({ status: "success" }) },
+        };
+        await handleClearMemory(extension, actionButton("Clear worker VRAM"));
+        expect(toast.mock.calls[0][0].detail).toBe("Failed on A (Update ComfyUI-Distributed on the worker), "
+            + "B (restart ComfyUI on the master). Check that the master can reach these workers, then try again.");
     });
 
     it("keeps each dot's accessible name in step with its tooltip", async () => {

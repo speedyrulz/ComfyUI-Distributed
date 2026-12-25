@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
-    buildWorkerUrl,
     buildWorkerWebSocketUrl,
     getMasterUrl,
     normalizeWorkerUrl,
@@ -111,92 +110,6 @@ describe("buildWorkerWebSocketUrl", () => {
         expect(buildWorkerWebSocketUrl("https://worker.example.com")).toBe(
             "wss://worker.example.com/distributed/worker_ws"
         );
-    });
-});
-
-
-// ---------------------------------------------------------------------------
-// buildWorkerUrl (requires window.location stub)
-// ---------------------------------------------------------------------------
-
-describe("buildWorkerUrl", () => {
-    let originalWindow;
-
-    beforeEach(() => {
-        originalWindow = globalThis.window;
-        globalThis.window = {
-            location: {
-                hostname: "127.0.0.1",
-                protocol: "http:",
-                port: "8188",
-                origin: "http://127.0.0.1:8188",
-            },
-        };
-    });
-
-    afterEach(() => {
-        globalThis.window = originalWindow;
-    });
-
-    it("builds local worker URL using window hostname when no host set", () => {
-        const worker = { id: "w1", port: 8189 };
-        expect(buildWorkerUrl(worker, "/prompt")).toBe("http://127.0.0.1:8189/prompt");
-    });
-
-    it.each(["localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"])(
-        "reaches a local worker saved with host %s through the address the UI was opened on", (host) => {
-            const lan = { hostname: "192.168.1.50" };
-            expect(buildWorkerUrl({ type: "local", host, port: 8189 }, "/prompt", lan)).toBe("http://192.168.1.50:8189/prompt");
-            // Workers added on the first launch have no type until the page is reloaded.
-            expect(buildWorkerUrl({ host, port: 8189 }, "/prompt", lan)).toBe("http://192.168.1.50:8189/prompt");
-            const runpod = { hostname: "podabc.proxy.runpod.net" };
-            expect(buildWorkerUrl({ type: "local", host, port: 8189 }, "", runpod)).toBe("https://podabc-8189.proxy.runpod.net");
-        });
-
-    it("keeps localhost for a remote worker, such as one behind an SSH tunnel", () => {
-        const worker = { type: "remote", host: "localhost", port: 9000 };
-        expect(buildWorkerUrl(worker, "/prompt", { hostname: "192.168.1.50" })).toBe("http://localhost:9000/prompt");
-    });
-
-    it("builds a valid URL for an IPv6 worker", () => {
-        expect(buildWorkerUrl({ type: "remote", host: "fd00::5", port: 8188 }, "/prompt")).toBe("http://[fd00::5]:8188/prompt");
-    });
-
-    it("builds remote worker URL using explicit host", () => {
-        const worker = { id: "w2", host: "worker.example.com", port: 9000 };
-        expect(buildWorkerUrl(worker, "/prompt")).toBe("http://worker.example.com:9000/prompt");
-    });
-
-    it("builds cloud worker URL with https when type=cloud", () => {
-        const worker = { id: "w3", host: "cloud.example.com", port: 443, type: "cloud" };
-        expect(buildWorkerUrl(worker, "/prompt")).toBe("https://cloud.example.com/prompt");
-    });
-
-    it("uses https for port 443 even without type=cloud", () => {
-        const worker = { id: "w4", host: "worker.example.com", port: 443 };
-        const result = buildWorkerUrl(worker, "");
-        expect(result.startsWith("https://")).toBe(true);
-    });
-
-    it("rewrites runpod proxy hostname for local port", () => {
-        globalThis.window = {
-            location: {
-                hostname: "podabc.proxy.runpod.net",
-                protocol: "https:",
-                port: "",
-                origin: "https://podabc.proxy.runpod.net",
-            },
-        };
-        const worker = { id: "w5", port: 8189 };
-        expect(buildWorkerUrl(worker, "/prompt")).toBe(
-            "https://podabc-8189.proxy.runpod.net/prompt"
-        );
-    });
-
-    it("returns URL without trailing slash when no endpoint given", () => {
-        const worker = { id: "w6", host: "worker.example.com", port: 8188 };
-        const result = buildWorkerUrl(worker, "");
-        expect(result.endsWith("/")).toBe(false);
     });
 });
 

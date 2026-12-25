@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApiClient } from "../../web/apiClient.js";
+import { TIMEOUTS } from "../../web/constants.js";
 
 describe("apiClient probeWorker", () => {
     let originalFetch;
@@ -138,5 +139,58 @@ describe("apiClient request retries", () => {
 
         await expect(pending).resolves.toEqual({ workers: [] });
         expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe("apiClient worker routes on the master", () => {
+    const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
+
+    it("asks the master for status and posts only the worker id for actions", async () => {
+        const fetch = vi.fn().mockResolvedValue(reply(200, { status: "success" }));
+        vi.stubGlobal("fetch", fetch);
+        const client = createApiClient("http://127.0.0.1:8188");
+        await client.getWorkerStatus();
+        await client.getWorkerStatus({ fresh: true });
+        await client.interruptWorker("w1");
+        await client.clearWorkerMemory("w1");
+        expect(fetch.mock.calls.map(([url, options]) => [url, options.method, options.body])).toEqual([
+            ["http://127.0.0.1:8188/distributed/worker_status", undefined, undefined],
+            ["http://127.0.0.1:8188/distributed/worker_status?fresh=1", undefined, undefined],
+            ["http://127.0.0.1:8188/distributed/worker/interrupt", "POST", '{"worker_id":"w1"}'],
+            ["http://127.0.0.1:8188/distributed/worker/clear_memory", "POST", '{"worker_id":"w1"}'],
+        ]);
+    });
+
+    it("tries once and keeps the status and message of a refusal", async () => {
+        vi.spyOn(console, "log").mockImplementation(() => {});
+        const fetch = vi.fn().mockResolvedValue(reply(502, { status: "error", message: "No answer" }));
+        vi.stubGlobal("fetch", fetch);
+        const client = createApiClient("http://127.0.0.1:8188");
+        await expect(client.interruptWorker("w1")).rejects.toMatchObject({ status: 502, message: "No answer" });
+        await expect(client.getWorkerStatus()).rejects.toMatchObject({ status: 502 });
+        expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ["status", (client) => client.getWorkerStatus(), TIMEOUTS.DEFAULT_FETCH],
+        ["an action", (client) => client.interruptWorker("w1"), TIMEOUTS.WORKER_ACTION],
+    ])("waits longer than a probe for %s, then gives up", async (_, call, limit) => {
+        vi.useFakeTimers();
+        vi.spyOn(console, "log").mockImplementation(() => {});
+        vi.stubGlobal("fetch", vi.fn((url, { signal }) => new Promise((resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new DOMException("timed out", "AbortError")));
+        })));
+        const done = vi.fn();
+        call(createApiClient("http://127.0.0.1:8188")).catch(done);
+        await vi.advanceTimersByTimeAsync(limit - 1);
+        expect(done).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(done).toHaveBeenCalled();
     });
 });

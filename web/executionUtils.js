@@ -2,7 +2,7 @@ import { api } from "../../scripts/api.js";
 import { isBlockedByCsp } from './apiClient.js';
 import { applyProbeResultToWorkerDot, findNodesByClass } from './workerUtils.js';
 import { TIMEOUTS, NODE_CLASSES, generateUUID } from './constants.js';
-import { checkAllWorkerStatuses, getWorkerUrl } from './workerLifecycle.js';
+import { checkAllWorkerStatuses } from './workerLifecycle.js';
 
 // "Run selected output nodes" runs only the targets and what feeds them.
 function pruneToTargets(output, targets) {
@@ -148,61 +148,55 @@ export async function performPreflightCheck(extension, workers) {
     extension.log(`Performing pre-flight health check on ${workers.length} workers...`, "debug");
     const startTime = Date.now();
     
-    const checkPromises = workers.map(async (worker) => {
-        if (worker.type === "serverless") {
-            try {
-                const providerStatus = await extension.api.getServerlessStatus(worker.id);
-                if (providerStatus?.ok) {
-                    extension.log(`Serverless worker ${worker.name} is ready to scale`, "debug");
-                    return { worker, active: true };
-                }
-                extension.log(`Serverless worker ${worker.name} is not ready: ${providerStatus?.message || "unavailable"}`, "debug");
-                return { worker, active: false };
-            } catch (error) {
-                extension.log(`Serverless worker ${worker.name} status check failed: ${error.message}`, "debug");
-                return { worker, active: false };
-            }
-        }
-
-        const workerUrl = getWorkerUrl(extension, worker);
-        
-        extension.log(`Pre-flight checking ${worker.name} at: ${workerUrl}`, "debug");
-        
+    const directWorkers = workers.filter((worker) => worker.type !== "serverless");
+    const checkPool = async (worker) => {
         try {
-            const probeResult = await extension.api.probeWorker(workerUrl, TIMEOUTS.STATUS_CHECK);
-
-            if (probeResult.blocked) {
-                // Unknown, not offline: the backend probes each worker itself
-                // and skips the ones that do not answer.
-                return { worker, active: true };
+            const providerStatus = await extension.api.getServerlessStatus(worker.id);
+            if (providerStatus?.ok) {
+                extension.log(`Serverless worker ${worker.name} is ready to scale`, "debug");
+                return worker;
             }
-            if (probeResult.ok) {
-                extension.log(`Worker ${worker.name} is active`, "debug");
-                return { worker, active: true };
-            } else {
-                extension.log(`Worker ${worker.name} returned ${probeResult.status}`, "debug");
-                return { worker, active: false };
-            }
+            extension.log(`Serverless worker ${worker.name} is not ready: ${providerStatus?.message || "unavailable"}`, "debug");
         } catch (error) {
-            if (error?.name === 'AbortError') {
-                extension.log(`Worker ${worker.name} pre-flight check timed out; assuming active`, "debug");
-                return { worker, active: true, uncertain: true };
-            }
-            extension.log(`Worker ${worker.name} is offline or unreachable: ${error.message}`, "debug");
-            return { worker, active: false };
+            extension.log(`Serverless worker ${worker.name} status check failed: ${error.message}`, "debug");
         }
-    });
-    
-    const results = await Promise.all(checkPromises);
-    const activeWorkers = results.filter(r => r.active).map(r => r.worker);
+        applyProbeResultToWorkerDot(worker.id, { ok: false });
+        return null;
+    };
+    // null when the master cannot say: the backend then probes and skips by itself.
+    const askMaster = async (fresh) => {
+        if (directWorkers.length === 0) return null;
+        try {
+            return (await extension.api.getWorkerStatus({ fresh }))?.workers ?? null;
+        } catch (error) {
+            extension.log(`Worker status check failed: ${error.message}`, "debug");
+            return null;
+        }
+    };
+
+    const [pools, firstAnswer] = await Promise.all([
+        Promise.all(workers.filter((worker) => worker.type === "serverless").map(checkPool)),
+        askMaster(false),
+    ]);
+    const readyPools = pools.filter(Boolean);
+
+    const stateOf = (answer, worker) => answer?.[String(worker.id)]?.state;
+    const allIn = (answer, ...states) => answer !== null
+        && directWorkers.every((worker) => states.includes(stateOf(answer, worker)));
+    let answer = firstAnswer;
+    let allDown = false;
+    // Confirm with new probes before a run is taken away from every worker.
+    if (readyPools.length === 0 && allIn(answer, "offline", "unconfigured", "checking")) {
+        answer = await askMaster(true);
+        allDown = allIn(answer, "offline", "unconfigured");
+    }
+
+    const activeWorkers = workers.filter((worker) => worker.type === "serverless"
+        ? readyPools.includes(worker)
+        : !allDown && stateOf(answer, worker) !== "unconfigured");
     
     const elapsed = Date.now() - startTime;
     extension.log(`Pre-flight check completed in ${elapsed}ms. Active workers: ${activeWorkers.length}/${workers.length}`, "debug");
-    
-    // Update UI status indicators for inactive workers
-    results.filter(r => !r.active).forEach(r => {
-        applyProbeResultToWorkerDot(r.worker.id, { ok: false });
-    });
     
     return activeWorkers;
 }

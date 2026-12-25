@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const { api } = vi.hoisted(() => ({ api: { clientId: "test-client" } }));
 vi.mock("../../scripts/api.js", () => ({ api }));
 vi.mock("../../web/workerLifecycle.js", () => ({
-    checkAllWorkerStatuses: vi.fn(), getWorkerUrl: () => "http://worker.invalid",
+    checkAllWorkerStatuses: vi.fn(),
 }));
 vi.mock("../../web/workerUtils.js", () => ({
     applyProbeResultToWorkerDot: vi.fn(),
@@ -19,7 +19,7 @@ function extension(online = true) {
         isEnabled: true, enabledWorkers: [{ id: "one", type: "local" }], log: vi.fn(), config: { settings: {} },
         originalQueuePrompt: vi.fn().mockResolvedValue({ prompt_id: "local" }),
         api: {
-            probeWorker: vi.fn().mockResolvedValue({ ok: online }),
+            getWorkerStatus: vi.fn().mockResolvedValue({ workers: { one: { state: online ? "online" : "offline" } } }),
             queueDistributed: vi.fn().mockResolvedValue({ prompt_id: "distributed" }),
         },
         ui: { showToast: vi.fn() },

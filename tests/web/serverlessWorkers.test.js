@@ -5,7 +5,7 @@ vi.mock("../../scripts/api.js", () => ({ api: { clientId: "test-client" } }));
 import { createApiClient } from "../../web/apiClient.js";
 import { createWorkerSettingsForm } from "../../web/ui/settingsForm.js";
 import { DistributedUI } from "../../web/ui.js";
-import { checkWorkerStatus, formatServerlessStatus, getWorkerUrl, launchWorker, stopWorker, viewWorkerLog } from "../../web/workerLifecycle.js";
+import { checkWorkerStatus, formatServerlessStatus, launchWorker, stopWorker, viewWorkerLog } from "../../web/workerLifecycle.js";
 import { handleClearMemory, handleInterruptWorkers } from "../../web/workerUtils.js";
 import { cancelWorkerSettings, isRemoteWorker, normalizeRunpodEndpointId, saveWorkerSettings, testServerlessWorker } from "../../web/workerSettings.js";
 import { performPreflightCheck } from "../../web/executionUtils.js";
@@ -572,7 +572,7 @@ describe("Runpod serverless worker panel", () => {
         };
         const extension = {
             config: { workers: [{ id: "w4", name: "Runpod", type: "serverless", enabled: true }] },
-            api: { getServerlessStatus: vi.fn().mockResolvedValue(status), probeWorker: vi.fn() },
+            api: { getServerlessStatus: vi.fn().mockResolvedValue(status), getWorkerStatus: vi.fn() },
             statusCheckAbortController: null,
             state: {
                 setWorkerStatus: vi.fn(),
@@ -588,7 +588,7 @@ describe("Runpod serverless worker panel", () => {
         await checkWorkerStatus(extension, extension.config.workers[0]);
 
         expect(extension.api.getServerlessStatus).toHaveBeenCalledWith("w4");
-        expect(extension.api.probeWorker).not.toHaveBeenCalled();
+        expect(extension.api.getWorkerStatus).not.toHaveBeenCalled();
         expect(extension.state.setWorkerStatus).toHaveBeenCalledWith("w4", {
             online: true, processing: true, queueCount: 0,
         });
@@ -596,20 +596,19 @@ describe("Runpod serverless worker panel", () => {
         expect(statusElement.title).toBe("Ready to scale");
     });
 
-    it("considers a healthy zero-worker Runpod pool ready and never builds a worker URL", async () => {
+    it("considers a healthy zero-worker Runpod pool ready and never asks for a direct worker status", async () => {
         const worker = { id: "w-ready", name: "Runpod", type: "serverless", enabled: true };
         const extension = {
             api: {
                 getServerlessStatus: vi.fn().mockResolvedValue({ ok: true, queueRemaining: 0, message: "Ready to scale" }),
-                probeWorker: vi.fn(),
+                getWorkerStatus: vi.fn(),
             },
             log: vi.fn(),
         };
 
         await expect(performPreflightCheck(extension, [worker])).resolves.toEqual([worker]);
         expect(extension.api.getServerlessStatus).toHaveBeenCalledWith("w-ready");
-        expect(extension.api.probeWorker).not.toHaveBeenCalled();
-        expect(getWorkerUrl(extension, worker)).toBeNull();
+        expect(extension.api.getWorkerStatus).not.toHaveBeenCalled();
     });
 
     it("does not render or invoke direct ComfyUI launch, stop, or log controls", async () => {
@@ -745,7 +744,10 @@ describe("Runpod serverless worker panel", () => {
         ];
         const extension = {
             enabledWorkers: workers.filter((worker) => worker.enabled),
-            api: { cancelServerlessWorker: vi.fn().mockResolvedValue({ ok: true }) },
+            api: {
+                cancelServerlessWorker: vi.fn().mockResolvedValue({ ok: true }),
+                interruptWorker: vi.fn().mockResolvedValue({ status: "success" }),
+            },
             log: vi.fn(),
         };
         try {
@@ -754,8 +756,8 @@ describe("Runpod serverless worker panel", () => {
             expect(extension.api.cancelServerlessWorker).toHaveBeenCalledTimes(2);
             expect(extension.api.cancelServerlessWorker).toHaveBeenNthCalledWith(1, "s1");
             expect(extension.api.cancelServerlessWorker).toHaveBeenNthCalledWith(2, "s2");
-            expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-            expect(globalThis.fetch.mock.calls[0][0]).toBe("http://localhost:8189/interrupt");
+            expect(extension.api.interruptWorker.mock.calls).toEqual([["local"]]);
+            expect(globalThis.fetch).not.toHaveBeenCalled();
         } finally {
             vi.runOnlyPendingTimers();
             vi.useRealTimers();

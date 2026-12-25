@@ -177,6 +177,7 @@ export const UI_STYLES = {
 export const TIMEOUTS = {
     DEFAULT_FETCH: 5000, // ms for general API calls
     STATUS_CHECK: 1200, // ms for status checks
+    WORKER_ACTION: 6000, // ms for Interrupt and Clear VRAM; the master gives the worker 4 s
     LAUNCH: 90000, // ms for worker launch (longer for model loading)
     RETRY_DELAY: 1000, // initial delay for exponential backoff
     MAX_RETRIES: 3, // max retry attempts
@@ -199,7 +200,7 @@ export const TIMEOUTS = {
 export const ENDPOINTS = {
     // ComfyUI core
     PROMPT: '/prompt',
-    INTERRUPT: '/interrupt',
+    INTERRUPT: '/distributed/worker/interrupt',
     UPLOAD_IMAGE: '/upload/image',
     SYSTEM_INFO: '/system_stats',
 
@@ -220,7 +221,8 @@ export const ENDPOINTS = {
     LOAD_IMAGE: '/distributed/load_image',
     NETWORK_INFO: '/distributed/network_info',
     CHECK_FILE: '/distributed/check_file',
-    CLEAR_MEMORY: '/distributed/clear_memory',
+    CLEAR_MEMORY: '/distributed/worker/clear_memory',
+    WORKER_STATUS: '/distributed/worker_status',
     SYSTEM_INFO_DIST: '/distributed/system_info',
     TUNNEL_START: '/distributed/tunnel/start',
     TUNNEL_STOP: '/distributed/tunnel/stop',

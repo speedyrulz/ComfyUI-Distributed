@@ -59,10 +59,10 @@ describe("keyboard focus after panel actions", () => {
 
     it("returns to Interrupt workers when it is ready again", async () => {
         vi.useFakeTimers();
-        vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
+        const api = { interruptWorker: vi.fn().mockResolvedValue({}) };
         const interrupt = button("interrupt");
         interrupt.focus();
-        await handleInterruptWorkers({ enabledWorkers: [worker()] }, interrupt);
+        await handleInterruptWorkers({ enabledWorkers: [worker()], api }, interrupt);
         expect(document.activeElement).toBe(document.body);
         await vi.advanceTimersByTimeAsync(TIMEOUTS.BUTTON_RESET);
         expect(document.activeElement).toBe(interrupt);
