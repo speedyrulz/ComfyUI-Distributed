@@ -593,6 +593,14 @@ def consume_worker_item(token: str, *, item_identity: str | None = None,
     return item
 
 
+def keep_worker_item(token: str) -> None:
+    """Keep an item staged while its region runs: a render may outlast the staging deadline."""
+    with _LOCK:
+        entry = _WORKER_ITEMS.get(token)
+        if entry is not None and entry[0] > time.monotonic():
+            _WORKER_ITEMS[token] = (time.monotonic() + _WORKER_RECEIPT_TTL_SECONDS, entry[1])
+
+
 def finish_worker_item(token: str, item_identity: str, item_index: int) -> None:
     """Validate and release this dispatch, whether Start ran or hit native cache."""
     expires, item = _pop_worker_item(token)
@@ -832,6 +840,8 @@ def build_worker_prompt(prompt: dict[str, Any], region: dict[str, Any], item_tok
     start_id, end_id = region["start_id"], region["end_id"]
     _direct_link(prompt[end_id].get("inputs", {}).get("context"), prompt, end_id, "context")
     kept = {node_id: json.loads(json.dumps(prompt[node_id])) for node_id in region["node_ids"]}
+    # The master's Start fingerprint is new on every run and must not reach the worker's cache key.
+    kept[start_id].pop("is_changed", None)
     end_inputs = kept[end_id].setdefault("inputs", {})
     if item_identity is not None:
         if not is_valid_item_identity(item_identity):
@@ -1131,6 +1141,8 @@ def normalize_worker_result(images: Any, masks: Any = None, texts: Any = None,
             return None
         if kind in ("IMAGE", "MASK"):
             values = _image_frames(value, name, mask=(kind == "MASK"))
+            if kind == "MASK" and not values:
+                return None  # Start.mask wired through with no mask connected.
             if len(values) != 1:
                 raise ValueError(f"Worker End expects exactly one {kind} result, received {len(values)}")
             return values[0]
@@ -1341,6 +1353,9 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
     if state.master_participates:
         from .local_executor import LocalExecutionSlot
         local_executor = LocalExecutionSlot(model_callback=state.local_model_callback)
+        # Which regions of this workflow may keep their private cache entries.
+        local_executor.live_regions = [node_id for node_id, node in state.original_prompt.items()
+                                       if isinstance(node, dict) and node.get("class_type") == END_CLASS]
 
     async def dispatch(worker_id: Any, index: int) -> dict[str, Any]:
         if worker_id in serverless_slots:

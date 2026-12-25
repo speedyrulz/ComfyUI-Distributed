@@ -10,7 +10,6 @@ import os
 import re
 import socket
 import stat
-import warnings
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
@@ -27,7 +26,7 @@ MAX_OUTPUT_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_OUTPUT_ARRAY_BYTES = 256 * 1024 * 1024
 MAX_REDIRECTS = 3
-_DOWNLOAD_TIMEOUT_SECONDS = 60
+_DOWNLOAD_TIMEOUT_SECONDS = 600
 _CHUNK_SIZE = 64 * 1024
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -467,22 +466,22 @@ def _decode_base64_data(value, max_bytes=MAX_OUTPUT_IMAGE_BYTES):
 
 def _decode_image_array(payload, total_array_bytes):
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            image = Image.open(io.BytesIO(payload))
-            width, height = image.size
-            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
-                raise ServerlessMediaError("Serverless image dimensions exceed the permitted limit")
-            has_alpha = image.mode in {"RGBA", "LA"} or "transparency" in image.info
-            mode = "RGBA" if has_alpha else "RGB"
-            output_bytes = width * height * (4 if has_alpha else 3) * 4
-            if total_array_bytes + output_bytes > MAX_OUTPUT_ARRAY_BYTES:
-                raise ServerlessMediaError("Decoded serverless images exceed the permitted memory limit")
-            converted = image.convert(mode)
-            converted.load()
-            array = np.array(converted, dtype=np.float32, copy=True)
-            np.multiply(array, 1.0 / 255.0, out=array)
-            return array, output_bytes
+        # Runs in worker threads, so no warnings.catch_warnings here: it swaps the
+        # process-wide filters. The pixel limit below is stricter than Pillow's.
+        image = Image.open(io.BytesIO(payload))
+        width, height = image.size
+        if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+            raise ServerlessMediaError("Serverless image dimensions exceed the permitted limit")
+        has_alpha = image.mode in {"RGBA", "LA"} or "transparency" in image.info
+        mode = "RGBA" if has_alpha else "RGB"
+        output_bytes = width * height * (4 if has_alpha else 3) * 4
+        if total_array_bytes + output_bytes > MAX_OUTPUT_ARRAY_BYTES:
+            raise ServerlessMediaError("Decoded serverless images exceed the permitted memory limit")
+        converted = image.convert(mode)
+        converted.load()
+        array = np.array(converted, dtype=np.float32, copy=True)
+        np.multiply(array, 1.0 / 255.0, out=array)
+        return array, output_bytes
     except ServerlessMediaError:
         raise
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
@@ -598,4 +597,5 @@ async def collect_images(output: dict, manifest: list, download=None) -> dict[st
     if not expected:
         return {}
     selected = await _select_image_payloads(data, expected, download)
-    return _decode_image_groups(selected, expected)
+    # A 4K image takes hundreds of ms to decode: keep it off the server loop.
+    return await asyncio.to_thread(_decode_image_groups, selected, expected)

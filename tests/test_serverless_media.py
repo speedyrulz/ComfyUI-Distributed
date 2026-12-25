@@ -3,10 +3,12 @@ import importlib.util
 import io
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import warnings
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image
 
@@ -441,6 +443,33 @@ class ServerlessMediaOutputTests(unittest.IsolatedAsyncioTestCase):
                 await media.download_public_artifact("https://storage.example.test/signed")
         self.assertEqual(len(blocked.calls), 1)
         await blocked_session.call_args.kwargs["connector"].close()
+
+
+    async def test_slow_but_steady_downloads_get_the_transfer_time_limit(self):
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(side_effect=OSError("stop here"))
+        with patch.object(media.aiohttp, "ClientSession", return_value=session) as create_session:
+            with self.assertRaises(media.ServerlessMediaError):
+                await media.download_public_artifact("https://storage.example.test/signed")
+        timeout = create_session.call_args.kwargs["timeout"]
+        self.assertEqual(timeout.total, runpod.TRANSFER_TIMEOUT_SECONDS)
+        self.assertEqual(timeout.sock_read, 15)  # a stalled transfer still ends early
+        await create_session.call_args.kwargs["connector"].close()
+
+    async def test_images_are_decoded_off_the_server_loop_without_touching_warning_filters(self):
+        loop_thread, filters, seen = threading.get_ident(), list(warnings.filters), []
+        open_image = media.Image.open
+
+        def record(*args, **kwargs):
+            seen.append((threading.get_ident() != loop_thread, list(warnings.filters) == filters))
+            return open_image(*args, **kwargs)
+
+        output = {"images": [{"filename": "dist_a_00001_.png", "type": "base64",
+                              "data": base64.b64encode(png_bytes()).decode()}]}
+        with patch.object(media.Image, "open", record):
+            result = await media.collect_images(output, [{"job_id": "job", "collector_id": "1", "node_id": "1", "prefix": "dist_a", "kind": "image"}])
+        self.assertEqual(seen, [(True, True)])
+        self.assertEqual(result["job"][0].shape, (1, 2, 3))
 
 
 if __name__ == "__main__":

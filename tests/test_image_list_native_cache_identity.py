@@ -234,6 +234,45 @@ def test_region_running_longer_than_the_staging_deadline_still_delivers(boundari
     assert token not in rt._WORKER_ITEMS
 
 
+def test_cached_start_item_outlives_the_staging_deadline_once_its_end_runs(boundaries, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(rt, 'time', types.SimpleNamespace(monotonic=lambda: clock[0]))
+    data = item()
+    token = stage(data)
+    context = master(data, token)
+    prompt = worker_prompt(token, context, data)
+    boundaries.DistributedImageListEnd.hidden = types.SimpleNamespace(prompt=prompt, unique_id='end')
+    # ComfyUI asks End for its lazy inputs before it runs the region.
+    assert 'images' in boundaries.DistributedImageListEnd.check_lazy_status(worker_result_token=[token])
+    clock[0] += rt._WORKER_ITEM_TTL_SECONDS * 20
+    rt._sweep_worker_items()
+    end(boundaries, prompt, ([data['image']], [data['mask']], [0], [rt.item_content_identity(data)]))
+    assert rt.get_master_job(context).received_indexes == {0}
+    # An item that already expired in the queue is not revived.
+    token = stage(data)
+    clock[0] += rt._WORKER_ITEM_TTL_SECONDS
+    rt.keep_worker_item(token)
+    rt._sweep_worker_items()
+    assert token not in rt._WORKER_ITEMS
+
+
+def test_only_the_master_start_is_new_on_every_run(boundaries):
+    fingerprint = boundaries.DistributedImageListStart.fingerprint_inputs
+    outer = fingerprint(images=None, image_list_execution_id=['a'], worker_item_token=[''])
+    assert outer != outer
+    assert fingerprint(worker_item_identity=['sha256:' + '0' * 64]) == ''
+    assert fingerprint(worker_item_token=['token'], worker_context_id=['context']) == ''
+    # The master's fingerprint must not reach a worker, whose Start stays cacheable.
+    prompt = graph()
+    prompt['start']['is_changed'] = [outer]
+    region = rt.validate_image_list_regions(prompt)[0]
+    identity = rt.item_content_identity(item())
+    for options in ({}, {'item_identity': identity}):
+        assert 'is_changed' not in rt.build_worker_prompt(
+            prompt, region, 'token', 'context', 0, '', **options)['start']
+    assert 'is_changed' in prompt['start']
+
+
 @pytest.mark.parametrize('miss', [False, True])
 def test_expired_item_cannot_deliver_even_with_cached_start(boundaries, miss):
     data = item()

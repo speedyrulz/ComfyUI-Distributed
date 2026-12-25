@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import importlib.util
 import sys
 import tempfile
@@ -168,6 +169,95 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.manager.wait_for_execution("execution")
         api.submit.assert_not_awaited()
         self.assertEqual(self.manager.ledger.all()[0]["status"], "TIMED_OUT")
+
+
+    async def _interrupted_submission(self, *, reply, stop):
+        """Stop a run whose request is sent but unanswered; ``reply`` answers it afterwards."""
+        sent, answer = asyncio.Event(), asyncio.Event()
+        async def submit(*_args):
+            sent.set()
+            await answer.wait()
+            return "late-job"
+        api = types.SimpleNamespace(submit=submit, status=AsyncMock(), cancel=AsyncMock(return_value={"status": "CANCELLED"}))
+        with patch.object(runtime, "RunpodClient", return_value=api):
+            await self.manager.start("execution", "prompt", [self.prepared])
+            await sent.wait()
+            stopping = asyncio.create_task(stop())
+            await asyncio.sleep(0.06)
+            if reply:
+                answer.set()
+            await asyncio.wait_for(stopping, 2)
+        return api, self.manager.ledger.all()[0]
+
+    async def test_interrupt_during_submission_cancels_the_provider_job(self):
+        api, record = await self._interrupted_submission(
+            reply=True, stop=lambda: self.manager.cancel(execution_id="execution"))
+        api.cancel.assert_awaited_once_with("late-job")
+        self.assertEqual((record["status"], record["job_id"]), ("CANCELLED", "late-job"))
+        self.assertFalse(self.manager.pool_is_active("pool"))
+
+    async def test_deadline_during_submission_cancels_the_provider_job(self):
+        self.prepared["worker"] = dict(self.worker, timeout_seconds=0.03)
+        api, record = await self._interrupted_submission(
+            reply=True, stop=lambda: self.manager.wait_for_execution("execution"))
+        api.cancel.assert_awaited_once_with("late-job")
+        self.assertEqual((record["status"], record["job_id"]), ("CANCELLED", "late-job"))
+
+    async def test_submission_without_an_answer_stays_unknown_after_the_grace(self):
+        with patch.object(runtime, "SUBMIT_CANCEL_GRACE_SECONDS", 0.01):
+            api, record = await self._interrupted_submission(
+                reply=False, stop=lambda: self.manager.cancel(execution_id="execution"))
+        api.cancel.assert_not_awaited()
+        self.assertEqual(record["status"], "UNKNOWN")
+        leftover = [task for task in asyncio.all_tasks() if "submit" in getattr(task.get_coro(), "__qualname__", "")]
+        self.assertEqual(leftover, [])
+
+    async def test_master_check_reads_the_queue_without_copying_it(self):
+        class Queue:
+            pending = [(0, "prompt", {}, {}, [])]
+            def get_history(self, _prompt_id):
+                return {}
+            def get_current_queue(self):
+                raise AssertionError("deep-copied every queued workflow")
+            def get_current_queue_volatile(self):
+                return [], list(self.pending)
+        self.server.prompt_queue = Queue()
+        self.manager._check_master({"prompt_id": "prompt"})
+        with self.assertRaisesRegex(runtime.RunpodError, "removed from the queue"):
+            self.manager._check_master({"prompt_id": "gone"})
+        # ComfyUI versions without the volatile reader.
+        self.server.prompt_queue = types.SimpleNamespace(
+            get_history=lambda _: {}, get_current_queue=lambda: ([], Queue.pending))
+        self.manager._check_master({"prompt_id": "prompt"})
+
+
+class StateDirectoryTests(unittest.TestCase):
+    def test_symlinked_user_folder_can_store_keys(self):
+        utils = types.ModuleType(PACKAGE + ".utils")
+        utils.__path__ = [str(ROOT / "utils")]
+        with patch.dict(sys.modules, {utils.__name__: utils}):
+            config = importlib.import_module(utils.__name__ + ".serverless_config")
+        if not config.secret_store_supported():
+            self.skipTest("Credential storage needs a POSIX master")
+        with tempfile.TemporaryDirectory() as temp:
+            volume, link = Path(temp).resolve() / "volume", Path(temp).resolve() / "user"
+            volume.mkdir()
+            try:
+                link.symlink_to(volume, target_is_directory=True)
+            except OSError:
+                self.skipTest("Symlinks are not available here")
+            folder_paths = types.SimpleNamespace(get_user_directory=lambda: str(link))
+            with patch.dict(sys.modules, {"folder_paths": folder_paths}):
+                store = config.SecretStore(runtime.state_directory() / "credentials.json")
+                store.set("pool", "private-test-key")
+                self.assertEqual(store.get("pool"), "private-test-key")
+            self.assertTrue((volume / "distributed/serverless/credentials.json").is_file())
+            # Links below the user folder are still refused.
+            (volume / "distributed/serverless").rename(volume / "elsewhere")
+            (volume / "distributed/serverless").symlink_to(volume / "elsewhere", target_is_directory=True)
+            with patch.dict(sys.modules, {"folder_paths": folder_paths}):
+                with self.assertRaises(config.SecretStoreError):
+                    config.SecretStore(runtime.state_directory() / "credentials.json").get("pool")
 
 
 class SecretStoreErrorTests(unittest.IsolatedAsyncioTestCase):

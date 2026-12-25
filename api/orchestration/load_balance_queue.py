@@ -359,6 +359,7 @@ class LoadBalanceQueue:
         self._recent_dispatch = {}  # worker id -> monotonic time
         self._cancelled_jobs = OrderedDict()
         self._snapshots = {}  # worker id -> WorkerSnapshot, valid for one cycle
+        self._handoffs = {}  # worker id -> running _claim task
         self._wake = asyncio.Event()
         self._cycle_lock = asyncio.Lock()
         self._task = None
@@ -736,7 +737,8 @@ class LoadBalanceQueue:
         for record in pending:
             for worker in record.candidates:
                 candidates.setdefault(_worker_key(worker), worker)
-        probe_targets = [worker for worker in candidates.values() if not self._recently_dispatched(worker)]
+        probe_targets = [worker for key, worker in candidates.items()
+                         if key not in self._handoffs and not self._recently_dispatched(worker)]
         if not probe_targets:
             return []
         statuses = await probe_worker_queues(probe_targets, probe_concurrency, probe_timeout)
@@ -751,9 +753,22 @@ class LoadBalanceQueue:
             record.claiming = True
             self.mark_worker_busy(_worker_key(worker))
             claims.append((record, worker))
-        if claims:
-            await asyncio.gather(*[self._claim(record, worker) for record, worker in claims])
+        tasks = []
+        for record, worker in claims:
+            key = _worker_key(worker)
+            task = self._handoffs[key] = asyncio.ensure_future(self._claim(record, worker))
+            task.add_done_callback(lambda done, key=key: self._handoff_done(key, done))
+            tasks.append(task)
+        if tasks:
+            # A slow hand-off (media sync, a slow POST) must not hold up the
+            # other workers or the collection of delivered results.
+            await asyncio.wait(tasks, timeout=self.poll_interval)
         return claims
+
+    def _handoff_done(self, key, task):
+        self._handoffs.pop(key, None)
+        if not task.cancelled() and task.exception() is not None:
+            log(f"[Distributed] Load-balance dispatcher error: {task.exception()}")
 
     async def _requeue(self, record, worker):
         try:

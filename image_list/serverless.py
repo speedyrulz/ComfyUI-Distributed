@@ -161,6 +161,10 @@ async def prepare_serverless_item(prompt, region, item, worker, *, request_id, j
     graph[end]["inputs"] = {key: end_inputs[key] for key in
                             ("images", "masks", "texts") + override_names if key in end_inputs}
     del graph[start]
+    # Start.mask wired straight to End with no mask connected: there is nothing to return.
+    if (item.get("mask") is None
+            and _link(graph[end]["inputs"].get("masks"), prompt) == (start, runtime.MASK_OUT)):
+        del graph[end]["inputs"]["masks"]
     if type(item.get("index")) is not int or item["index"] < 0:
         raise ValueError("Image-list item index must be a nonnegative integer")
     image = item.get("image")

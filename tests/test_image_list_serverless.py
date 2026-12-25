@@ -72,6 +72,30 @@ async def decoded_inputs(job):
                     await contract.resolve_artifact(artifact)) for artifact in job["media"]["artifacts"]}
 
 
+def test_unconnected_start_mask_wired_to_end_returns_no_mask():
+    prompt = source()
+    prompt["process"]["inputs"].pop("mask")
+    prompt["ns/end"]["inputs"]["masks"] = ["ns/start", runtime.MASK_OUT]
+    value = dict(item(), mask=None)
+    job = asyncio.run(prepare(prompt, value))
+    assert {binding["socket"] for binding in job["manifest"]} == {"images", "texts"}
+    assert "masks" in prompt["ns/end"]["inputs"]
+    # A connected mask still comes back through the same wire.
+    job = asyncio.run(prepare(prompt, item()))
+    assert {binding["socket"] for binding in job["manifest"]} == {"images", "masks", "texts"}
+
+
+def test_worker_result_accepts_a_missing_mask_but_not_a_missing_image():
+    image = torch.zeros(1, 2, 2, 3)
+    result = runtime.normalize_worker_result(image, [None])
+    assert result["mask"] is None
+    assert runtime.decode_result(runtime.encode_result(result))["mask"] is None
+    with pytest.raises(ValueError, match="exactly one MASK result, received 2"):
+        runtime.normalize_worker_result(image, torch.zeros(2, 2, 2))
+    with pytest.raises(ValueError, match="exactly one IMAGE result, received 0"):
+        runtime.normalize_worker_result([None])
+
+
 def test_selection_is_exact_no_expansion_or_profile_fallback():
     a, b = pool("a", jobs=16), pool("b", enabled=False)
     direct = {"id": "direct", "type": "remote", "enabled": True}
@@ -477,6 +501,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             await original()
         with patch.object(self.manager, "_notify_capacity", delayed):
             slot, handle = await self.dispatch()
+            while "provider-0" not in self.gates:
+                await asyncio.sleep(0)
             self.gates["provider-0"].set()
             await entered.wait()
             assert self.server.distributed_pending_jobs[handle["job_id"]].qsize() == 1
@@ -636,7 +662,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.api.submit.side_effect = ambiguous
         slot, handle = await self.dispatch()
         await entered.wait()
-        await self.controller.close()
+        with patch.object(manager_module, "SUBMIT_CANCEL_GRACE_SECONDS", 0.01):
+            await self.controller.close()
         assert next(iter(self.manager.ledger.all()))["status"] == "UNKNOWN"
         assert self.manager.pool_is_active("pool")
         self.api.cancel.assert_not_awaited()

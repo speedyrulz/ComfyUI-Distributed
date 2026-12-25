@@ -1009,6 +1009,51 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.queue = saved
 
+    # ----- slow hand-offs --------------------------------------------------------
+    async def test_slow_hand_off_does_not_hold_up_other_workers_or_results(self):
+        self.queue.poll_interval = 0.01
+        gate = asyncio.Event()
+        try:
+            slow = self._queue_run("p1", prepare_gate=gate)
+            self.remaining["w1"] = 0
+            await asyncio.wait_for(self.queue.run_cycle(), 0.4)
+            self.assertTrue(slow.claiming)
+            # An earlier run's result arrives and another worker frees up meanwhile.
+            held = self._queue_run("held", queued=False)
+            self.queue.register_dispatched(held, self.workers[1])
+            self.queue.result_delivered("job-held")
+            self._queue_run("p2")
+            self._queue_run("p3")
+            self.queue._recent_dispatch.clear()  # the hand-off outlasted the recent-dispatch window
+            self.remaining["w2"] = 0
+            await asyncio.wait_for(self.queue.run_cycle(), 0.4)
+            self.assertEqual(self.requeued, [("held", "w2")])
+            self.assertEqual(self.dispatched, [("p2", "w2")])
+            # w1 looks idle, but its hand-off is still running: p3 keeps waiting.
+            self.queue._recent_dispatch.clear()
+            self.remaining["w2"] = 1
+            await asyncio.wait_for(self.queue.run_cycle(), 0.4)
+            self.assertEqual(self.prepared, [("p2", "w2")])
+            self.assertIn("p3", self.prompt_queue.prompt_ids())
+        finally:
+            gate.set()
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.dispatched, [("p2", "w2"), ("p1", "w1")])
+        self.assertEqual(slow.assigned_id, "w1")
+        self.assertEqual(self.queue._handoffs, {})
+
+    async def test_unexpected_hand_off_error_is_logged_and_frees_the_worker(self):
+        logged = []
+        record = self._queue_run("p1")
+        self.remaining["w1"] = 0
+        with patch.object(self.lb, "log", logged.append), \
+                patch.object(self.queue, "_take_from_queue", side_effect=RuntimeError("queue broke")):
+            await self.queue.run_cycle()
+            await asyncio.sleep(0)
+        self.assertEqual(logged, ["[Distributed] Load-balance dispatcher error: queue broke"])
+        self.assertFalse(record.claiming)
+        self.assertEqual(self.queue._handoffs, {})
+
     async def test_registry_is_shared_on_the_prompt_server(self):
         first = self.lb.get_load_balance_queue(self.ps)
         self.assertIs(first, self.lb.get_load_balance_queue(self.ps))
