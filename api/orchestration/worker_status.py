@@ -10,7 +10,10 @@ REFRESH_SECONDS = 0.8
 WAIT_SECONDS = 0.8
 # A previous result stops being reported while its re-probe runs after this.
 STALE_SECONDS = 10.0
+# How long a worker without the progress route is not asked for it again.
+NO_PROGRESS_SECONDS = 60.0
 _MAX_QUEUE = 10 ** 9
+_MAX_NAME_CHARS = 60
 
 
 def is_unconfigured(worker):
@@ -29,8 +32,34 @@ def _queue_remaining(data):
     return min(max(int(value), 0), _MAX_QUEUE)
 
 
-def _report(state, queue_remaining=0, age_ms=None):
-    return {"state": state, "queue_remaining": queue_remaining, "age_ms": age_ms}
+def _number(value):
+    """An int from 0 to the limit, or None; NaN fails both comparisons."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= _MAX_QUEUE:
+        return None
+    return int(value)
+
+
+def _node(data):
+    """The running node in a worker's answer, as plain bounded values; the worker is not trusted."""
+    node = data.get("node")
+    name = node.get("name") if isinstance(node, dict) else None
+    name = " ".join(name.split())[:_MAX_NAME_CHARS] if isinstance(name, str) else ""
+    if not name:
+        return None
+    result = {"name": name}
+    value, maximum, left = (_number(node.get(key)) for key in ("value", "max", "left_ms"))
+    if value is not None and maximum is not None and value <= maximum:
+        result.update(value=value, max=maximum)
+        if left is not None:
+            result["left_ms"] = left
+    return result
+
+
+def _report(state, queue_remaining=0, age_ms=None, node=None):
+    report = {"state": state, "queue_remaining": queue_remaining, "age_ms": age_ms}
+    if node:
+        report["node"] = node
+    return report
 
 
 class _Probe:
@@ -41,6 +70,8 @@ class _Probe:
 class _Entry:
     state = None
     queue_remaining = 0
+    node = None
+    plain_until = 0.0  # until then only /prompt is asked: the worker is older
     checked_at = None
     applied = 0  # start number of the probe behind the result
     probe = None
@@ -52,8 +83,10 @@ class _Entry:
 class WorkerStatusCache:
     """Shares one probe per (worker id, base URL) between all callers."""
 
-    def __init__(self, probe, build_url, clock=time.monotonic):
+    def __init__(self, probe, build_url, clock=time.monotonic, probe_progress=None):
         self._probe = probe  # async url -> parsed /prompt answer, or None
+        # async url -> the same plus "node"; None from an older worker, raises if unreachable
+        self._probe_progress = probe_progress
         self._build_url = build_url
         self._clock = clock
         self._entries = {}
@@ -68,7 +101,7 @@ class WorkerStatusCache:
             del self._entries[key]
 
     async def collect(self, workers, processes, concurrency, fresh=False):
-        """Return {id: {state, queue_remaining, age_ms}} for enabled or launching workers.
+        """Return {id: {state, queue_remaining, age_ms[, node]}} for enabled or launching workers.
 
         ``fresh`` answers only from probes sent after this call, and waits for them.
         """
@@ -117,7 +150,8 @@ class WorkerStatusCache:
             if age is None or (not fresh and entry.in_flight() and age > STALE_SECONDS):
                 report[worker_id] = _report("checking")
             else:
-                report[worker_id] = _report(entry.state, entry.queue_remaining, max(0, int(age * 1000)))
+                report[worker_id] = _report(
+                    entry.state, entry.queue_remaining, max(0, int(age * 1000)), entry.node)
         return report
 
     def _start(self, entry, url, concurrency):
@@ -134,7 +168,7 @@ class WorkerStatusCache:
         async with semaphore:
             probe.started = next(self._sequence)
             try:
-                data = await self._probe(url)
+                data = await self._ask(entry, url)
             except Exception:
                 data = None
         if probe.started < entry.applied:
@@ -143,4 +177,16 @@ class WorkerStatusCache:
         online = isinstance(data, dict)
         entry.state = "online" if online else "offline"
         entry.queue_remaining = _queue_remaining(data) if online else 0
+        entry.node = _node(data) if online else None
         entry.checked_at = self._clock()
+
+    async def _ask(self, entry, url):
+        """One request per check; a second one only to a worker without the progress route."""
+        if self._probe_progress is None or self._clock() < entry.plain_until:
+            return await self._probe(url)
+        data = await self._probe_progress(url)
+        if data is None:
+            data = await self._probe(url)
+            if data is not None:  # else it may only not be up yet behind its proxy
+                entry.plain_until = self._clock() + NO_PROGRESS_SECONDS
+        return data

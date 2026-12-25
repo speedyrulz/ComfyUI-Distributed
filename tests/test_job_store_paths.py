@@ -47,6 +47,7 @@ def _load_job_store():
     saved_server = sys.modules.get("server")
     sys.modules["server"] = server_stub
     try:
+        _exec("upscale.speculative", ("upscale", "speculative.py"))
         job_store = _exec("upscale.job_store", ("upscale", "job_store.py"))
     finally:
         if saved_server is None:

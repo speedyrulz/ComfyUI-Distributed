@@ -4,6 +4,7 @@ import { isRemoteWorker } from './workerSettings.js';
 import { applyProbeResultToWorkerDot } from './workerUtils.js';
 import { setStatusLabel } from './ui/statusLabel.js';
 import { applyWorkerNotice } from './ui/workerNotice.js';
+import { describeElapsed, describeProgress, showProgress, QUEUED_STATES, RUNNING_STATES } from './ui/workerProgress.js';
 
 export { normalizeWorkerUrl };
 
@@ -59,10 +60,10 @@ export function formatServerlessStatus(status) {
     const phases = [
         ["Downloading result", ["DOWNLOADING"]],
         ["Cancelling", ["CANCEL_REQUESTED"]],
-        ["Running", ["RUNNING", "PROCESSING", "IN_PROGRESS"]],
+        ["Running", RUNNING_STATES],
         ["Starting", ["STARTING"]],
         ["Submitting", ["SUBMITTING"]],
-        ["Queued", ["WAITING", "IN_QUEUE", "QUEUED", "PENDING"]],
+        ["Queued", QUEUED_STATES],
     ];
     for (const [label, states] of phases) {
         const count = jobs.filter((state) => states.includes(state)).length;
@@ -180,6 +181,12 @@ export async function checkAllWorkerStatuses(extension) {
                     }
                 })
             );
+            // The master's own line. Without a request nobody would update it; a failed one leaves it as it is.
+            const result = request ? await request.catch(() => null) : {};
+            if (result) {
+                const busy = Boolean(request) && extension.state.getMasterStatus() === "processing";
+                showProgress("master", describeProgress(result.master?.work, null, { busy, where: "on the master" }), busy);
+            }
         }
 
         let isActive = extension.state.getMasterStatus() === "processing";
@@ -281,6 +288,7 @@ const NOT_ONLINE_UNKNOWN = { online: false, processing: false, queueCount: 0, bl
 export async function checkWorkerStatus(extension, worker, fetchStatus = () => requestWorkerStatus(extension, true)) {
     // Assume caller ensured enabled; proceed with check
     if (worker.type === "serverless") {
+        let answer = null;
         try {
             const result = await extension.api.getServerlessStatus(worker.id);
             const queueRemaining = Number(result?.queueRemaining);
@@ -294,6 +302,7 @@ export async function checkWorkerStatus(extension, worker, fetchStatus = () => r
                     status: String(job?.status || ""),
                     worker_id: String(job?.worker_id || ""),
                     execution_id: String(job?.execution_id || ""),
+                    phase_ms: job?.phase_ms,
                 })),
             };
             const hasActiveJobs = normalizedStatus.jobs.some((job) =>
@@ -304,6 +313,7 @@ export async function checkWorkerStatus(extension, worker, fetchStatus = () => r
                 processing: normalizedQueue > 0 || hasActiveJobs,
                 queueCount: normalizedQueue,
             };
+            answer = { ...normalizedStatus, processing: status.processing, work: result?.work };
             extension.state.updateWorker(worker.id, { serverlessStatus: normalizedStatus });
             extension.state.setWorkerStatus(worker.id, status);
             updateServerlessStatusMessage(worker.id, normalizedStatus);
@@ -322,7 +332,13 @@ export async function checkWorkerStatus(extension, worker, fetchStatus = () => r
                 updateWorkerControls(extension, worker.id);
             }
             extension.log(`Serverless worker ${worker.id} status check failed: ${error.message}`, "debug");
+            answer = null;
         }
+        // Drawn last: a fault here must not turn the worker into an unavailable one.
+        const known = Boolean(answer?.ok) && worker.enabled;
+        const busy = known && answer.processing;
+        showProgress(worker.id,
+            known ? describeProgress(answer.work, null, { busy }) ?? describeElapsed(answer.jobs) : null, busy);
         return;
     }
 
@@ -399,6 +415,11 @@ export async function checkWorkerStatus(extension, worker, fetchStatus = () => r
     if (!updatedInPlace) {
         updateWorkerControls(extension, worker.id);
     }
+    // Every other state clears the line, and so does an answer that comes after the worker was switched off.
+    const known = state === "online" && worker.enabled;
+    const busy = known && Number(entry.queue_remaining) > 0;
+    showProgress(worker.id,
+        known ? describeProgress(entry.work, entry.node, { ageMs: entry.age_ms, busy }) : null, busy);
 }
 
 export async function launchWorker(extension, workerId) {

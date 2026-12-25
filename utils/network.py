@@ -205,6 +205,27 @@ async def probe_worker(worker_url: str, timeout: float = 5.0) -> dict | None:
         return None
 
 
+async def probe_worker_progress(worker_url: str, timeout: float = 5.0) -> dict | None:
+    """GET {worker_url}/distributed/progress. None when the worker answers without it (it is older).
+
+    Raises when it cannot be reached, so the caller does not ask it a second thing.
+    """
+    url = f"{(worker_url or '').strip().rstrip('/')}/distributed/progress"
+    session = await get_client_session()
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=float(timeout))) as response:
+            if response.status != 200:
+                return None
+            try:
+                payload = await response.json()
+            except (ValueError, aiohttp.ContentTypeError):
+                return None
+    except Exception as exc:
+        debug_log(f"[Distributed] Worker progress probe failed ({url}): {exc!r}")
+        raise
+    return payload if isinstance(payload, dict) and "exec_info" in payload else None
+
+
 def build_master_url(config=None, prompt_server_instance=None):
     """Build the best public URL workers should use to reach the master."""
     if config is None:

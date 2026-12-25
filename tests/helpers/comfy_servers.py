@@ -43,6 +43,10 @@ _NOT_COPIED = {".git", "node_modules", "tests", "__pycache__", ".pytest_cache", 
 # stands for the seed. "after" only gives the node something to wait for.
 # DistTestUpscaleInputs lets the real Ultimate SD Upscale Distributed run without
 # models: only its sampling of a tile is replaced, by the unchanged tile.
+# DistTestTinyModel is a real, tiny and random model for real samplers. Each step sleeps,
+# three times as long with a file "slow" in the input folder. Before step number "hold_at"
+# (from 0, over all samplers and tiles) it waits for its gate, and an upscale on the master
+# waits for "<gate>-end" when every tile is done.
 _TEST_NODES = '''
 import os
 import sys
@@ -109,8 +113,86 @@ class DistTestUpscaleInputs:
         return ("no model", [], "no vae")
 
 
+def _wait_at(gate):
+    gate = os.path.join(folder_paths.get_input_directory(), gate)
+    if not os.path.exists(gate):
+        open(gate + ".waiting", "w").close()
+    end = time.monotonic() + 60
+    while time.monotonic() < end and not os.path.exists(gate):
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        time.sleep(0.05)
+
+
+class TinyVAE:
+    def encode(self, image):
+        image = image[..., :1].movedim(-1, 1).expand(-1, 4, -1, -1)
+        return torch.nn.functional.interpolate(image, scale_factor=0.125)
+
+    def decode(self, latent):
+        return torch.nn.functional.interpolate(latent[:, :3], scale_factor=8.0).movedim(1, -1).clamp(0, 1)
+
+    def spacial_compression_encode(self):
+        return 8
+
+
+class DistTestTinyModel:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "step_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 60.0, "step": 0.001}),
+            "gate": ("STRING", {"default": ""}),
+            "hold_at": ("INT", {"default": 0}),
+        }}
+
+    RETURN_TYPES = ("MODEL", "CONDITIONING", "VAE")
+    FUNCTION = "make"
+    CATEGORY = "testing"
+
+    def make(self, step_seconds, gate, hold_at):
+        import comfy.model_patcher
+        import comfy.supported_models
+
+        config = comfy.supported_models.SD15(dict(
+            image_size=32, in_channels=4, out_channels=4, model_channels=32, num_res_blocks=1, channel_mult=(1,),
+            transformer_depth=[0], transformer_depth_output=[0, 0], transformer_depth_middle=0, context_dim=768,
+            num_heads=8, use_spatial_transformer=True, legacy=False))
+        config.set_inference_dtype(torch.float32, None)
+        cpu = torch.device("cpu")
+        model = config.get_model({}, device=cpu)
+        with torch.no_grad():
+            for weights in model.parameters():
+                weights.normal_(0.0, 0.01)
+        patcher = comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
+        slow = os.path.exists(os.path.join(folder_paths.get_input_directory(), "slow"))
+        steps = 0
+
+        def step(apply, args):
+            nonlocal steps
+            if steps == hold_at:
+                _wait_at(gate)
+            steps += 1
+            time.sleep(step_seconds * (3 if slow else 1))
+            return apply(args["input"], args["timestep"], **args["c"])
+
+        patcher.set_model_unet_function_wrapper(step)
+
+        upscale = nodes.NODE_CLASS_MAPPINGS["UltimateSDUpscaleDistributed"]
+        runtime = sys.modules[upscale.__module__]._UpscaleRuntime
+        if not hasattr(DistTestTinyModel, "cleanup"):
+            DistTestTinyModel.cleanup = runtime._cleanup_static_job
+
+        def cleanup(self, job_id):
+            try:
+                _wait_at(gate + "-end")
+            finally:
+                DistTestTinyModel.cleanup(self, job_id)
+
+        runtime._cleanup_static_job = cleanup
+        return (patcher, [[torch.zeros(1, 4, 768), {}]], TinyVAE())
+
+
 NODE_CLASS_MAPPINGS = {"DistTestImage": DistTestImage, "DistTestModel": DistTestModel,
-                       "DistTestUpscaleInputs": DistTestUpscaleInputs}
+                       "DistTestUpscaleInputs": DistTestUpscaleInputs, "DistTestTinyModel": DistTestTinyModel}
 '''
 
 # Requests stay on this machine whatever proxy the environment names.
@@ -158,6 +240,38 @@ def upscale_prompt(seed):
         "tile_width": 64, "tile_height": 64, "padding": 8, "mask_blur": 0, "force_uniform_tiles": True,
         "tiled_decode": False}}
     prompt[SAVE_NODE]["inputs"]["images"] = ["3", 0]
+    return prompt
+
+
+def _tiny_model(gate, hold_at, step_seconds):
+    return {"class_type": "DistTestTinyModel",
+            "inputs": {"step_seconds": step_seconds, "gate": gate, "hold_at": hold_at}}
+
+
+def two_samplers_prompt(steps, gate, hold_at, step_seconds=0.0):
+    """KSampler -> KSampler (Advanced) -> VAEDecode -> DistributedCollector -> SaveImage, with real samplers."""
+    common = {"model": ["1", 0], "positive": ["1", 1], "negative": ["1", 1], "cfg": 1.0,
+              "sampler_name": "euler", "scheduler": "simple"}
+    return {
+        "1": _tiny_model(gate, hold_at, step_seconds),
+        "2": {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64, "batch_size": 1}},
+        "5": {"class_type": "KSampler", "inputs": {
+            **common, "latent_image": ["2", 0], "seed": 1, "steps": steps[0], "denoise": 1.0}},
+        "6": {"class_type": "KSamplerAdvanced", "inputs": {
+            **common, "latent_image": ["5", 0], "add_noise": "enable", "noise_seed": 1, "steps": steps[1],
+            "start_at_step": 0, "end_at_step": 10000, "return_with_leftover_noise": "disable"}},
+        "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
+        "3": {"class_type": "DistributedCollector", "inputs": {"images": ["7", 0], "load_balance": False}},
+        SAVE_NODE: {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "dist_test"}},
+    }
+
+
+def sampled_upscale_prompt(size, steps, gate, hold_at, step_seconds=0.0):
+    """A size x size upscale in 64 px tiles that are really sampled -> SaveImage."""
+    prompt = upscale_prompt(1)
+    prompt["2"] = {"class_type": "EmptyImage", "inputs": {"width": size, "height": size, "batch_size": 1, "color": 0}}
+    prompt["5"] = _tiny_model(gate, hold_at, step_seconds)
+    prompt["3"]["inputs"].update(steps=steps, denoise=1.0)
     return prompt
 
 
@@ -422,11 +536,12 @@ class ComfyCluster:
 
 
 @contextlib.contextmanager
-def comfy_cluster(source_root, count=2, extra_args=None, settings=None):
+def comfy_cluster(source_root, count=2, extra_args=None, settings=None, prepared=None):
     """Run ``count`` ComfyUI servers.
 
     ``extra_args`` maps a server index to extra command-line arguments;
-    ``settings`` adds to the master's gpu_config.json settings.
+    ``settings`` adds to the master's gpu_config.json settings; ``prepared`` is
+    called with each server before it starts, when its files are in place.
     """
     extra_args = extra_args or {}
     # A process that is still closing must not turn a result into a cleanup error on Windows.
@@ -445,6 +560,8 @@ def comfy_cluster(source_root, count=2, extra_args=None, settings=None):
             for index, server in enumerate(cluster.servers):
                 server.prepare({"master": {"host": ""}, "workers": workers if index == 0 else [],
                                 "settings": {"debug": True, **((settings or {}) if index == 0 else {})}})
+                if prepared:
+                    prepared(server)
                 server.start()
             for server in cluster.servers:
                 server.wait_ready()

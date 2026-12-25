@@ -154,10 +154,12 @@ async def _check_and_requeue_timed_out_workers(multi_job_id, total_tasks):
                             break
                     if not all_done:
                         await job_data.pending_tasks.put(task_id)
+                        job_data.rendered_by.pop(task_id, None)
                         requeued_count += 1
                 else:
                     if task_id not in completed_tasks:
                         await job_data.pending_tasks.put(task_id)
+                        job_data.rendered_by.pop(task_id, None)
                         requeued_count += 1
             job_data.worker_status.pop(worker, None)
             if worker in job_data.assigned_to_workers:

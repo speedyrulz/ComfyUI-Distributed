@@ -139,6 +139,10 @@ class MixedRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(torch.equal(image, self.f.items[index]['image']))
             self.assertTrue(torch.equal(mask, self.f.items[index]['mask']))
         self.assertEqual(self.f.state.original_prompt, original)
+        self.assertEqual(self.f.state.finished_by, {
+            **{index: "in-process-master" for index in self.f.local_calls},
+            **{index: "peer" for index in self.f.dispatched},
+            **{index: "pool" for _, index in self.cloud_calls}})
         self.f.preflight.assert_awaited_once_with(self.f.workers, require_idle=False)
         for call in self.direct_dispatch.await_args_list:
             self.assertEqual(call.kwargs['partial_execution_targets'], ['end'])
@@ -157,6 +161,17 @@ class MixedRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.f.preflight.assert_not_awaited()
         self.f.network.get_client_session.assert_not_awaited()
         self.assertFalse(self.f.slot_instances)
+
+    async def test_a_pool_is_known_to_hold_its_items(self):
+        self.hold = True
+        run = asyncio.create_task(self.rt.run_image_list_job(self.create(master=False, direct=False)))
+        await asyncio.wait_for(self.poll_entered.wait(), 1)
+        self.assertEqual(self.rt.active_jobs(), [self.f.state])
+        self.assertEqual((self.f.state.expected_workers[0], self.f.state.finished_by), ("pool", {}))
+        run.cancel()
+        with self.assertRaises(self.rt.ImageListCancelledError):
+            await run
+        self.assertEqual(self.rt.active_jobs(), [])
 
     async def test_missing_cloud_result_fails_without_refill(self):
         self.missing = True

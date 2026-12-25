@@ -39,6 +39,7 @@ This is a fork of [robertvoy/ComfyUI-Distributed](https://github.com/robertvoy/C
 - Convert any workflow to distributed with 2 nodes
 - Worker groups: save which workers are on, then switch between sets with one click
 - When a run leaves out or loses a worker, its card says why and lists any missing model files
+- Each card shows the progress of a run: upscale tiles (counted per image) or list images done, or the node and step a worker is on. A time left is an estimate. A worker on an older version shows only what the master counts
 - If a worker crashes or disconnects during a Collector run or an image list, another GPU of the run renders its images again
 - JSON configuration with UI controls
 

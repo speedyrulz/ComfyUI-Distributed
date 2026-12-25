@@ -7,6 +7,7 @@ import server
 
 from ..utils.logging import debug_log, log
 from .job_models import BaseJobState, ImageJobState, TileJobState
+from .speculative import MASTER
 
 # Configure maximum payload size (50MB default, configurable via environment variable)
 MAX_PAYLOAD_SIZE = int(os.environ.get('COMFYUI_MAX_PAYLOAD_SIZE', str(50 * 1024 * 1024)))
@@ -119,6 +120,11 @@ async def init_static_job_batched(
     )
 
 
+def _credit_tile(job_data, task_id, participant_id):
+    """A tile that is here was rendered, also when no request for more work followed it."""
+    job_data.rendered_by.setdefault(task_id % (job_data.num_tiles_per_image or 1), str(participant_id))
+
+
 def _requeue_undelivered_tasks(job_data, worker_id):
     """Put back what ``worker_id`` was given and did not deliver. Returns those task ids.
 
@@ -141,6 +147,8 @@ def _requeue_undelivered_tasks(job_data, worker_id):
     undelivered = [task for task in dict.fromkeys(undelivered) if task not in queued]
     for task in queued + undelivered:
         pending.put_nowait(task)
+    for task in undelivered:
+        job_data.rendered_by.pop(task, None)
     return undelivered
 
 
@@ -179,6 +187,7 @@ async def _drain_results_queue(multi_job_id):
                     if task_id not in completed_tasks:
                         completed_tasks[task_id] = tile_data
                         collected += 1
+                        _credit_tile(job_data, task_id, worker_id)
             if is_last:
                 if worker_id in job_data.worker_status:
                     del job_data.worker_status[worker_id]
@@ -210,6 +219,8 @@ async def _mark_task_completed(multi_job_id, task_id, result):
         job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
         if isinstance(job_data, BaseJobState):
             job_data.completed_tasks[task_id] = result
+            if isinstance(job_data, TileJobState):
+                _credit_tile(job_data, task_id, MASTER)
 
 
 async def _cleanup_job(multi_job_id):

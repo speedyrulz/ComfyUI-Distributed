@@ -55,6 +55,7 @@ class WorkerRun:
         self.retries = {}  # slot -> "sending" | "sent" | "none"; at most one retry per slot
         self.redone = set()  # slots whose retry delivered to a Collector
         self.finished_jobs = set()
+        self.delivered = {}  # job id -> ids of the attempts whose results are all here
         self.closed = False  # cancelled, failed or completely collected: send nothing more
 
     def close(self):
@@ -90,6 +91,17 @@ class WorkerRunTracker:
         for job_id in run.job_ids:
             self._runs[job_id] = run
             self._started[job_id] = started
+
+    def arrived(self, job_id, attempt_id):
+        """Everything ``attempt_id`` had to send for ``job_id`` has reached the master."""
+        run = self._runs.get(str(job_id))
+        if run is not None:
+            run.delivered.setdefault(str(job_id), set()).add(str(attempt_id))
+
+    def delivered_workers(self):
+        """Workers whose results wait here for their Collector, or for the rest of the run."""
+        return {_worker_id(attempt.worker) for job_id, run in self._runs.items()
+                for attempt in run.attempts if attempt.id in run.delivered.get(job_id, ())}
 
     def run(self, job_id):
         return self._runs.get(str(job_id))

@@ -20,14 +20,16 @@ from ..utils.network import (
     handle_api_error,
     normalize_host,
     probe_worker,
+    probe_worker_progress,
 )
 from ..utils.constants import CHUNK_SIZE
 from ..workers import get_worker_manager
+from ..workers.node_progress import current_node, look_again
 from ..workers.ports import allocate_worker_ports
 from .schemas import require_fields, validate_worker_id
 from .request_guard import same_origin_only
 from .orchestration.worker_status import WorkerStatusCache, is_unconfigured
-from .orchestration import run_notices
+from .orchestration import run_notices, run_progress
 from ..workers.detection import (
     get_machine_id,
     is_docker_environment,
@@ -700,6 +702,7 @@ async def get_local_worker_status_endpoint(request):
 _worker_status_cache = WorkerStatusCache(
     # The same probe and time limit as dispatch.
     probe=lambda url: probe_worker(url, timeout=3.0),
+    probe_progress=lambda url: probe_worker_progress(url, timeout=3.0),
     build_url=lambda worker: build_worker_url(worker),
 )
 
@@ -707,7 +710,7 @@ _worker_status_cache = WorkerStatusCache(
 @server.PromptServer.instance.routes.get("/distributed/worker_status")
 @same_origin_only
 async def get_worker_status_endpoint(request):
-    """State and queue length of each enabled or launching direct worker."""
+    """State, queue length and progress of each enabled or launching direct worker."""
     try:
         from ..utils.constants import ORCHESTRATION_WORKER_PROBE_CONCURRENCY
         from .schemas import parse_positive_int
@@ -726,9 +729,25 @@ async def get_worker_status_endpoint(request):
         for worker_id, notice in run_notices.snapshot().items():
             if worker_id in workers:
                 workers[worker_id]["notice"] = notice
-        return web.json_response({"status": "success", "workers": workers})
+        work = run_progress.snapshot()
+        for worker_id, entry in workers.items():
+            if worker_id in work and entry["state"] == "online":
+                entry["work"] = work[worker_id]
+        answer = {"status": "success", "workers": workers}
+        if "master" in work:
+            answer["master"] = {"work": work["master"]}
+        return web.json_response(answer)
     except Exception as e:
         return await handle_api_error(request, e, 500)
+
+
+@server.PromptServer.instance.routes.get("/distributed/progress")
+@same_origin_only
+async def get_progress_endpoint(request):
+    """This ComfyUI's queue length, as /prompt gives it, and the node it is running."""
+    prompt_server = server.PromptServer.instance
+    look_again(prompt_server)
+    return web.json_response({**prompt_server.get_queue_info(), "node": current_node(prompt_server)})
 
 
 async def _send_worker_command(request, path, missing_message=None):

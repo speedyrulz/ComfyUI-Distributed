@@ -209,6 +209,25 @@ class TrackerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((run.closed, run.resend, tracker.run("job-b"), tracker.started_at("job-b")),
                          (True, None, None, None))
 
+    async def test_delivered_names_the_worker_that_did_the_work(self):
+        wr = load({})
+        tracker = wr.WorkerRunTracker()
+        w1, w2, w3 = {"id": "w1"}, {"id": "w2"}, {"id": "w3"}
+        tracker.register(["a", "b"], [(w1, "p1"), (w2, "p2")])
+        tracker.run("a").attempts.append(wr.Attempt("w1~retry", "w1", w3, "p3"))
+        self.assertEqual(tracker.delivered_workers(), set())
+        tracker.arrived("unknown job", "w1")
+        tracker.arrived("a", "somebody else")
+        self.assertEqual(tracker.delivered_workers(), set())
+        tracker.arrived("a", "w1~retry")
+        tracker.arrived("a", "w1~retry")
+        self.assertEqual(tracker.delivered_workers(), {"w3"})
+        tracker.arrived("b", "w2")
+        tracker.forget("a")
+        self.assertEqual(tracker.delivered_workers(), {"w2"})
+        tracker.take("b")
+        self.assertEqual(tracker.delivered_workers(), set())
+
     async def test_the_last_collector_closes_the_run(self):
         wr = load({})
         tracker = wr.WorkerRunTracker()
