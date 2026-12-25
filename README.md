@@ -103,7 +103,7 @@ Needs: no other custom node packs.
 1. Open your ComfyUI workflow
 2. Add **Distributed Seed** → connect to sampler's seed
 3. Add **Distributed Collector** → after VAE Decode
-4. Optional: enable `load_balance` on Distributed Collector to run each queued workflow on one free participant; while all GPUs are busy, queued runs wait and go to whichever GPU frees up next. A finished result goes back to its run's original place in the master's queue, so it is saved before the runs still waiting behind that place
+4. Optional: enable `load_balance` on Distributed Collector to run each queued workflow on one free participant; while all GPUs are busy, queued runs wait and go to whichever GPU frees up next (with an orchestrator-only master, they may be handed to a busy GPU when an upscale is queued behind them). A finished result goes back to its run's original place in the master's queue, so it is saved before the runs still waiting behind that place
 5. Enable workers in the UI
 6. Run the workflow!
 

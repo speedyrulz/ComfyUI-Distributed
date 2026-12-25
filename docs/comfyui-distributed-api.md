@@ -33,8 +33,9 @@ If a load-balanced worker submission loses its acknowledgement, the run is held 
 
 - When every participant is busy, the prompt waits in the master queue (under the returned `prompt_id`) and is handed to whichever worker frees up first, or taken by the master when it participates.
 - When a participating master hands a run to a worker, the master's collect-only prompt is queued only once the worker's result arrives, so the master GPU keeps running other queued prompts meanwhile. Until then the `prompt_id` is not in `/queue` or `/history`.
-- A run keeps its place in the master queue: its collect-only prompt gets the `number` the run was queued with. The one exception: if that prompt has to be queued before the result arrived (orchestrator-only mode, or a worker that lost the run) while an upscale still in the queue uses the same worker, the run goes last.
+- A run keeps its place in the master queue: its collect-only prompt gets the `number` the run was queued with. The one exception: if that prompt has to be queued before the result arrived (orchestrator-only mode, or a worker that lost the run) while an upscale behind it in the queue uses the same worker, the run goes last.
 - A free worker gets the run that already blocks an orchestrator-only master, then the first waiting run in line.
+- Orchestrator-only mode: a worker that gets an upscale stays busy until the master reaches that upscale. So before an upscale is sent, every waiting run that would be left without a worker that can still free up is handed to its least busy one. This can delay the upscale's request, by the media sync timeout plus 60 seconds at most. A load-balanced run requested while an upscale is being sent to one of its workers is queued behind that upscale.
 - Prompts with `UltimateSDUpscaleDistributed` nodes or serverless workers keep the queue-depth selection instead.
 
 **Lost acknowledgements**

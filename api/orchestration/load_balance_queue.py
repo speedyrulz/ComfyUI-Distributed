@@ -40,8 +40,15 @@ Two lifecycle rules keep a run from executing twice or vanishing:
   result arrives or the worker is seen done, and is then discarded instead
   of reappearing. A run whose master prompt is currently executing is left
   alone by clears and deletes, exactly as ComfyUI leaves the running prompt.
+
+A worker that is given an Ultimate SD Upscale stays busy until the master
+reaches that upscale. A run ahead of it on an orchestrator-only master must
+not wait for such a worker to become idle, so before an upscale is sent the
+runs that could end up like that are handed to a worker, busy or not (see
+``hand_out_before_upscale``).
 """
 import asyncio
+import contextlib
 import threading
 import time
 from collections import OrderedDict
@@ -352,6 +359,15 @@ class PendingRun:
         return any(_worker_key(candidate) == key for candidate in self.candidates)
 
 
+class UpscaleWindow:
+    """An upscale from before it is sent to its workers until it is on the master queue."""
+
+    def __init__(self, workers):
+        self.workers = {_worker_key(worker) for worker in workers}
+        self.sent = False  # it may be on its workers already: nothing gets there before it any more
+        self.closed = asyncio.Event()
+
+
 class LoadBalanceQueue:
     """Dispatcher that pulls waiting runs for whichever participant frees up next."""
 
@@ -364,6 +380,7 @@ class LoadBalanceQueue:
         self._cancelled_jobs = OrderedDict()
         self._snapshots = {}  # worker id -> WorkerSnapshot, valid for one cycle
         self._handoffs = {}  # worker id -> running _claim task
+        self._upscales = []  # open UpscaleWindows
         self._wake = asyncio.Event()
         self._cycle_lock = asyncio.Lock()
         self._task = None
@@ -616,6 +633,122 @@ class LoadBalanceQueue:
             self._remove(record)
             self._release_result_queues(record)
 
+    # ----- upscales -------------------------------------------------------
+    @contextlib.contextmanager
+    def sending_upscale(self, workers):
+        window = UpscaleWindow(workers)
+        self._upscales.append(window)
+        try:
+            yield window
+        finally:
+            self._upscales.remove(window)
+            window.closed.set()
+
+    def upscale_targets(self):
+        """Keys of the workers that an upscale is being sent to right now."""
+        return {key for window in self._upscales for key in window.workers}
+
+    async def wait_for_upscales(self, workers, sent_only=False):
+        """Let every upscale being sent to one of ``workers`` reach the master queue first.
+
+        A hand-off uses ``sent_only``: an upscale that is not sent yet may be waiting for it.
+        """
+        keys = {_worker_key(worker) for worker in workers}
+        while True:
+            window = next((window for window in self._upscales
+                           if window.workers & keys and (window.sent or not sent_only)), None)
+            if window is None:
+                return
+            await window.closed.wait()
+
+    def _waiting_for(self, keys, also=()):
+        """Runs on an orchestrator-only master that wait for a worker and may get one of ``keys``.
+
+        ``also``: ids of runs that count whichever workers they have left.
+        """
+        return [record for record in self._records.values()
+                if record.queued and not record.master_may_run and record.assigned is None
+                and record.unresolved is None and not record.cancelled
+                and (any(_worker_key(worker) in keys for worker in record.candidates)
+                     or (record.candidates and record.prompt_id in also))]
+
+    async def hand_out_before_upscale(self, window, held, timeout):
+        """Hand out the waiting runs that the upscale of ``window`` could leave without a worker.
+
+        ``held(worker, number)`` tells whether an upscale behind that place in the
+        master queue (None: behind the running prompt) already uses the worker.
+        Never raises and never takes longer than ``timeout``: the upscale is sent anyway.
+        """
+        try:
+            # A hand-off still running at the timeout goes on by itself.
+            left = await asyncio.wait_for(self._hand_out(window, held), timeout)
+            problem = "no worker took it"
+        except asyncio.TimeoutError:
+            left, problem = self._at_risk(window, held), f"not done after {timeout:.0f}s"
+        except Exception as exc:
+            left, problem = self._at_risk(window, held), exc
+        window.sent = True
+        for record in left:
+            log(
+                f"[Distributed] Load balance: run {record.prompt_id[:8]} could not be handed out before an upscale "
+                f"that uses its workers ({problem}); it may have to wait until they give up on that upscale."
+            )
+
+    def _at_risk(self, window, held):
+        """The runs of ``_waiting_for`` whose every worker has an upscale or is getting one."""
+        targets = self.upscale_targets()
+        return [record for record in self._waiting_for(window.workers)
+                if all(_worker_key(worker) in targets or held(worker, record.number) for worker in record.candidates)]
+
+    async def _hand_out(self, window, held):
+        named = window.workers
+        if not self._waiting_for(named):
+            window.sent = True
+            return []
+        # Behind the lock no cycle is left that saw one of these workers idle before the window opened.
+        async with self._cycle_lock:
+            workers = {_worker_key(worker): worker
+                       for record in self._waiting_for(named) for worker in record.candidates}
+            statuses = await probe_worker_queues(list(workers.values()))
+        depths = {_worker_key(status["worker"]): status["queue_remaining"] for status in statuses}
+        tried = set()
+        seen = set()  # a run stays in the hand-out when a worker of this upscale rejects it
+        while True:
+            self.sweep()
+            running = self._running_ids()
+            # Another upscale that is not sent yet waits for the hand-offs started here.
+            sent = {key for other in self._upscales if other.sent for key in other.workers}
+            targets = self.upscale_targets()
+            waiting = self._waiting_for(named, seen)
+            seen.update(record.prompt_id for record in waiting)
+            left, handing = [], False
+            for record in sorted(waiting, key=lambda record: self._turn(record, running)):
+                if record.claiming:
+                    handing = True
+                    continue
+                place = None if record.prompt_id in running else record.number
+                options = []
+                for worker in record.candidates:
+                    key = _worker_key(worker)
+                    if key in depths and (record.prompt_id, key) not in tried:
+                        options.append((key in sent or held(worker, place), depths[key], key, worker))
+                if any(key not in targets and not parked for parked, _depth, key, _worker in options):
+                    continue  # that worker still becomes idle for it
+                if not options:
+                    left.append(record)
+                    continue
+                handing = True
+                *_, key, worker = min(options, key=lambda option: option[:2])
+                if key in self._handoffs:
+                    continue  # one at a time, in the order of the master queue
+                tried.add((record.prompt_id, key))
+                depths[key] += 1
+                self._start_claim(record, worker)
+            if not handing:
+                window.sent = True
+                return left
+            await asyncio.wait(list(self._handoffs.values()), return_when=asyncio.FIRST_COMPLETED)
+
     # ----- queue inspection ---------------------------------------------
     def _prompt_queue(self):
         return self._prompt_queue_getter()
@@ -745,32 +878,45 @@ class LoadBalanceQueue:
                          if key not in self._handoffs and not self._recently_dispatched(worker)]
         if not probe_targets:
             return []
+        # Also those whose upscale gets there while the probes run: they only looked idle.
+        upscaling = self.upscale_targets()
         statuses = await probe_worker_queues(probe_targets, probe_concurrency, probe_timeout)
+        upscaling |= self.upscale_targets()
         idle_workers = [status["worker"] for status in statuses if status["queue_remaining"] == 0]
         # An executing run (orchestrator-only master) blocks the whole queue until it gets a worker.
         running = self._running_ids()
-        pending.sort(key=lambda record: (record.prompt_id not in running, record.number))
+        pending.sort(key=lambda record: self._turn(record, running))
         claims = []
+        tasks = []
         for worker in idle_workers:
+            key = _worker_key(worker)
+            if key in self._handoffs:
+                continue
             record = next((record for record in pending
                            if record.assigned is None and not record.in_flight and not record.cancelled
-                           and record.accepts(worker)), None)
+                           and record.accepts(worker)
+                           and (record.master_may_run or key not in upscaling)), None)
             if record is None:
                 continue
-            record.claiming = True
-            self.mark_worker_busy(_worker_key(worker))
             claims.append((record, worker))
-        tasks = []
-        for record, worker in claims:
-            key = _worker_key(worker)
-            task = self._handoffs[key] = asyncio.ensure_future(self._claim(record, worker))
-            task.add_done_callback(lambda done, key=key: self._handoff_done(key, done))
-            tasks.append(task)
+            tasks.append(self._start_claim(record, worker))
         if tasks:
             # A slow hand-off (media sync, a slow POST) must not hold up the
             # other workers or the collection of delivered results.
             await asyncio.wait(tasks, timeout=self.poll_interval)
         return claims
+
+    @staticmethod
+    def _turn(record, running):
+        return record.prompt_id not in running, record.number
+
+    def _start_claim(self, record, worker):
+        key = _worker_key(worker)
+        record.claiming = True
+        self.mark_worker_busy(key)
+        task = self._handoffs[key] = asyncio.ensure_future(self._claim(record, worker))
+        task.add_done_callback(lambda done: self._handoff_done(key, done))
+        return task
 
     def _handoff_done(self, key, task):
         self._handoffs.pop(key, None)
@@ -1025,7 +1171,7 @@ class LoadBalanceQueue:
                 record.dispatched_at = time.monotonic()
                 self.mark_worker_busy(_worker_key(worker))
             trace_debug(record.trace_execution_id, f"Load balance: run {record.prompt_id} dispatched to free worker {worker_label}")
-            log(f"[Distributed] Load balance: {worker_label} freed up; running queued prompt {record.prompt_id[:8]} there")
+            log(f"[Distributed] Load balance: {worker_label} takes queued prompt {record.prompt_id[:8]}")
             return True
         finally:
             record.claiming = False
