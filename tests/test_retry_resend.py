@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import aiohttp
 from aiohttp import web
 
+from test_load_balance_orchestration import FakeLoadBalanceQueue, FakePendingRun
 from test_serverless_integration import PKG, ROOT, load_modules
 
 ATTEMPT = "w2~retry"
@@ -209,10 +210,11 @@ class ResendRequestTests(ResendCase):
 
     async def test_a_refusal_is_not_ambiguous(self):
         resend, _ = await self.start_run()
-        self.servers["w1"].answer = (400, b'{"error": {"message": "Prompt outputs failed validation"}}')
-        with self.assertRaises(aiohttp.ClientResponseError) as caught:
-            await self.send(resend, "w1")
-        self.assertIn("failed validation", caught.exception.message)
+        for status in (400, 500):
+            self.servers["w1"].answer = (status, b'{"error": {"message": "Prompt outputs failed validation"}}')
+            with self.assertRaises(aiohttp.ClientResponseError) as caught:
+                await self.send(resend, "w1")
+            self.assertIn("failed validation", caught.exception.message)
 
         await self.servers["w3"].runner.cleanup()
         with self.assertRaises(aiohttp.ClientConnectorError):
@@ -232,6 +234,46 @@ class ResendRequestTests(ResendCase):
         with self.assertRaises(OSError):
             await self.send(resend, "w3")
         self.assertEqual(len(self.servers["w3"].payloads), 1)
+
+
+class LoadBalancedRunTests(ResendCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.balancer = FakeLoadBalanceQueue()
+        sys.modules[PKG + ".api.orchestration.load_balance_queue"] = types.SimpleNamespace(
+            select_idle_worker=AsyncMock(return_value=(None, 3)), PendingRun=FakePendingRun,
+            get_load_balance_queue=lambda: self.balancer)
+
+    async def hand_out(self, worker_id):
+        prompt = self.graph()
+        prompt["7"]["inputs"]["load_balance"] = True
+        await self.run_prompt(prompt)
+        record, = self.balancer.records
+        worker = self.workers[worker_id]
+        await record.send_to_worker(worker, await record.prepare_for_worker(worker))
+        (_, runs, kwargs), = self.tracker.calls
+        return runs, kwargs
+
+    async def test_another_worker_gets_the_lost_workers_seed_and_value(self):
+        (_, prompt_id), = (await self.hand_out("w2"))[0]
+        resend = self.tracker.calls[0][2]["resend"]
+        sent, = self.servers["w2"].payloads
+        self.assertEqual(sent["prompt_id"], prompt_id)
+        _, payload = await self.send(resend, "w1")
+        expected = copy.deepcopy(sent["prompt"])
+        self.assertEqual(expected["1"]["inputs"]["worker_id"], "worker_0")  # any worker is the run's only one
+        for collector in ("7", "9"):
+            self.assertEqual(json.loads(expected[collector]["inputs"]["enabled_worker_ids"]), ["w2"])
+            expected[collector]["inputs"].update(worker_id=ATTEMPT, master_url=CALLBACKS["w1"])
+        self.assertEqual(payload["prompt"], expected)
+
+    async def test_a_tunnel_error_for_an_accepted_prompt_does_not_send_it_twice(self):
+        self.settings["websocket_orchestration"] = True
+        self.dispatch.worker_ws_is_active = AsyncMock(return_value=True)
+        self.servers["w2"].answer = (502, b"Bad gateway")
+        runs, _ = await self.hand_out("w2")
+        payload, = self.servers["w2"].payloads
+        self.assertEqual([(worker["id"], prompt_id) for worker, prompt_id in runs], [("w2", payload["prompt_id"])])
 
 
 class WhenRunsCanBeSentAgainTests(ResendCase):
@@ -257,24 +299,18 @@ class WhenRunsCanBeSentAgainTests(ResendCase):
         prompt["10"]["inputs"]["images"] = ["11", 0]
         self.assertEqual(await self.registered(prompt), {})
 
-    async def test_not_when_load_balanced(self):
-        prompt = self.graph()
-        prompt["7"]["inputs"]["load_balance"] = True
-        self.settings["master_delegate_only"] = True
-        idle = AsyncMock(return_value=(self.workers["w1"], 3))
-        sys.modules[PKG + ".api.orchestration.load_balance_queue"] = types.SimpleNamespace(
-            select_idle_worker=idle, get_load_balance_queue=lambda: types.SimpleNamespace(
-                upscale_targets=lambda: (), wait_for_upscales=AsyncMock()))
-        self.assertEqual(await self.registered(prompt), {})
-
-    async def test_an_image_list_has_no_record(self):
-        await self.run_prompt({
-            "1": {"class_type": "EmptyImage", "inputs": {}},
-            "2": {"class_type": "DistributedImageListStart", "inputs": {"images": ["1", 0]}},
-            "3": {"class_type": "DistributedImageListEnd", "inputs": {"images": ["2", 0], "context": ["2", 3]}},
-        })
-        self.q.queue_prompt_payload.assert_awaited_once()
-        self.assertEqual(self.tracker.calls, [])
+    async def test_an_image_list_has_no_record_but_gets_the_setting(self):
+        for setting in ({}, {"retry_failed_work": False}):
+            with self.subTest(setting=setting):
+                self.settings.update(setting)
+                await self.run_prompt({
+                    "1": {"class_type": "EmptyImage", "inputs": {}},
+                    "2": {"class_type": "DistributedImageListStart", "inputs": {"images": ["1", 0]}},
+                    "3": {"class_type": "DistributedImageListEnd", "inputs": {"images": ["2", 0], "context": ["2", 3]}},
+                })
+                self.assertEqual(self.tracker.calls, [])
+                start = self.q.queue_prompt_payload.await_args.args[0]["2"]["inputs"]
+                self.assertIs(start["image_list_retry"], not setting)
 
 
 if __name__ == "__main__":

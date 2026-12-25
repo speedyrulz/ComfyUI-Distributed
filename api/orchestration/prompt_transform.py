@@ -808,7 +808,7 @@ def _override_value_nodes(prompt_copy, prompt_index, is_master, participant_id, 
 
 
 def _override_image_list_nodes(prompt_copy, prompt_index, participant_id, worker_ids,
-                               job_id_map, master_url, delegate_master, workflow_meta=None):
+                               job_id_map, master_url, delegate_master, workflow_meta=None, retry=None):
     """Attach protocol context to Start without changing its visible V3 sockets."""
     for node_id in prompt_index.nodes_for_class("DistributedImageListStart"):
         node = prompt_copy.get(node_id)
@@ -819,6 +819,8 @@ def _override_image_list_nodes(prompt_copy, prompt_index, participant_id, worker
         inputs["image_list_master_participates"] = participant_id == "master" and not delegate_master
         inputs["image_list_master_callback"] = str(master_url or "")
         inputs["image_list_execution_id"] = job_id_map.get(node_id, node_id)
+        if retry is not None:
+            inputs["image_list_retry"] = retry
         if workflow_meta is not None:
             inputs["image_list_workflow_meta"] = workflow_meta
 
@@ -832,6 +834,7 @@ def apply_participant_overrides(
     delegate_master,
     prompt_index,
     workflow_meta=None,
+    retry=None,
 ):
     """Return a prompt copy with hidden inputs configured for master/worker."""
     is_master = participant_id == "master"
@@ -869,6 +872,7 @@ def apply_participant_overrides(
         master_url,
         delegate_master,
         workflow_meta=workflow_meta,
+        retry=retry,
     )
 
     return prompt_copy

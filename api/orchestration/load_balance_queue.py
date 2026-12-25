@@ -17,7 +17,9 @@ participating master. So on a participating master the delegate prompt is
 queued only once the worker's final result has arrived (or the worker is
 seen to have finished or lost the run without delivering, so the Collector
 can report it); an orchestrator-only master has nothing else to run and
-queues it at once.
+queues it at once. While a run is held like this, the dispatcher watches its
+worker as the Collector would (``worker_runs.JobWatch``): when that worker is
+lost, the run is rendered once more by another one before it is given up.
 
 The claim is atomic through ComfyUI's queue mutex: a run can be removed from
 the queue by the dispatcher or popped by the master executor, never both.
@@ -25,21 +27,23 @@ the queue by the dispatcher or popped by the master executor, never both.
 Two lifecycle rules keep a run from executing twice or vanishing:
 
 * A submission whose acceptance is unknown (the transport raised
-  ``AmbiguousDispatchError``) is never replayed. The run is held as
-  *unresolved* until the worker delivers, or until the worker's own queue
-  and history are checked for this run's job ids: found there means it was
-  accepted and the result is collected. Absence is not proof of rejection:
-  history is bounded and can be cleared or lost on restart. Without positive
-  evidence the run stays unresolved rather than risking duplicate execution.
+  ``AmbiguousDispatchError``) and that has no prompt id to look for is never
+  replayed. The run is held as *unresolved* until the worker delivers, or
+  until the worker's own queue and history are checked for this run's job ids:
+  found there means it was accepted and the result is collected. Absence is
+  not proof of rejection: history is bounded and can be cleared or lost on
+  restart. Without positive evidence the run stays unresolved rather than
+  risking duplicate execution.
   Aggregate queue depth is never used for this, since an idle worker may have
   run the job and lost the delivery, and a busy worker may be on something else.
 * While a run is out of the master queue for a hand-off, cancellation
   (queue clear, queue delete, interrupting its Collector) is recorded on the
   run itself. Work that was not yet submitted is dropped along with its
-  result queues; work a worker already accepted stays tracked until its
-  result arrives or the worker is seen done, and is then discarded instead
-  of reappearing. A run whose master prompt is currently executing is left
-  alone by clears and deletes, exactly as ComfyUI leaves the running prompt.
+  result queues; work a worker already accepted is stopped there and stays
+  tracked until its result arrives or the worker is seen done, and is then
+  discarded instead of reappearing. A run whose master prompt is currently
+  executing is left alone by clears and deletes, exactly as ComfyUI leaves the
+  running prompt.
 
 A worker that is given an Ultimate SD Upscale stays busy until the master
 reaches that upscale. A run ahead of it on an orchestrator-only master must
@@ -57,7 +61,7 @@ import server
 
 from ...utils.logging import debug_log, log
 from ...utils.network import build_worker_url
-from . import run_notices
+from . import run_notices, worker_runs
 from .dispatch import _probe_worker_queue
 from .dispatch import _select_idle_round_robin
 
@@ -279,7 +283,8 @@ class PendingRun:
         self.master_may_run = bool(master_may_run)
         # async (worker) -> payload: build the worker prompt (media sync included).
         self.prepare_for_worker = prepare_for_worker
-        # async (worker, payload) -> None: submit it; may raise AmbiguousDispatchError.
+        # async (worker, payload) -> None: submit it and record its prompt id (worker_runs);
+        # may raise AmbiguousDispatchError.
         self.send_to_worker = send_to_worker
         # async (worker) -> None: queue the delegate master prompt under prompt_id.
         self.requeue_as_delegate = requeue_as_delegate
@@ -317,6 +322,7 @@ class PendingRun:
         # delivered, so the master executor is not parked on a waiting collector.
         self.wait_for_result = False
         self.delivered_jobs = set()
+        self.watch = None  # the JobWatch while the delegate prompt is held back
         self.dispatched_at = 0.0
         self.missed_probes = 0
         self.finished_jobs = set()
@@ -499,6 +505,7 @@ class LoadBalanceQueue:
             self._cancelled_jobs.move_to_end(job_id)
         while len(self._cancelled_jobs) > CANCELLED_JOB_MEMORY:
             self._cancelled_jobs.popitem(last=False)
+        worker_runs.end_jobs(record.job_ids)
 
     # ----- cancellation ---------------------------------------------------
     def install_cancellation_hooks(self):
@@ -576,10 +583,11 @@ class LoadBalanceQueue:
         )
 
     async def _finalize_cancelled(self):
-        """Discard cancelled runs once their remote work is known to be over."""
+        """Stop the remote work of cancelled runs, and discard them once it is known to be over."""
         for record in list(self._records.values()):
             if not record.cancelled or record.claiming or record.unresolved is not None:
                 continue
+            worker_runs.end_jobs(record.job_ids)
             if record.assigned is None or record.assigned == MASTER:
                 self._discard(record)
                 continue
@@ -982,6 +990,25 @@ class LoadBalanceQueue:
         record.missed_probes = 0
         return state != "running"
 
+    async def _nothing_will_come(self, record):
+        """True when neither a held run's worker nor a retry on another one will deliver.
+
+        Judged as a waiting Collector does, which later goes on from the same
+        record. Without a known prompt id only ``_worker_done_without_result`` can tell.
+        """
+        job_id = next(iter(record.job_ids))
+        if worker_runs.get_tracker().run(job_id) is None:
+            return await self._worker_done_without_result(record)
+        from ...utils.config import get_worker_timeout_seconds
+        from ...utils.constants import HEARTBEAT_INTERVAL
+        slot = record.assigned_id
+        if record.watch is None:
+            record.watch = worker_runs.JobWatch(job_id, {slot}, lambda worker_id, code, message: run_notices.note(
+                record.notice_run, worker_id, code,
+                message or "sent no result in time, so the run stopped waiting for it"))
+        timeout = float(get_worker_timeout_seconds())
+        return slot in record.watch.step({slot}, timeout, min(HEARTBEAT_INTERVAL, timeout), True)
+
     async def _resolve_unresolved(self):
         """Settle submissions whose acceptance was unknown; never replay them.
 
@@ -1066,11 +1093,11 @@ class LoadBalanceQueue:
                 record.requeue_pending = False
                 continue
             if record.wait_for_result and not record.delivered:
-                if not await self._worker_done_without_result(record):
+                if not await self._nothing_will_come(record):
                     continue
                 log(
                     f"[Distributed] Load balance: worker {record.assigned_id} no longer has run "
-                    f"{record.prompt_id[:8]} and never delivered it; queueing its collector so the run can report."
+                    f"{record.prompt_id[:8]} and nobody delivered it; queueing its collector so the run can report."
                 )
                 record.wait_for_result = False
             if record.requeue_retry_at > now:

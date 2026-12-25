@@ -155,7 +155,7 @@ def _resolve_orchestration_limits(config):
 
 
 def _build_master_prompt(prompt_index, enabled_ids, job_id_map, master_url, delegate_master,
-                         workflow_meta, image_list_mode=False):
+                         workflow_meta, image_list_mode=False, retry=None):
     """Master copy of the prompt; pruned to post-Collector nodes in delegate mode."""
     master_prompt = apply_participant_overrides(
         prompt_index.copy_prompt(),
@@ -166,6 +166,7 @@ def _build_master_prompt(prompt_index, enabled_ids, job_id_map, master_url, dele
         delegate_master,
         prompt_index,
         workflow_meta=workflow_meta,
+        retry=retry,
     )
     if delegate_master and not image_list_mode:
         collector_ids = find_nodes_by_class(master_prompt, "DistributedCollector")
@@ -417,7 +418,6 @@ def _make_resend(prompt_index, enabled_ids, job_id_map, *, master_url, config, d
         Its Collectors report as ``attempt_id``. Returns the prompt id the worker acknowledged. Raises
         ``AmbiguousDispatchError`` when it may be running there, anything else when it was not accepted.
         """
-        from .orchestration.dispatch import AmbiguousDispatchError
         _, worker_prompt = await _prepare_worker_payload(
             worker,
             prompt_index,
@@ -438,26 +438,37 @@ def _make_resend(prompt_index, enabled_ids, job_id_map, *, master_url, config, d
             if inputs["multi_job_id"] in finished_jobs:
                 # The master no longer takes this Collector's images; sending them would fail the prompt.
                 inputs["pass_through"] = True
-        try:
-            return await dispatch_worker_prompt(
-                worker,
-                worker_prompt,
-                workflow_meta,
-                client_id,
-                trace_execution_id=execution_trace_id,
-                return_prompt_id=True,
-                front=True,
-                prompt_id=prompt_id,
-            )
-        except Exception as exc:
-            status = getattr(exc, "status", None)
-            if isinstance(status, int) and status >= 500:
-                # A tunnel or proxy can answer this for a prompt the worker did accept.
-                raise AmbiguousDispatchError(
-                    f"Worker /prompt answered HTTP {status}; submission status is ambiguous") from exc
-            raise
+        return await dispatch_worker_prompt(
+            worker,
+            worker_prompt,
+            workflow_meta,
+            client_id,
+            trace_execution_id=execution_trace_id,
+            return_prompt_id=True,
+            front=True,
+            prompt_id=prompt_id,
+        )
 
     return resend
+
+
+def _retries_lost_work(config):
+    return bool(config.get("settings", {}).get("retry_failed_work", True))
+
+
+def _track_runs(prompt_index, enabled_ids, job_id_map, runs, *, config, helpers=(), can_retry=True, **resend_args):
+    """Record this run's worker prompts, to cancel them and to send a lost worker's share again.
+
+    ``helpers`` have no share in the run, but may take over a lost one.
+    """
+    retry = {}
+    if can_retry and _retries_lost_work(config):
+        own = {worker["id"] for worker, _ in runs}
+        retry = {
+            "resend": _make_resend(prompt_index, enabled_ids, job_id_map, config=config, **resend_args),
+            "helpers": [worker for worker in helpers if worker["id"] not in own],
+        }
+    get_tracker().register(job_id_map.values(), runs, **retry)
 
 
 def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_run, master_url, config,
@@ -498,14 +509,37 @@ def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_ru
         return worker_prompt
 
     async def send_to_worker(worker, worker_prompt):
-        await dispatch_worker_prompt(
-            worker,
-            worker_prompt,
-            workflow_meta,
-            client_id,
-            use_websocket=use_websocket,
-            trace_execution_id=execution_trace_id,
-            **({"front": True} if front.applied else {}),
+        # Under an own id the prompt can be looked for on the worker, so a lost answer need not hold the run.
+        own_id = str(uuid.uuid4()) if _retries_lost_work(config) else None
+        try:
+            worker_prompt_id = await dispatch_worker_prompt(
+                worker,
+                worker_prompt,
+                workflow_meta,
+                client_id,
+                use_websocket=use_websocket,
+                trace_execution_id=execution_trace_id,
+                return_prompt_id=True,
+                prompt_id=own_id,
+                **({"front": True} if front.applied else {}),
+            )
+        except Exception as exc:
+            if own_id is None or not getattr(exc, "maybe_sent", False):
+                raise
+            worker_prompt_id = own_id
+        _track_runs(
+            prompt_index,
+            [worker["id"]],
+            job_id_map,
+            [(worker, worker_prompt_id)],
+            config=config,
+            helpers=record.candidates,
+            master_url=master_url,
+            delegate_master=True,
+            workflow_meta=workflow_meta,
+            client_id=client_id,
+            media_sync_timeout_seconds=media_sync_timeout_seconds,
+            execution_trace_id=execution_trace_id,
         )
 
     async def requeue_as_delegate(worker):
@@ -757,6 +791,8 @@ async def _orchestrate(
     # Load balance picked the master alone: no worker will ever deliver, so
     # no result queues are needed for this run.
     master_runs_alone = False
+    # Load balance picked one worker: the others may take the run over when that one is lost.
+    balance_helpers = []
     if load_balance_requested and not image_list_mode:
         candidate_workers = list(active_workers)
         if not delegate_master:
@@ -868,6 +904,7 @@ async def _orchestrate(
                 "Load-balance selected master for execution (workers skipped).",
             )
         elif selected_worker is not None:
+            balance_helpers = [worker for worker in active_workers if worker.get("type") != "serverless"]
             active_workers = [selected_worker]
             if not delegate_master:
                 delegate_worker = selected_worker
@@ -941,7 +978,8 @@ async def _orchestrate(
             enabled_ids = []
 
     master_prompt = _build_master_prompt(
-        prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode
+        prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode,
+        retry=_retries_lost_work(config),
     )
 
     # Validate the master prompt before any worker is prepared or dispatched: a
@@ -1085,9 +1123,7 @@ async def _orchestrate(
             media_sync_timeout_seconds + UPSCALE_HANDOUT_SECONDS,
         )
 
-    # Remember each worker's prompt id so a cancel can reach it. A run handed
-    # to a single worker by the load-balance dispatcher is tracked there instead.
-    track_worker_runs = held_prompt_id is None
+    # Remember each worker's prompt id so a cancel can reach it.
     dispatched_runs = []
     if regular_payloads:
         try:
@@ -1100,7 +1136,7 @@ async def _orchestrate(
                         client_id,
                         use_websocket=use_websocket,
                         trace_execution_id=execution_trace_id,
-                        **({"return_prompt_id": True} if track_worker_runs else {}),
+                        return_prompt_id=True,
                         # An upscale must not pass a run the master may already be collecting:
                         # its worker would wait for the master, and the master for that run.
                         **({"front": True} if front.applied and not has_upscale else {}),
@@ -1110,9 +1146,8 @@ async def _orchestrate(
                 return_exceptions=True,
             )
             failures = [result for result in results if isinstance(result, BaseException)]
-            if track_worker_runs:
-                dispatched_runs = [(worker, prompt) for (worker, _), prompt in zip(regular_payloads, results)
-                                   if isinstance(prompt, str) and prompt]
+            dispatched_runs = [(worker, prompt) for (worker, _), prompt in zip(regular_payloads, results)
+                               if isinstance(prompt, str) and prompt]
             for (worker, _), result in zip(regular_payloads, results):
                 if isinstance(result, Exception):
                     run_notices.note_dispatch_failure(notice_run, worker["id"], result)
@@ -1135,7 +1170,31 @@ async def _orchestrate(
                 await release_queues(prompt_server, job_id_map.values())
             raise
 
+    def track_dispatched_runs():
+        _track_runs(
+            prompt_index,
+            enabled_ids,
+            job_id_map,
+            dispatched_runs,
+            config=config,
+            helpers=balance_helpers,
+            can_retry=not has_upscale,
+            master_url=master_url,
+            delegate_master=delegate_master,
+            workflow_meta=workflow_meta,
+            client_id=client_id,
+            media_sync_timeout_seconds=media_sync_timeout_seconds,
+            execution_trace_id=execution_trace_id,
+        )
+
     if held_prompt_id is not None:
+        from .orchestration.load_balance_queue import get_load_balance_queue
+        record = get_load_balance_queue()._records.get(held_prompt_id)
+        if record is None or record.cancelled:
+            # Cleared during the dispatch: nothing would end the tracker's record any more.
+            await cancel_runs(dispatched_runs)
+        else:
+            track_dispatched_runs()
         trace_debug(
             execution_trace_id,
             f"Orchestration complete: prompt_id={held_prompt_id} runs on worker "
@@ -1183,22 +1242,7 @@ async def _orchestrate(
         raise
     prompt_id = queue_result["prompt_id"]
     if dispatched_runs and collector_queues_created:
-        resend = None
-        if (config.get("settings", {}).get("retry_failed_work", True)
-                and not has_upscale and not load_balance_requested):
-            resend = _make_resend(
-                prompt_index,
-                enabled_ids,
-                job_id_map,
-                master_url=master_url,
-                config=config,
-                delegate_master=delegate_master,
-                workflow_meta=workflow_meta,
-                client_id=client_id,
-                media_sync_timeout_seconds=media_sync_timeout_seconds,
-                execution_trace_id=execution_trace_id,
-            )
-        get_tracker().register(job_id_map.values(), dispatched_runs, **({"resend": resend} if resend else {}))
+        track_dispatched_runs()
     if wait_for_free_participant:
         _waiting_run_queued(prompt_id, queue_result["number"])
     elif collector_queues_created:

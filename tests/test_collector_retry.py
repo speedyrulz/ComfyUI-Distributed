@@ -95,9 +95,13 @@ class Request:
 class Cluster:
     """Fake workers, one recorded run with one or more Collector jobs, and what was sent again."""
 
-    def __init__(self, host, worker_ids=("w1", "w2"), jobs=("job",), retry=True, register=True, timeout=TIMEOUT):
+    def __init__(self, host, worker_ids=("w1", "w2"), jobs=("job",), retry=True, register=True, timeout=TIMEOUT,
+                 helpers=()):
         self.host = host
-        self.workers = {worker_id: FakeWorker(worker_id) for worker_id in worker_ids}
+        self.workers = {worker_id: FakeWorker(worker_id) for worker_id in dict.fromkeys((*worker_ids, *helpers))}
+        self.slots, self.helpers = worker_ids, helpers  # helpers have no share of their own
+        for worker_id in set(helpers) - set(worker_ids):
+            self.workers[worker_id].restart()
         self.jobs, self.sent, self.on_send = jobs, [], {}
         self.queues = {job: asyncio.Queue() for job in jobs}
         self.interrupt = False
@@ -131,8 +135,8 @@ class Cluster:
 
     def register(self):
         self.host.runs.get_tracker().register(
-            self.jobs, [(worker.record, worker.running[0][1]) for worker in self.workers.values()],
-            self.resend if self.retry else None)
+            self.jobs, [(self.workers[slot].record, self.workers[slot].running[0][1]) for slot in self.slots],
+            self.resend if self.retry else None, [self.workers[helper].record for helper in self.helpers])
 
     async def resend(self, worker, slot, attempt_id, prompt_id, finished_jobs):
         sent = types.SimpleNamespace(worker=worker["id"], slot=slot, attempt=attempt_id, prompt=prompt_id,
@@ -164,7 +168,7 @@ class Cluster:
         self.node = node
         return asyncio.ensure_future(node._collect_on_master(
             torch.zeros(1, 2, 2, 3), options.pop("audio", None), job or self.jobs[0],
-            json.dumps(list(expected or self.workers)), False, options.pop("transfer_format", "legacy_png")))
+            json.dumps(list(expected or self.slots)), False, options.pop("transfer_format", "legacy_png")))
 
     def notice(self, worker_id="w1"):
         entry = self.host.notices.snapshot().get(worker_id)
@@ -676,6 +680,75 @@ def test_nobody_left_to_take_over_gives_up_at_once(host, why):
     play(host, scenario)
 
 
+@pytest.mark.parametrize("helpers, taker", [
+    (("w1", "w2", "w3"), "w2"),  # the lost worker itself, named by mistake, is never asked
+    (("w2", "w3"), "w3"),  # w2 is held by an upscale
+    (("w2",), None), ((), None)])
+def test_the_only_worker_of_a_run_is_replaced_by_a_helper(host, helpers, taker):
+    async def scenario():
+        cluster = Cluster(host, ("w1",), helpers=helpers)
+        cluster.workers["w1"].restart()  # answers and is idle: it could be chosen
+        if taker != "w2" and helpers:
+            cluster.workers["w2"].running = [queued("up", UPSCALE)]
+        collect = cluster.collect()
+        if taker is None:
+            assert values(await collect) == [0]
+            assert cluster.sent == []
+            assert cluster.notice() == (
+                "no_result", "restarted, and no other worker of this run was free to render its images again")
+            return
+        await until(lambda: cluster.sent)
+        cluster.deliver(cluster.sent[0].attempt, 1)
+        assert values(await collect) == [0, 1]
+        assert [(sent.worker, sent.slot) for sent in cluster.sent] == [(taker, "w1")]
+        assert cluster.notice() == ("retried", f"restarted; its images were rendered again on GPU {taker}")
+
+    play(host, scenario)
+
+
+def test_a_worker_with_a_share_that_is_also_a_helper_is_tried_once(host):
+    async def scenario():
+        cluster = Cluster(host, helpers=("w2",))
+
+        async def refuse(_target, _sent):
+            raise RuntimeError("HTTP 400")
+
+        cluster.on_send["w2"] = refuse
+        cluster.workers["w1"].restart()
+        cluster.deliver("w2", 2)
+        assert values(await cluster.collect()) == [0, 2]
+        assert len(cluster.sent) == 1
+
+    play(host, scenario)
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_a_collector_goes_on_from_what_the_watch_of_a_held_run_did(host, delivered):
+    """A participating master queues the Collector of a load-balanced run only when nobody is awaited any more."""
+    async def scenario():
+        cluster = Cluster(host, ("w1",), helpers=("w2", "w3"))
+        cluster.workers["w1"].restart()
+        held = host.runs.JobWatch("job", {"w1"}, lambda *notice: host.notices.note_job("job", *notice))
+        await until(lambda: held.step({"w1"}, TIMEOUT, 0.05, True) or cluster.sent)
+        if delivered:
+            await until(lambda: host.runs.get_tracker().run("job").retries == {"w1": "sent"})
+            cluster.deliver(cluster.sent[0].attempt, 1)
+            assert values(await cluster.collect()) == [0, 1]
+            assert cluster.notice() == ("retried", "restarted; its images were rendered again on GPU w2")
+        else:
+            cluster.workers["w2"].restart()
+            await until(lambda: held.step({"w1"}, TIMEOUT, 0.05, True) == {"w1"})
+            before = cluster.notice()
+            started = time.monotonic()
+            assert values(await cluster.collect()) == [0]
+            assert time.monotonic() - started < TIMEOUT  # it does not wait for them again
+            assert cluster.notice() == before == (
+                "no_result", "restarted, and the second try on GPU w2 failed too")
+        assert len(cluster.sent) == 1
+
+    play(host, scenario)
+
+
 def test_a_refusal_goes_to_the_next_worker(host):
     async def scenario():
         cluster = Cluster(host, ("w1", "w2", "w3"))
@@ -822,6 +895,21 @@ def test_two_collectors_share_one_retry(host, lost_in):
             cluster.deliver(attempt, 4, job="second")
             assert values(await collect) == [0, 4, 5]
         assert len(cluster.sent) == 1
+
+    play(host, scenario)
+
+
+def test_old_images_for_a_later_collector_do_not_hide_that_the_run_was_rendered_again(host):
+    async def scenario():
+        cluster = Cluster(host, ("w1",), jobs=("job", "second"), helpers=("w2",))
+        cluster.deliver("w1", 4, job="second")  # all it had for that one, then it died
+        cluster.workers["w1"].failure = OSError("refused")
+        collect = cluster.collect()
+        await until(lambda: cluster.sent)
+        cluster.deliver(cluster.sent[0].attempt, 1)
+        assert values(await collect) == [0, 1]
+        assert values(await cluster.collect("second")) == [0, 4]
+        assert cluster.notice() == ("retried", "stopped answering; its images were rendered again on GPU w2")
 
     play(host, scenario)
 

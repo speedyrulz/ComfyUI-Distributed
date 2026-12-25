@@ -670,6 +670,28 @@ class DispatchSelectionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "malformed /queue"):
                 await dispatch.preflight_image_list_workers([{"id": "worker"}])
 
+    async def test_image_list_preflight_skips_a_worker_its_tunnel_lost(self):
+        for path, status in (("capabilities", 502), ("queue", 530)):
+            responses = {
+                (worker_id, name): (200, answer)
+                for worker_id in ("healthy", "lost")
+                for name, answer in (("capabilities", _valid_capability()), ("queue", _valid_queue()))
+            }
+            responses[("lost", path)] = (status, {})
+            session = _FakeSession(responses)
+
+            async def fake_session():
+                return session
+
+            with self.subTest(path=path), patch.object(
+                dispatch, "get_client_session", side_effect=fake_session
+            ), patch.object(
+                dispatch, "build_worker_url", side_effect=lambda worker, path: f"http://{worker['id']}{path}"
+            ):
+                self.assertEqual(
+                    await dispatch.preflight_image_list_workers([{"id": "healthy"}, {"id": "lost"}]),
+                    {"healthy": True})
+
     async def test_image_list_preflight_does_not_hide_unexpected_errors(self):
         session = _FakeSession({("worker", "capabilities"): ValueError("programming error")})
 

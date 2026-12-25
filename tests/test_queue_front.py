@@ -86,6 +86,7 @@ class QueueCase(unittest.IsolatedAsyncioTestCase):
         spec = importlib.util.spec_from_file_location(name, ROOT / "api/orchestration/load_balance_queue.py")
         sys.modules[name] = self.lb = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.lb)
+        sys.modules[PKG + ".utils.config"].get_worker_timeout_seconds = lambda: 60
         self.balancer = self.lb.get_load_balance_queue(self.ps)
         self.balancer._ensure_task = lambda: None
 
@@ -387,6 +388,7 @@ class LoadBalancePlaceTests(QueueCase):
         self.assertEqual((self.pending(), self.numbers()[prompt_id]), ([prompt_id, later], number))
 
     async def test_an_unresolved_run_keeps_the_place(self):
+        self.settings["retry_failed_work"] = False
         prompt_id, number, _ = await self.run_prompt(self.graph(load_balance=True))
         later, *_ = await self.run_prompt()
         self.remaining["w1"] = 0
@@ -395,6 +397,32 @@ class LoadBalancePlaceTests(QueueCase):
         self.assertIsNotNone(self.balancer._records[prompt_id].unresolved)
         await self.deliver(prompt_id)
         self.assertEqual((self.pending(), self.numbers()[prompt_id]), ([prompt_id, later], number))
+
+    async def test_a_lost_answer_counts_as_sent_when_the_prompt_can_be_looked_for(self):
+        class LostAnswer(self.lb.AmbiguousDispatchError):
+            maybe_sent = True
+
+        self.q.dispatch_worker_prompt.side_effect = LostAnswer("ack lost")
+        for orchestrator_only in (False, True):
+            with self.subTest(orchestrator_only=orchestrator_only):
+                self.settings["master_delegate_only"] = orchestrator_only
+                self.balancer._recent_dispatch.clear()
+                self.q.dispatch_worker_prompt.reset_mock()
+                self.remaining["w1"] = 1
+                prompt_id, number, _ = await self.run_prompt(self.graph(load_balance=True))
+                self.remaining["w1"] = 0
+                await self.balancer.run_cycle()
+
+                record = self.balancer._records[prompt_id]
+                self.assertIsNone(record.unresolved)
+                self.assertEqual(record.assigned_id, "w1")
+                sent_id = self.q.dispatch_worker_prompt.await_args.kwargs["prompt_id"]
+                attempt, = self.q.get_tracker().run(next(iter(record.job_ids))).attempts
+                self.assertEqual((attempt.worker["id"], attempt.prompt_id), ("w1", sent_id))
+                # Not back in the queue as a whole prompt: at most its Collector is.
+                self.assertEqual(self.numbers(), {prompt_id: number} if orchestrator_only else {})
+                self.assertFalse(any("1" in item[2] for item in self.prompt_queue.queue))
+                self.prompt_queue.wipe_queue()
 
     async def test_a_run_cleared_during_the_hand_off_does_not_come_back(self):
         prompt_id, *_ = await self.run_prompt(self.graph(load_balance=True), front=True)
@@ -412,10 +440,10 @@ class LoadBalancePlaceTests(QueueCase):
         self.remaining["w1"] = 0
         await self.balancer.run_cycle()
         held = self.queue_upscale()
-        record = self.balancer._records[prompt_id]
-        record.dispatched_at = 0
-        with patch.object(self.balancer, "_job_state", AsyncMock(return_value="absent")):
-            await self.balancer.run_cycle()
+        run = self.q.get_tracker().run(next(iter(self.balancer._records[prompt_id].job_ids)))
+        run.attempts[0].state = "lost"
+        run.retries["w1"] = "none"  # and nobody could take it over
+        await self.balancer.run_cycle()
         self.assertEqual(self.pending(), [held, prompt_id])
 
     async def test_a_delivered_run_waits_for_nobody_so_an_upscale_does_not_move_it(self):

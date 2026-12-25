@@ -116,7 +116,7 @@ export function renderSettingsSection(extension) {
         createCheckboxSetting(
             "setting-retry-failed-work",
             "Retry failed work on another GPU",
-            "Only after a worker crashes or its connection is lost, not after an error it reports. Only normal Collector runs with at least two workers.",
+            "Only after a worker crashes or its connection is lost, not after an error it reports. For Collector runs, with or without load balance, and image lists, if another GPU of the run is free to take over.",
             extension.config?.settings?.retry_failed_work !== false,
             (event) => extension._updateSetting("retry_failed_work", event.target.checked)
         )

@@ -15,9 +15,11 @@ import json
 import os
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -37,8 +39,8 @@ _NOT_COPIED = {".git", "node_modules", "tests", "__pycache__", ".pytest_cache", 
 # Test-only nodes. The image is flat gray holding seed % 256, so a test can read
 # back which seed made it; sleep_seconds keeps a run busy and honours interrupts,
 # and ends early once a file named by "gate" is in the input folder (open_gate);
-# until then "<gate>.waiting" says that it is there (at_gate). "after" only gives
-# the node something to wait for.
+# until then "<gate>.waiting" says that it is there (at_gate). "{seed}" in a gate
+# stands for the seed. "after" only gives the node something to wait for.
 # DistTestUpscaleInputs lets the real Ultimate SD Upscale Distributed run without
 # models: only its sampling of a tile is replaced, by the unchanged tile.
 _TEST_NODES = '''
@@ -81,7 +83,7 @@ class DistTestImage:
 
     def make(self, seed, sleep_seconds, gate="", after=None):
         end = time.monotonic() + sleep_seconds
-        gate = gate and os.path.join(folder_paths.get_input_directory(), gate)
+        gate = gate and os.path.join(folder_paths.get_input_directory(), gate.replace("{seed}", str(seed)))
         if gate and not os.path.exists(gate):
             open(gate + ".waiting", "w").close()
         while time.monotonic() < end and not (gate and os.path.exists(gate)):
@@ -134,6 +136,18 @@ def local_prompt(seed, sleep_seconds=0.0, gate=""):
     }
 
 
+def image_list_prompt(count, sleep_seconds=0.0, gate=""):
+    """An image list whose items are DistTestImages with the seeds 0, 1, ... -> SaveImage."""
+    return {
+        "1": {"class_type": "EmptyImage", "inputs": {"width": 16, "height": 16, "batch_size": count, "color": 0}},
+        "2": {"class_type": "DistributedImageListStart", "inputs": {"images": ["1", 0]}},
+        "3": {"class_type": "DistTestImage", "inputs": {"seed": ["2", 2], "sleep_seconds": sleep_seconds,
+                                                         "gate": gate, "after": ["2", 0]}},
+        "5": {"class_type": "DistributedImageListEnd", "inputs": {"images": ["3", 0], "context": ["2", 3]}},
+        SAVE_NODE: {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "dist_test"}},
+    }
+
+
 def upscale_prompt(seed):
     """DistTestImage -> UltimateSDUpscaleDistributed (real, except for the sampling) -> SaveImage."""
     prompt = local_prompt(seed)
@@ -145,6 +159,69 @@ def upscale_prompt(seed):
         "tiled_decode": False}}
     prompt[SAVE_NODE]["inputs"]["images"] = ["3", 0]
     return prompt
+
+
+class SpoiledAnswers:
+    """A proxy on ``port`` in front of a server. The answer to the next POST /prompt can be spoiled, once.
+
+    The server itself does get that prompt and accepts it. ``spoil`` is an HTTP
+    status to answer instead, or a function to call before the connection is
+    closed without an answer.
+    """
+
+    def __init__(self, server):
+        self.spoil = None
+        self._target = ("127.0.0.1", server.port)
+        self._tcp = socketserver.ThreadingTCPServer(("127.0.0.1", 0), self._serve)
+        self._tcp.daemon_threads = True  # close() does not wait for open connections
+        self.port = self._tcp.server_address[1]
+        threading.Thread(target=self._tcp.serve_forever, daemon=True).start()
+
+    def _serve(self, client, *_):
+        try:
+            server = socket.create_connection(self._target, timeout=10)
+        except OSError:
+            return  # the server is gone: no answer either
+        server.settimeout(None)
+        spoil = None
+
+        def answers():
+            while data := server.recv(65536):
+                if spoil is None:
+                    client.sendall(data)
+                    continue
+                assert data.startswith(b"HTTP/1.1 200"), data
+                if callable(spoil):
+                    spoil()
+                else:
+                    client.sendall(f"HTTP/1.1 {spoil} Spoiled\r\nContent-Length: 0\r\n\r\n".encode())
+                return
+
+        def end_after(copy):
+            try:
+                with contextlib.suppress(OSError):
+                    copy()
+            finally:
+                for side in (client, server):
+                    with contextlib.suppress(OSError):
+                        side.shutdown(socket.SHUT_RDWR)
+
+        def requests():
+            nonlocal spoil
+            while data := client.recv(65536):
+                if data.startswith(b"POST /prompt ") and self.spoil is not None:
+                    spoil, self.spoil = self.spoil, None
+                server.sendall(data)
+
+        back = threading.Thread(target=end_after, args=(answers,), daemon=True)
+        back.start()
+        end_after(requests)
+        back.join()
+        server.close()
+
+    def close(self):
+        self._tcp.shutdown()
+        self._tcp.server_close()
 
 
 def _free_ports(count):
