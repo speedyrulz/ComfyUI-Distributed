@@ -4,6 +4,7 @@ import json
 import asyncio
 import time
 import base64
+from collections.abc import Mapping
 
 import aiohttp
 import server as _server
@@ -102,30 +103,45 @@ MIN_MEASURED_SECONDS = 1.0
 
 
 def _record_master_speed(job_id, images, reached_at):
-    """The master's own images-per-second: from dispatch until its images reached the Collector."""
+    """The master's own images-per-second, up to its images reaching the Collector.
+
+    Returns True when they came too soon to have been rendered (cached).
+    """
     try:
         from ..api.orchestration.worker_runs import get_tracker
         from ..utils import worker_speed
     except ImportError:
-        return
+        return False
     started = get_tracker().started_at(job_id)
-    if started is not None and reached_at - started >= MIN_MEASURED_SECONDS:
-        worker_speed.record(worker_speed.MASTER, images, reached_at - started)
-
-
-def _record_worker_speeds(started, done_at, worker_images):
-    """Feed each regular worker's images-per-second into the speed model used by Distributed Batch Size."""
     if started is None:
-        return
+        return False
+    seconds = worker_speed.busy_seconds(worker_speed.MASTER, started, reached_at)
+    if seconds < MIN_MEASURED_SECONDS:
+        return True
+    worker_speed.record(worker_speed.MASTER, images, seconds)
+    return False
+
+
+def _record_worker_speeds(started, done_at, worker_images, cached=False):
+    """Feed each regular worker's images-per-second into the speed model used by Distributed Batch Size.
+
+    Called when the collection is over, so everyone, the master included, is
+    also noted as free for the next run. A ``cached`` run is not measured.
+    """
     try:
         from ..utils import worker_speed
     except ImportError:
         return
     for worker_id, finished in done_at.items():
-        if worker_id.startswith("serverless:") or finished - started < MIN_MEASURED_SECONDS:
+        if worker_id.startswith("serverless:"):
+            continue
+        seconds = 0.0 if cached or started is None else worker_speed.busy_seconds(worker_id, started, finished)
+        worker_speed.mark_free(worker_id, finished)
+        if seconds < MIN_MEASURED_SECONDS:
             continue
         images = sum(int(tensor.shape[0]) for tensor in (worker_images.get(worker_id) or {}).values())
-        worker_speed.record(worker_id, images, finished - started)
+        worker_speed.record(worker_id, images, seconds)
+    worker_speed.mark_free(worker_speed.MASTER, time.monotonic())
 
 
 async def _cancel_worker_runs(job_id):
@@ -287,6 +303,34 @@ class DistributedCollectorNode:
             return normalized[0]
         return ensure_contiguous(torch.cat(normalized, dim=0))
 
+    @staticmethod
+    def _combine_uniform_frames(tensors, frame_keys, worker_images):
+        """Join BHWC batches of one size and dtype without holding every frame twice.
+
+        Each worker frame is released as soon as it is copied: ``worker_images``
+        then holds a view of the result instead. ``frame_keys`` names the worker
+        frames, which are the last ones in ``tensors``. Returns None, with nothing
+        changed, for batches that _combine_image_tensors has to convert or reject.
+        """
+        frame_shape, dtype = tensors[0].shape[1:], tensors[0].dtype
+        if (len(tensors) < 2 or len(frame_shape) != 3 or frame_shape[-1] not in (1, 3, 4) or min(frame_shape) <= 0
+                or any(tensor.shape[1:] != frame_shape or tensor.dtype != dtype for tensor in tensors)):
+            return None
+        total = sum(tensor.shape[0] for tensor in tensors)
+        if total == 0:
+            return None
+        combined = torch.empty((total, *frame_shape), dtype=dtype)
+        keys = [None] * (len(tensors) - len(frame_keys)) + frame_keys
+        end = 0
+        for index, key in enumerate(keys):
+            start, end = end, end + tensors[index].shape[0]
+            combined[start:end] = tensors[index]
+            tensors[index] = None
+            if key is not None:
+                worker_id, frame = key
+                worker_images[worker_id][frame] = combined[start:end]
+        return combined
+
     def _normalize_images_input(self, images):
         """Collapse ComfyUI list IMAGE inputs into a normal batched IMAGE tensor."""
         if isinstance(images, (list, tuple)):
@@ -314,7 +358,7 @@ class DistributedCollectorNode:
 
         pieces = []
         for index, item in enumerate(audio_items):
-            if not isinstance(item, dict):
+            if not isinstance(item, Mapping):
                 raise TypeError("Collector expected AUDIO list items to be dictionaries")
             waveform = item.get("waveform")
             if waveform is None or waveform.numel() == 0:
@@ -841,9 +885,13 @@ class DistributedCollectorNode:
         delegate_mode: bool,
         fallback_images,
     ):
-        """Assemble final tensor, or return None when the job contains only audio."""
+        """Assemble final tensor, or return None when the job contains only audio.
+
+        ``worker_images`` may end up holding views of that tensor.
+        """
         ordered_tensors = []
         sources = []
+        frame_keys = []
         if not delegate_mode and images_on_cpu is not None:
             for i in range(master_batch_size):
                 ordered_tensors.append(images_on_cpu[i:i+1])
@@ -851,17 +899,16 @@ class DistributedCollectorNode:
 
         for worker_id_str, idx, tensor in self._ordered_worker_frames(worker_images, worker_order):
             ordered_tensors.append(tensor)
+            frame_keys.append((worker_id_str, idx))
             sources.append(f"worker {worker_id_str!r} image {idx}")
 
-        cpu_tensors = []
-        for t in ordered_tensors:
-            if t.is_cuda:
-                t = t.cpu()
-            t = ensure_contiguous(t)
-            cpu_tensors.append(t)
+        for index, t in enumerate(ordered_tensors):
+            ordered_tensors[index] = ensure_contiguous(t.cpu() if t.is_cuda else t)
+        tensor = t = None  # the loop variables would keep the last frame alive below
 
-        if cpu_tensors:
-            return self._combine_image_tensors(cpu_tensors, sources)
+        if ordered_tensors:
+            combined = self._combine_uniform_frames(ordered_tensors, frame_keys, worker_images)
+            return combined if combined is not None else self._combine_image_tensors(ordered_tensors, sources)
         if fallback_images is not None:
             return self._combine_image_tensors([fallback_images], ["master fallback"])
         return None
@@ -1015,7 +1062,8 @@ class DistributedCollectorNode:
     async def _collect_on_master(self, images, audio, multi_job_id, enabled_worker_ids, delegate_only,
                                  transfer_format):
         """Master mode: collect images and audio from the expected workers."""
-        delegate_mode = delegate_only or is_master_delegate_only()
+        # Fixed when the run was dispatched; the setting may have changed since.
+        delegate_mode = bool(delegate_only)
         enabled_workers_raw = json.loads(enabled_worker_ids)
         enabled_workers = []
         seen_enabled = set()
@@ -1073,8 +1121,9 @@ class DistributedCollectorNode:
             debug_log(f"Master - Job {multi_job_id}: Master has {master_batch_size} images, collecting from {num_workers} workers...")
 
 
-        if master_batch_size:
-            _record_master_speed(multi_job_id, master_batch_size, reached_at)
+        # When the master's images came from ComfyUI's cache, the workers most likely
+        # re-sent cached ones too: their time would be the transfer, not the GPU.
+        cached = bool(master_batch_size) and _record_master_speed(multi_job_id, master_batch_size, reached_at)
 
         # Initialize storage for collected images and audio
         worker_images = {}  # Dict to store images by worker_id and index
@@ -1266,7 +1315,7 @@ class DistributedCollectorNode:
             async with prompt_server.distributed_jobs_lock:
                 prompt_server.distributed_pending_jobs.pop(multi_job_id, None)
 
-            _record_worker_speeds(_forget_worker_runs(multi_job_id), done_at, worker_images)
+            _record_worker_speeds(_forget_worker_runs(multi_job_id), done_at, worker_images, cached)
 
             combined_audio = self._combine_audio(master_audio, worker_audio, self.EMPTY_AUDIO, enabled_workers)
             serverless_results = set(worker_images) & serverless_workers

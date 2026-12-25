@@ -14,7 +14,9 @@ import json
 from pathlib import Path
 import sys
 import types
+from collections.abc import Mapping
 from unittest.mock import AsyncMock
+import weakref
 
 import pytest
 import torch
@@ -879,6 +881,124 @@ def test_cached_worker_results_do_not_change_its_measured_speed(transport, monke
     rate = worker_speed.rate(WORKER_ID)
     worker_speed.clear()
     assert rate is None
+
+
+def collect_runs(transport, monkeypatch, runs):
+    """Collect runs that were all dispatched at 0 s, on a clock that only the runs move.
+
+    Each run is ``(master images ready at, worker result received at)``; both send four images.
+    """
+    import importlib
+    tracker = importlib.import_module(f"{PKG}.api.orchestration.worker_runs").get_tracker()
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(transport.collector, "time",
+                        types.SimpleNamespace(monotonic=lambda: clock.now, time=time.time))
+
+    async def scenario():
+        transport.server.distributed_jobs_lock = asyncio.Lock()
+        for number in range(len(runs)):
+            tracker.register([f"run-{number}"], [({"id": WORKER_ID}, "p")])
+            tracker._started[f"run-{number}"] = 0.0
+        for number, (ready_at, received_at) in enumerate(runs):
+            queue = transport.server.distributed_pending_jobs[f"run-{number}"] = asyncio.Queue()
+            queue.put_nowait({"worker_id": WORKER_ID, "tensor": torch.zeros(4, 4, 4, 3), "image_index": 0,
+                              "is_last": True, "received_at": received_at})
+            monkeypatch.setattr(transport.collector, "ProgressBar", lambda _total: types.SimpleNamespace(
+                update=lambda _n: setattr(clock, "now", received_at)))  # the Collector waited until then
+            clock.now = ready_at
+            await transport.collector.DistributedCollectorNode()._collect_on_master(
+                torch.zeros(4, 4, 4, 3), None, f"run-{number}", json.dumps([WORKER_ID]), False, "legacy_png")
+
+    asyncio.run(scenario())
+
+
+def test_queued_runs_do_not_make_a_fast_master_look_slow(transport, monkeypatch):
+    import importlib
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+    # The master needs 2 s per run and the worker 8 s; the master starts each run when the last was collected.
+    collect_runs(transport, monkeypatch, [(2, 8), (10, 16), (18, 24)])
+    rates = worker_speed.snapshot()
+    worker_speed.clear()
+    assert rates == pytest.approx({"master": 2.0, WORKER_ID: 0.5})
+
+
+def test_resending_a_cached_batch_is_not_measured_as_gpu_speed(transport, monkeypatch):
+    import importlib
+    worker_speed = importlib.import_module(f"{PKG}.utils.worker_speed")
+    worker_speed.clear()
+    worker_speed.record(WORKER_ID, 1, 2)
+    # Nothing to render: the master is ready at once and the worker's upload alone takes 1.5 s.
+    collect_runs(transport, monkeypatch, [(0.1, 1.5)])
+    assert worker_speed.snapshot() == {WORKER_ID: 0.5}
+    # The run queued behind it is real, and is timed from the end of that upload.
+    worker_speed.clear()
+    collect_runs(transport, monkeypatch, [(0.1, 2), (4, 10)])
+    rates = worker_speed.snapshot()
+    worker_speed.clear()
+    assert rates == pytest.approx({"master": 2.0, WORKER_ID: 0.5})
+
+
+def test_the_dispatch_decides_whether_the_master_takes_part(transport, monkeypatch):
+    # The setting was switched to delegate-only after this run was sent out.
+    monkeypatch.setattr(transport.collector, "is_master_delegate_only", lambda: True)
+
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.zeros(2, 4, 4, 3))
+            return await ctx.node.execute(torch.ones(2, 4, 4, 3), None, multi_job_id=JOB_ID,
+                                          enabled_worker_ids=json.dumps([WORKER_ID]), delegate_only=False)
+
+    images, _audio = asyncio.run(scenario())
+    assert images[:, 0, 0, 0].tolist() == [1, 1, 0, 0]
+
+
+class LazyAudio(Mapping):
+    """Audio that is only loaded on first use: a mapping, but not a dict."""
+
+    def __init__(self, value):
+        self.load = lambda: {"waveform": torch.full((1, 2, 100), value), "sample_rate": 44100}
+
+    def __getitem__(self, key):
+        return self.load()[key]
+
+    def __iter__(self):
+        return iter(self.load())
+
+    def __len__(self):
+        return len(self.load())
+
+
+def test_a_worker_sends_audio_that_is_a_mapping_but_not_a_dict(transport, monkeypatch):
+    async def scenario():
+        async with endpoint(transport, monkeypatch) as ctx:
+            await send(ctx, torch.zeros(1, 4, 4, 3), audio=LazyAudio(0.5))
+            return queued_items(ctx.queue)[-1]["audio"]
+
+    audio = asyncio.run(scenario())
+    assert audio["sample_rate"] == 44100
+    assert torch.equal(audio["waveform"], torch.full((1, 2, 100), 0.5))
+
+    joined = transport.collector.DistributedCollectorNode()._normalize_audio_input([LazyAudio(0.25), LazyAudio(0.5)])
+    assert joined["waveform"][0, 0, ::50].tolist() == [0.25, 0.25, 0.5, 0.5]
+
+
+def test_worker_frames_are_released_once_they_are_in_the_combined_batch(transport):
+    master = torch.rand(2, 6, 5, 3)
+    # One worker sends single frames, the other one batch; "a" comes first in the config order.
+    worker_images = {"b": {0: torch.rand(3, 6, 5, 3)}, "a": {1: torch.rand(1, 6, 5, 3), 0: torch.rand(1, 6, 5, 3)}}
+    expected = torch.cat([master, worker_images["a"][0], worker_images["a"][1], worker_images["b"][0]])
+    originals = [weakref.ref(frame) for images in worker_images.values() for frame in images.values()]
+
+    node = transport.collector.DistributedCollectorNode()
+    combined = node._reorder_and_combine_tensors(worker_images, ["a", "b"], 2, master, False, master)
+
+    assert torch.equal(combined, expected)
+    assert [frame() for frame in originals] == [None] * 3
+    for frame, start in ((worker_images["a"][0], 2), (worker_images["a"][1], 3), (worker_images["b"][0], 4)):
+        assert frame.data_ptr() == combined[start].data_ptr()
+    previews = node._split_participant_images(worker_images, ["a", "b"], master, combined, 2)
+    assert {name: len(images) for name, images in previews.items()} == {"master": 2, "worker_1": 2, "worker_2": 3}
 
 
 def test_audio_left_on_the_gpu_is_combined_with_worker_audio(transport):

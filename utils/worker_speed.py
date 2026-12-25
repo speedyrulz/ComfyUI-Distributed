@@ -6,10 +6,11 @@ Size node, the total is split between participants in proportion to how fast
 each has recently been, so they finish together.
 
 Speed is measured from real runs: images a worker returned divided by the
-seconds from dispatch to its result reaching the master, smoothed with an
-exponential moving average. It lives in memory only; after a restart the
-first run splits evenly. The master is measured the same way, up to its images
-reaching the Collector; anyone not measured yet counts as average.
+seconds from dispatch (or from the end of its previous run, when that is
+later) to its result reaching the master, smoothed with an exponential
+moving average. It lives in memory only; after a restart the first run splits
+evenly. The master is measured the same way, up to its images reaching the
+Collector; anyone not measured yet counts as average.
 """
 import math
 import threading
@@ -18,6 +19,7 @@ EMA_ALPHA = 0.4
 MASTER = "master"
 _lock = threading.Lock()
 _rates = {}  # worker id -> smoothed images per second
+_free_since = {}  # worker id -> when its previous run ended (monotonic)
 
 
 def record(worker_id, images, seconds):
@@ -34,6 +36,22 @@ def record(worker_id, images, seconds):
         _rates[str(worker_id)] = rate if previous is None else EMA_ALPHA * rate + (1 - EMA_ALPHA) * previous
 
 
+def busy_seconds(worker_id, dispatched_at, done_at):
+    """Seconds this run took ``worker_id``.
+
+    Queued runs are dispatched together but rendered in turn, so the time spent
+    on the runs before this one is left out.
+    """
+    with _lock:
+        return done_at - max(dispatched_at, _free_since.get(str(worker_id), dispatched_at))
+
+
+def mark_free(worker_id, at):
+    """Note that ``worker_id`` ended a run at ``at`` and can start its next one."""
+    with _lock:
+        _free_since[str(worker_id)] = max(at, _free_since.get(str(worker_id), at))
+
+
 def rate(worker_id):
     with _lock:
         return _rates.get(str(worker_id))
@@ -47,6 +65,7 @@ def snapshot():
 def clear():
     with _lock:
         _rates.clear()
+        _free_since.clear()
 
 
 def weights(participants):

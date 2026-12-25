@@ -27,6 +27,21 @@ def sync_wrapper(async_func):
         )
     return sync_func
 
+def _list_item_job_id(multi_job_id):
+    """Give each item of a list input its own job id.
+
+    ComfyUI runs the node once per item with the same hidden inputs, so without
+    this a worker still on one item could deliver its tiles into the next one.
+    The first item keeps the plain id.
+    """
+    try:
+        from comfy_execution.utils import get_executing_context
+    except ImportError:
+        return multi_job_id
+    context = get_executing_context()
+    index = context.list_index if context is not None else None
+    return f"{multi_job_id}_item{index}" if index else multi_job_id
+
 def _parse_enabled_worker_ids(enabled_worker_ids):
     """Parse enabled worker IDs from either JSON or list input."""
     if isinstance(enabled_worker_ids, list):
@@ -140,6 +155,7 @@ class UltimateSDUpscaleDistributed(
             return self.process_single_gpu(upscaled_image, model, positive, negative, vae,
                                           seed, steps, cfg, sampler_name, scheduler, denoise,
                                           tile_width, tile_height, padding, mask_blur, force_uniform_tiles, tiled_decode)
+        multi_job_id = _list_item_job_id(multi_job_id)
         
         if is_worker:
             # Worker mode: process tiles synchronously

@@ -1,6 +1,7 @@
 import base64
 import binascii
 import os
+from collections.abc import Mapping
 
 import numpy as np
 import torch
@@ -14,8 +15,8 @@ MAX_AUDIO_PAYLOAD_BYTES = int(
 
 
 def encode_audio_payload(audio_payload):
-    """Serialize an AUDIO dict into JSON-safe canonical envelope payload."""
-    if not isinstance(audio_payload, dict):
+    """Serialize an AUDIO mapping into JSON-safe canonical envelope payload."""
+    if not isinstance(audio_payload, Mapping):  # a loader may return a lazy mapping, not a dict
         return None
 
     waveform = audio_payload.get("waveform")

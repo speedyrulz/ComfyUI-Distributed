@@ -24,6 +24,10 @@ from ..job_models import TileJobState
 
 # With fewer queued tiles than this per GPU, a worker sends each tile as soon as it is rendered.
 TAIL_TILES_PER_PARTICIPANT = 4
+# A worker gives up on a master that leaves this many status checks in a row unanswered.
+MAX_UNANSWERED_POLLS = 20
+# Extra time one flush gets per tile image: a video batch can be hundreds of MB.
+SEND_SECONDS_PER_TILE = 5.0
 
 
 def _canvases_to_tensor(images):
@@ -90,8 +94,14 @@ class StaticModeMixin:
     """
 
     def _poll_job_ready(self, multi_job_id, master_url, worker_id=None, max_attempts=JOB_POLL_MAX_ATTEMPTS):
-        """Poll master for job readiness to avoid worker/master initialization race."""
+        """Poll master for job readiness to avoid worker/master initialization race.
+
+        A master that answers "not ready" is still busy with earlier work and is
+        waited for; one that stops answering is given up on much sooner.
+        """
+        unanswered = 0
         for attempt in range(max_attempts):
+            comfy.model_management.throw_exception_if_processing_interrupted()
             try:
                 ready = run_async_in_server_loop(
                     self._check_job_status(multi_job_id, master_url),
@@ -102,13 +112,16 @@ class StaticModeMixin:
                 # A slow reply (cold tunnel, busy master) is "not ready yet", not a failure.
                 # (Before Python 3.11 the three timeout classes are distinct.)
                 debug_log(f"Job {multi_job_id} status check timed out (attempt {attempt + 1}/{max_attempts})")
-                ready = False
+                ready = None
             if ready:
                 if worker_id:
                     debug_log(f"Worker[{worker_id[:8]}] job {multi_job_id} ready after {attempt} attempts")
                 else:
                     debug_log(f"Job {multi_job_id} ready after {attempt} attempts")
                 return True
+            unanswered = unanswered + 1 if ready is None else 0
+            if unanswered >= MAX_UNANSWERED_POLLS:
+                break
             time.sleep(JOB_POLL_INTERVAL)
         return False
 
@@ -183,7 +196,7 @@ class StaticModeMixin:
                 worker_id,
                 is_final_flush=is_final_flush,
             ),
-            timeout=TILE_SEND_TIMEOUT
+            timeout=TILE_SEND_TIMEOUT + SEND_SECONDS_PER_TILE * len(processed_tiles),
         )
         return []
 
@@ -289,7 +302,9 @@ class StaticModeMixin:
 
         max_poll_attempts = JOB_POLL_MAX_ATTEMPTS
         if not self._poll_job_ready(multi_job_id, master_url, worker_id=worker_id, max_attempts=max_poll_attempts):
-            log(f"Job {multi_job_id} not ready after {max_poll_attempts} attempts, aborting")
+            log(f"USDU Dist Worker[{worker_id[:8]}]: the master did not open job {multi_job_id} within "
+                f"{max_poll_attempts} checks, or stopped answering, so this worker renders no tiles for it. "
+                "Check that the master is running and reachable from this worker.")
             return (upscaled_image,)
 
         # Main processing loop - pull tile ids from queue

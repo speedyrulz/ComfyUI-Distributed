@@ -167,7 +167,9 @@ class WorkerCommsMixin:
                         return await response.json()
                     if response.status == 404:
                         text = await response.text()
-                        debug_log(f"Job not found (404), will retry: {text}")
+                        if "job not found" in text.lower():
+                            raise MasterJobGone()  # it was ready before, so it is over now
+                        debug_log(f"Request work item got a 404, will retry: {text}")
                         await asyncio.sleep(1.0)
                     else:
                         text = await response.text()
@@ -175,6 +177,8 @@ class WorkerCommsMixin:
                             f"Request work item failed ({response.status}) for worker {worker_id}: {text}"
                         )
 
+            except MasterJobGone:
+                raise
             except Exception as exc:
                 if attempt < max_retries - 1:
                     debug_log(f"Retry {attempt + 1}/{max_retries} after error: {exc}")
@@ -243,18 +247,22 @@ class WorkerCommsMixin:
             debug_log(f"Worker {worker_id} sent completion signal")
 
     async def _check_job_status(self, multi_job_id, master_url):
-        """Check if job is ready on the master."""
+        """Check if job is ready on the master. None means the master gave no usable answer."""
         try:
             session = await get_client_session()
-            url = f"{master_url}/distributed/job_status?multi_job_id={multi_job_id}"
-            async with session.get(url) as response:
+            url = f"{master_url}/distributed/job_status"
+            async with session.get(url, params={'multi_job_id': multi_job_id}) as response:
                 if response.status == 200:
                     data = await response.json()
-                    return data.get('ready', False)
-                return False
+                    if data.get('finished'):
+                        raise MasterJobGone()
+                    return bool(data.get('ready', False))
+                return None
+        except MasterJobGone:
+            raise
         except Exception as e:
             debug_log(f"Job status check failed: {e}")
-            return False
+            return None
 
     async def _async_yield(self):
         """Simple async yield to allow event loop processing."""

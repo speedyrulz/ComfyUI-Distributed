@@ -124,6 +124,10 @@ async def submit_tiles_endpoint(request):
                     return web.json_response({"status": "success"})
             return await handle_api_error(request, "Job not found", 404)
 
+        # Do not decode a whole chunk of tiles for a job that is not there.
+        if multi_job_id not in prompt_server.distributed_pending_tile_jobs:
+            return await handle_api_error(request, "Job not found", 404)
+
         try:
             # PNG decode of a whole chunk of tiles must not block the server loop.
             tiles = await asyncio.get_running_loop().run_in_executor(None, _parse_tiles_from_form, data)
@@ -181,6 +185,8 @@ async def submit_image_endpoint(request):
 
         # Handle image submission
         if 'full_image' in data and 'image_idx' in data:
+            if multi_job_id not in prompt_server.distributed_pending_tile_jobs:
+                return await handle_api_error(request, "Job not found", 404)
             try:
                 image_idx = _int_field(data.get('image_idx'), "image_idx")
                 # Full upscaled frames are large; decode them off the server loop.
@@ -298,7 +304,7 @@ async def request_image_endpoint(request):
 
 @server.PromptServer.instance.routes.get("/distributed/job_status")
 async def job_status_endpoint(request):
-    """Endpoint to check if a job is ready."""
+    """Endpoint to check if a job is ready, or already closed."""
     multi_job_id = request.query.get('multi_job_id')
     if not multi_job_id:
         return web.json_response({"ready": False})
@@ -306,4 +312,5 @@ async def job_status_endpoint(request):
     async with prompt_server.distributed_tile_jobs_lock:
         job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
         ready = bool(isinstance(job_data, BaseJobState) and job_data.queue is not None)
-        return web.json_response({"ready": ready})
+        finished = multi_job_id in prompt_server.distributed_finished_tile_jobs
+        return web.json_response({"ready": ready, "finished": finished})
