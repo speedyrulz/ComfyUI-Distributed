@@ -113,6 +113,8 @@ def _resolve_enabled_workers(config, requested_ids=None):
                 "host": worker.get("host"),
                 "port": port,
                 "type": worker.get("type", "local"),
+                # build_worker_url checks it for the worker's own --listen.
+                **({"extra_args": worker["extra_args"]} if worker.get("extra_args") else {}),
             }
         )
     return workers
@@ -613,6 +615,8 @@ async def orchestrate_distributed_execution(
     # collect-only prompt once the worker delivers, not now, so the master
     # executor stays free for the next full workflow.
     hold_delegate_for_worker = None
+    # The worker whose result a participating master would only collect.
+    delegate_worker = None
     # Load balance picked the master alone: no worker will ever deliver, so
     # no result queues are needed for this run.
     master_runs_alone = False
@@ -703,6 +707,8 @@ async def orchestrate_distributed_execution(
         if wait_for_free_participant:
             deferred_candidates = list(active_workers)
             active_workers = []
+            if not delegate_master and deferred_candidates:
+                delegate_worker = deferred_candidates[0]
             trace_debug(
                 execution_trace_id,
                 "Load-balance: all participants busy; run waits in the master queue for the next free one "
@@ -719,8 +725,10 @@ async def orchestrate_distributed_execution(
             )
         elif selected_worker is not None:
             active_workers = [selected_worker]
-            if can_wait and not delegate_master:
-                hold_delegate_for_worker = selected_worker
+            if not delegate_master:
+                delegate_worker = selected_worker
+                if can_wait:
+                    hold_delegate_for_worker = selected_worker
             # Worker selected as least busy; keep master orchestrator-only for this run.
             delegate_master = True
             trace_debug(
@@ -756,23 +764,17 @@ async def orchestrate_distributed_execution(
             queue_result.get("node_errors", {}),
         )
 
-    master_prompt = _build_master_prompt(
-        prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode
-    )
-
     # A participating master collects a worker's result with the collect-only
     # (delegate) form of the prompt, queued after the worker took the run. If
-    # that form cannot pass validation (it drops the nodes upstream of the
-    # Collector, and with them links such as a loaded upscale model), the
-    # result could never be collected: run the whole prompt on the master.
-    delegate_worker = hold_delegate_for_worker
-    if delegate_worker is None and wait_for_free_participant and not delegate_master and deferred_candidates:
-        delegate_worker = deferred_candidates[0]
+    # that form cannot be built (it would sample on the master) or cannot pass
+    # validation (it drops the nodes upstream of the Collector, and with them
+    # links such as a loaded upscale model), the result could never be
+    # collected: run the whole prompt on the master.
     if delegate_worker is not None:
-        delegate_prompt = master_prompt if hold_delegate_for_worker is not None else _build_master_prompt(
-            prompt_index, [delegate_worker["id"]], job_id_map, master_url, True, workflow_meta
-        )
         try:
+            delegate_prompt = _build_master_prompt(
+                prompt_index, [delegate_worker["id"]], job_id_map, master_url, True, workflow_meta
+            )
             await prepare_prompt_payload(
                 delegate_prompt,
                 partial_execution_targets=target_kwargs.get("partial_execution_targets"),
@@ -782,7 +784,7 @@ async def orchestrate_distributed_execution(
                 raise
             log(
                 "[Distributed] Load balance: this workflow cannot be collected from a worker (its collect-only "
-                f"master prompt fails validation: {exc}); running it on the master instead."
+                f"master prompt is refused: {exc}); running it on the master instead."
             )
             hold_delegate_for_worker = None
             wait_for_free_participant = False
@@ -791,9 +793,10 @@ async def orchestrate_distributed_execution(
             delegate_master = False
             master_runs_alone = True
             enabled_ids = []
-            master_prompt = _build_master_prompt(
-                prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode
-            )
+
+    master_prompt = _build_master_prompt(
+        prompt_index, enabled_ids, job_id_map, master_url, delegate_master, workflow_meta, image_list_mode
+    )
 
     # Validate the master prompt before any worker is prepared or dispatched: a
     # master-side error (missing model, bad input) must fail the run here, not
@@ -816,6 +819,15 @@ async def orchestrate_distributed_execution(
             "Active distributed workers: "
             + ", ".join(f"{worker['name']} ({worker['id']})" for worker in active_workers),
         )
+        chained_upscales = [
+            node_id for node_id in prompt_index.nodes_for_class("UltimateSDUpscaleDistributed")
+            if prompt_index.has_upstream(node_id, "UltimateSDUpscaleDistributed")
+        ]
+        if chained_upscales:
+            log(
+                f"[Distributed] Ultimate SD Upscale node(s) {', '.join(chained_upscales)} will run on the master "
+                "only, because they follow another distributed upscale whose result workers do not have."
+            )
     worker_payloads = []
     if active_workers and not image_list_mode:
         worker_prep_semaphore = asyncio.Semaphore(worker_prep_concurrency)

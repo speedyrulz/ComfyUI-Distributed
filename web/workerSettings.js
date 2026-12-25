@@ -576,7 +576,9 @@ async function addWorker(extension) {
         // Refresh UI and expand the new worker
         extension.state.setWorkerExpanded(newId, true);
         if (extension.panelElement) {
-            renderSidebarContent(extension, extension.panelElement);
+            // Not awaited: a drawing error must not undo the saved worker.
+            void renderSidebarContent(extension, extension.panelElement)
+                .then(() => document.getElementById(`name-${newId}`)?.focus?.());
         }
     } catch (error) {
         // It was not saved, so it must not stay in the list or receive work.

@@ -11,6 +11,8 @@
 
 > **A powerful extension for ComfyUI that enables distributed and parallel processing across multiple GPUs and machines. Generate more images and videos and accelerate your upscaling workflows by leveraging all available GPU resources in your network and cloud.**
 
+This is a fork of [robertvoy/ComfyUI-Distributed](https://github.com/robertvoy/ComfyUI-Distributed). ComfyUI Manager and the Comfy Registry install the upstream version, not this fork.
+
 ![Clipboard Image (7)](https://github.com/user-attachments/assets/66aaadef-f195-48a1-a368-17dd0dae477d)
 
 ---
@@ -58,7 +60,7 @@ ComfyUI Distributed supports four types of workers:
 
 - A recent ComfyUI with the V3 node API (`comfy_api.v0_0_2`). Older versions cannot load these nodes. Tested on ComfyUI v0.49.3 and on master `3c78661` (December 2026).
 - Multiple NVIDIA GPUs
-> No additional GPUs? Use [Cloud Workers](https://github.com/robertvoy/ComfyUI-Distributed/blob/main/docs/worker-setup-guides.md#cloud-workers)
+> No additional GPUs? Use [Cloud Workers](/docs/worker-setup-guides.md#cloud-workers)
 - That's it
 
 ---
@@ -67,7 +69,7 @@ ComfyUI Distributed supports four types of workers:
 
 1. **Clone this repository** into your ComfyUI custom nodes directory:
    ```bash
-   git clone https://github.com/robertvoy/ComfyUI-Distributed.git
+   git clone https://github.com/speedyrulz/ComfyUI-Distributed.git
    ```
    
 2. **Restart ComfyUI**
@@ -95,6 +97,8 @@ Generate multiple images in the time it takes to generate one. Each worker uses 
 
 > [Download workflow](/workflows/distributed-txt2img.json)
 
+Needs: no other custom node packs.
+
 1. Open your ComfyUI workflow
 2. Add **Distributed Seed** → connect to sampler's seed
 3. Add **Distributed Collector** → after VAE Decode
@@ -108,6 +112,10 @@ Generate multiple videos in the time it takes to generate one. Each worker uses 
 ![Clipboard Image (5)](https://github.com/user-attachments/assets/5382b845-833b-43b7-b238-a91c5579581a)
 
 > [Download workflow](/workflows/distributed-wan.json)
+
+Needs: ComfyUI-GGUF, ComfyUI-KJNodes, ComfyUI-VideoHelperSuite and ComfyUI_essentials.
+
+There is also a [WAN 2.2 14B text-to-video workflow](/workflows/distributed-wan-2.2_14b_t2v.json), which needs ComfyUI-GGUF.
 
 1. Open your WAN ComfyUI workflow
 2. Add **Distributed Seed** → connect to sampler's seed
@@ -125,11 +133,15 @@ Accelerate Ultimate SD Upscaler by distributing tiles across multiple workers, w
 
 > [Download workflow](/workflows/distributed-upscale.json)
 
+Needs: ComfyUI_essentials.
+
 1. Load your image
 2. Upscale with ESRGAN or similar
 3. Connect to **Ultimate SD Upscale Distributed**
 4. Configure tile settings
 5. Enable workers for faster processing
+
+If one **Ultimate SD Upscale Distributed** node feeds another, only the first is distributed. The later ones run on the master. This applies to video too.
 
 ### Distributed Video Upscaling
 Accelerate Ultimate SD Upscaler by distributing video tiles across multiple workers, with speed scaling as you add more GPUs.
@@ -138,14 +150,20 @@ Accelerate Ultimate SD Upscaler by distributing video tiles across multiple work
 
 > [Download workflow](/workflows/distributed-upscale-video.json)
 
+Needs:
+- ComfyUI-VideoHelperSuite
+- ComfyUI_essentials
+- RES4LYF, required by the saved sampler (`res_2s`) and scheduler (`bong_tangent`)
+- ComfyUI-Easy-Use, used only by a node that is bypassed in the saved workflow
+
 1. Load your video
 2. Optional: upscale with ESRGAN or similar
 3. Connect to **Ultimate SD Upscale Distributed**
 4. Configure tile settings
-5. Use RES4LYF (bong/res2) to get better results
+5. Keep the saved RES4LYF settings (bong/res2) to get better results
 6. Enable workers for faster processing
 
-> You can run this workflow entirely on Runpod with minimal setup. [Check out the guide here.](https://github.com/robertvoy/ComfyUI-Distributed/blob/main/docs/video-upscaler-runpod-preset.md)
+> You can run this workflow entirely on Runpod with minimal setup. [Check out the guide here.](/docs/video-upscaler-runpod-preset.md)
 
 ---
 
@@ -155,7 +173,7 @@ Control your distributed cluster programmatically without opening the browser.
 
 * **Endpoint:** `POST /distributed/queue`
 * **Functionality:** Accepts a ComfyUI API-format prompt, dispatches it to the requested reachable workers, and returns the master `prompt_id`.
-* **Documentation:** [See API Examples & Scripts](https://github.com/robertvoy/ComfyUI-Distributed/blob/main/docs/comfyui-distributed-api.md)
+* **Documentation:** [See API Examples & Scripts](/docs/comfyui-distributed-api.md)
 
 > **⚠️ Security Warning:** Do not expose your ComfyUI port to the public internet. If you need remote access, run ComfyUI behind a secure proxy (like Cloudflare or a VPN).
 
@@ -180,6 +198,7 @@ Use **Distributed Value** when you want per-worker overrides (for example, diffe
 | **Distributed Seed** | Generates unique seeds for each worker |
 | **Distributed Collector** | Collects results (image/video frames and optionally audio) from workers back to the master; `load_balance` routes each run to one free participant, or to the next GPU that frees up when all are busy |
 | **Distributed Value** | Outputs per-worker override values with fallback to default |
+| **Distributed Batch Size** | Splits one total image count (`total`) between the master and workers, by measured speed or evenly (`weighting`) |
 | **Ultimate SD Upscale Distributed (No Upscale)** | Distributes upscale tiles across workers; feed it an already upscaled image |
 | **Image Batch Divider** | Splits image batches for multi-GPU output |
 | **Audio Segment Divider** | Splits an audio waveform into up to ten sequential time segments |
@@ -188,6 +207,18 @@ Use **Distributed Value** when you want per-worker overrides (for example, diffe
 | **Distributed Image List Start** | Turns an image list or batch into one job per image, scheduled to the next available participant; mask and value inputs are shared across images or paired one per image |
 | **Distributed Image List End** | Closes the paired region and returns images, masks, and texts as lists in the original input order |
 | **Distributed Image List Get Value** | Picks one named value (`value_1`, …) from Image List End's values output |
+
+**Distributed Batch Size** feeds a `batch_size` input ahead of a Distributed Collector:
+
+- With `speed` weighting, the split is even until a run has been measured. Measurements are lost on restart.
+- Every participant gets at least one image.
+- A linked `total` is not split: every participant gets the whole value.
+
+**Distributed Collector** also has a preview output for each GPU: `master` and `worker_1` to `worker_8`.
+
+- `worker_N` is the Nth worker in the Distributed panel.
+- Nodes attached to a GPU that did not take part are skipped.
+- After Ultimate SD Upscale Distributed, only the combined `images` output is available.
 
 ---
 
@@ -221,6 +252,22 @@ Yes, it is compatible with cloud providers. Refer to the setup guides for detail
 <details>
 <summary>Can I use my main machine just to coordinate workers without rendering?</summary>
 Yes. Open the Distributed panel and uncheck the master toggle to run in orchestrator-only mode. The master will distribute work to workers but won't render locally. If all workers become unavailable, the master automatically re-enables to ensure your workflow still runs.
+
+A run is refused with an error if a node after the Collector needs a sampler's output from before it, because the master does not sample. Send that result through a Distributed Collector, or let the master take part.
+</details>
+
+<details>
+<summary>Do "Run selected output" and queue-to-front work?</summary>
+
+**Run selected output** works in distributed runs. Queue-to-front does not: a distributed run joins the end of the queue.
+
+</details>
+
+<details>
+<summary>Why does an online worker take no part in a run?</summary>
+
+By default, a worker that is missing a model the workflow names is left out, and the master's log says so. See [settings without a panel control](/docs/comfyui-distributed-api.md#settings-without-a-panel-control).
+
 </details>
 
 <details>
@@ -233,6 +280,9 @@ Yes, it is compatible with Docker setups, but you will need to configure your Do
 ## Community projects
 
 Community-maintained add-ons and forks that extend ComfyUI-Distributed.
+
+<details>
+<summary>Projects and links</summary>
 
 ### [ComfyUI-H3MC-Distributed](https://github.com/ymiyad/ComfyUI-H3MC-Distributed) by ymiyad
 
@@ -247,6 +297,8 @@ A fork of ComfyUI-Distributed with Thinkbox/AWS Deadline 10 integration for rend
 Requires Deadline 10 and the author's ComfyUI-Deadline-Plugin.
 
 See each repository for installation instructions, requirements, and support.
+
+</details>
 
 ---
 

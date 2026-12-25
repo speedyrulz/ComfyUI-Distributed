@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -374,3 +375,38 @@ def test_webp_keeps_colours_under_transparent_pixels():
     frame[:32, :, 3] = 255  # the lower half is fully transparent
     decoded = tc.decode_image_frame(tc.encode_image_frame(frame, "webp", 100))
     assert np.abs(decoded[32:, :, :3].astype(int) - frame[32:, :, :3]).mean() < 4
+
+
+@pytest.mark.parametrize("fmt", ["png", "webp"])
+def test_stills_coded_on_several_threads_are_identical_and_in_order(monkeypatch, fmt):
+    frames = tc.tensor_batch_to_uint8(_smooth_frames(count=7))
+    results = []
+    for threads in (1, 3):
+        monkeypatch.setattr(tc, "STILL_THREADS", threads)
+        chunks = list(tc.encode_chunks(frames, fmt, 90, 10**9))
+        results.append((chunks, [frame.tobytes() for frame in tc.decode_chunk(chunks[0], chunks[0]["parts"])]))
+    assert results[0] == results[1]
+
+
+def test_stills_are_encoded_and_decoded_side_by_side(monkeypatch):
+    monkeypatch.setattr(tc, "STILL_THREADS", 2, raising=False)
+    both_running = threading.Barrier(2, timeout=5)  # breaks when only one frame is worked on at a time
+    for name in ("encode_image_frame", "decode_image_frame"):
+        def coded(*args, real=getattr(tc, name), **kwargs):
+            both_running.wait()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(tc, name, coded)
+    frames = tc.tensor_batch_to_uint8(_smooth_frames(count=4))
+    chunk = next(tc.encode_chunks(frames, "png", 90, 10**9))
+    assert len(tc.decode_chunk(chunk, chunk["parts"])) == 4
+
+
+def test_encoding_stays_only_a_few_frames_ahead_of_the_sender(monkeypatch):
+    monkeypatch.setattr(tc, "STILL_THREADS", 2)
+    encoded, real = [], tc.encode_image_frame
+    monkeypatch.setattr(tc, "encode_image_frame", lambda *args: (encoded.append(1), real(*args))[1])
+    chunks = tc.encode_chunks(tc.tensor_batch_to_uint8(_smooth_frames(count=9)), "png", 90, 1, 10**9)
+    next(chunks)
+    assert len(encoded) == 2
+    assert 1 + len(list(chunks)) == len(encoded) == 9

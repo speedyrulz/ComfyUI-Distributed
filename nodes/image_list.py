@@ -99,6 +99,14 @@ class DistributedImageListStart(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, worker_item_identity=None, worker_item_token=None, **kwargs):
+        # The master's context id is removed when its run ends, so a cached Start
+        # would hand End a dead id. Worker items keep native cache reuse.
+        if unwrap_single(worker_item_identity) or unwrap_single(worker_item_token):
+            return ""
+        return float("nan")
+
+    @classmethod
     def execute(cls, images=None, mask=None, values=None,
                 worker_item_token="", worker_context_id="", image_list_enabled_worker_ids="[]",
                 image_list_master_callback="", image_list_execution_id="",
@@ -234,6 +242,8 @@ class DistributedImageListEnd(io.ComfyNode):
                           worker_result_token="", **kwargs):
         worker_result_token = unwrap_single(worker_result_token)
         if worker_result_token:
+            from ..image_list.runtime import keep_worker_item
+            keep_worker_item(worker_result_token)
             # Decide which optional sockets are connected from the actual worker prompt;
             # absent optional inputs must not be demanded from Comfy's lazy executor.
             prompt = getattr(cls.hidden, "prompt", {}) or {}

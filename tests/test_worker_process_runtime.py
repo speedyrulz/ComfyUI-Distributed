@@ -1,5 +1,7 @@
 import importlib.util
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -124,6 +126,13 @@ class ComfyRootDiscoveryTests(unittest.TestCase):
         self.assertEqual(self._find_without_runtime_hints(lambda path: False), self.SRV_ROOT)
 
 
+# Prints what a real ComfyUI's argument parser makes of a command line.
+_PARSE_ARGS = (
+    "import json, sys; from comfy.cli_args import parser; "
+    "print(json.dumps(vars(parser.parse_args(sys.argv[1:])), default=str))"
+)
+
+
 class LaunchCommandBuilderTests(unittest.TestCase):
     def build_command(self, root, worker=None, runtime=None):
         builder = launch_builder_module.LaunchCommandBuilder()
@@ -131,6 +140,46 @@ class LaunchCommandBuilderTests(unittest.TestCase):
         runtime = runtime if runtime is not None else Namespace(database_url=None)
         with patch.object(builder, "_get_runtime_args", return_value=runtime):
             return builder.build_launch_command(worker, str(root))
+
+    def test_verbose_reaches_the_worker_as_a_console_level(self):
+        cases = [
+            ([], []),
+            ([("DEBUG", None)], ["--verbose", "DEBUG"]),
+            ([("DEBUG", "master.log")], []),
+            ([("WARNING", None), ("DETAIL", "master.log")], ["--verbose", "WARNING"]),
+            ("DEBUG", ["--verbose", "DEBUG"]),  # ComfyUI before 0.50 stores a string.
+            ("INFO", []),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").touch()
+            for verbose, expected in cases:
+                with self.subTest(verbose=verbose):
+                    cmd = self.build_command(root, runtime=Namespace(verbose=verbose))
+                    start = cmd.index("--verbose") if "--verbose" in cmd else len(cmd)
+                    self.assertEqual(cmd[start:start + len(expected)], expected)
+                    self.assertEqual(cmd.count("--verbose"), 1 if expected else 0)
+
+    @unittest.skipUnless(os.environ.get("COMFYUI_SOURCE_ROOT"), "Set COMFYUI_SOURCE_ROOT to parse with real ComfyUI")
+    def test_real_comfyui_parser_accepts_the_worker_command(self):
+        def parse(argv):
+            result = subprocess.run(
+                [sys.executable, "-c", _PARSE_ARGS, *argv],
+                cwd=os.environ["COMFYUI_SOURCE_ROOT"], capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, f"{argv}: {result.stderr}")
+            return json.loads(result.stdout.splitlines()[-1])
+
+        masters = [[], ["--verbose"], ["--verbose", "DEBUG"]]
+        if isinstance(parse([])["verbose"], list):  # ComfyUI 0.50 and later
+            masters.append(["--verbose", "DEBUG", "--verbose", "DEBUG", "master.log"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").touch()
+            for argv in masters:
+                with self.subTest(argv=argv):
+                    cmd = self.build_command(root, runtime=Namespace(**parse(argv)))
+                    parse(cmd[2:])
 
     def test_database_is_unique_and_stable_by_worker_id(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -457,6 +506,35 @@ class ProcessLaunchPortTests(unittest.TestCase):
             spawn.assert_called_once()
             self.assertEqual(pid, 1234)
             self.assertEqual(manager.processes["manual"]["pid"], 1234)
+
+
+class WorkerDeviceEnvironmentTests(unittest.TestCase):
+    def worker_env(self, master_env):
+        lifecycle_module = _load_process_module("lifecycle.py")
+        with tempfile.TemporaryDirectory() as directory:
+            manager = types.SimpleNamespace(
+                find_comfy_root=lambda: directory,
+                build_launch_command=lambda _worker, _root: ["python", "main.py", "--port", "8190"],
+                processes={}, save_processes=lambda: None,
+            )
+            with patch.dict(os.environ, master_env, clear=True), \
+                 patch.object(lifecycle_module, "validate_worker_port"), \
+                 patch.object(lifecycle_module.subprocess, "Popen", return_value=types.SimpleNamespace(pid=1234)) as spawn:
+                lifecycle_module.ProcessLifecycle(manager).launch_worker(
+                    {"id": "manual", "port": 8190, "cuda_device": 1}
+                )
+        return spawn.call_args.kwargs["env"]
+
+    def test_worker_gpu_replaces_the_masters_rocm_and_ascend_selection(self):
+        # What ComfyUI's --cuda-device 0 leaves in the master's environment.
+        names = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
+        env = self.worker_env({name: "0" for name in names})
+        self.assertEqual([env[name] for name in names], ["1", "1", "1"])
+
+    def test_unset_rocm_and_ascend_selection_stays_unset(self):
+        env = self.worker_env({})
+        self.assertNotIn("HIP_VISIBLE_DEVICES", env)
+        self.assertNotIn("ASCEND_RT_VISIBLE_DEVICES", env)
 
 
 if __name__ == "__main__":

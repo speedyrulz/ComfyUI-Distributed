@@ -21,6 +21,8 @@ POLL_OUTAGE_SECONDS = 60.0
 # submissions, unconfirmed cancels) still count against it, and a constant
 # never has to change while such jobs exist.
 PER_WORKER_JOB_LIMIT = 16
+# An interrupted submission waits this long for the job ID so it can be cancelled.
+SUBMIT_CANCEL_GRACE_SECONDS = 30.0
 
 
 async def decode_results(output, manifest):
@@ -32,7 +34,8 @@ async def decode_results(output, manifest):
 
 def state_directory():
     import folder_paths
-    return Path(folder_paths.get_user_directory()) / "distributed" / "serverless"
+    # Resolve a symlinked user folder once: SecretStore refuses symlinks below it.
+    return Path(folder_paths.get_user_directory()).resolve() / "distributed" / "serverless"
 
 
 def get_secret_store():
@@ -245,9 +248,27 @@ class ServerlessManager:
         if record.get("status", {}).get("status_str") == "error":
             raise RunpodError("Master workflow failed; serverless work stopped")
         if not record and hasattr(queue, "get_current_queue"):
-            running, pending = queue.get_current_queue()
+            # Only item[1] is read: skip the deep copy of every queued workflow.
+            snapshot = getattr(queue, "get_current_queue_volatile", None) or queue.get_current_queue
+            running, pending = snapshot()
             if not any(str(item[1]) == run["prompt_id"] for item in [*running, *pending]):
                 raise RunpodError("Master workflow was removed from the queue; serverless work stopped")
+
+    async def _submit(self, run, client, extra):
+        """Submit the job; an interrupt must not lose the ID of a job Runpod may already bill."""
+        submit = asyncio.ensure_future(client.submit(
+            run["workflow"], run["images"], run["worker"]["timeout_seconds"], **extra))
+        try:
+            run["provider_job_id"] = await asyncio.shield(submit)
+        except asyncio.CancelledError:
+            done, _ = await asyncio.wait({submit}, timeout=SUBMIT_CANCEL_GRACE_SECONDS)
+            if done and not submit.cancelled() and submit.exception() is None:
+                run["provider_job_id"] = submit.result()
+                self.ledger.update(run["record_id"], job_id=submit.result(), updated_at=time.time())
+            raise
+        finally:
+            submit.cancel()  # Does nothing once the submission has finished.
+        return run["provider_job_id"]
 
     async def _run(self, run, semaphore):
         rid = run["record_id"]
@@ -265,11 +286,7 @@ class ServerlessManager:
                     client = await self._client(run["worker"])
                     run["client"] = client
                     submitted = True
-                    if typed:
-                        job_id = await client.submit(run["workflow"], run["images"], run["worker"]["timeout_seconds"], media=run["media"])
-                    else:
-                        job_id = await client.submit(run["workflow"], run["images"], run["worker"]["timeout_seconds"])
-                    run["provider_job_id"] = job_id
+                    job_id = await self._submit(run, client, {"media": run["media"]} if typed else {})
                     # Persist immediately: all subsequent actions use this exact ID.
                     self.ledger.update(rid, job_id=job_id, status="IN_QUEUE", updated_at=time.time())
                     journaled_status = "IN_QUEUE"

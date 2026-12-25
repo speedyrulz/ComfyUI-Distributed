@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -74,6 +75,22 @@ def test_shared_artifacts_count_once_and_small_responses_still_decode():
         response, request_id="request-1", bindings=[binding()],
         max_decoded_bytes=value.numel() * 4))["binding-1"]
     assert first is second
+
+
+def test_artifacts_are_decoded_off_the_event_loop():
+    value = torch.rand(1, 5, 7, 3)
+    descriptor, payload = image_codec.encode_image(value, transfer_format="png")
+    response = response_with([contract.artifact_from_payload("png", "IMAGE", descriptor, payload)])
+    threads, decode_payload = [], codec.decode_payload
+
+    def record(*args):
+        threads.append(threading.get_ident())
+        return decode_payload(*args)
+
+    with patch.object(codec, "decode_payload", record):
+        decoded = decode(response)["binding-1"][0]
+    assert decoded.shape == value.shape
+    assert len(threads) == 1 and threads[0] != threading.get_ident()
 
 
 @pytest.mark.parametrize("change", [

@@ -95,6 +95,12 @@ class UsduUploadRetryTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post("/distributed/submit_tiles", handler)
         app.router.add_post("/distributed/submit_image", handler)
+        self.work_replies = []
+
+        async def work_handler(_request):
+            return self.work_replies.pop(0)
+
+        app.router.add_post("/distributed/request_image", work_handler)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -151,6 +157,18 @@ class UsduUploadRetryTests(unittest.IsolatedAsyncioTestCase):
         self.first_reply = lambda: web.Response(status=404, text="tunnel is starting")
         await self._send_one_tile()
         self.assertEqual((self.attempts, len(self.received)), (2, 1))
+
+    async def test_asking_for_work_stops_at_once_when_the_master_has_closed_the_job(self):
+        self.work_replies = [web.json_response({"error": "Job not found"}, status=404) for _ in range(10)]
+        with self.assertRaises(self.module.MasterJobGone):
+            await self.comms._request_tile_from_master("job-1", self.master_url, "worker-abc")
+        self.assertEqual(len(self.work_replies), 9)
+
+    async def test_asking_for_work_survives_a_404_from_something_else(self):
+        self.work_replies = [web.Response(status=404, text="tunnel is starting"),
+                             web.json_response({"tile_idx": 4, "estimated_remaining": 1, "batched_static": True})]
+        self.assertEqual(await self.comms._request_tile_from_master("job-1", self.master_url, "worker-abc"),
+                         (4, 1, True))
 
     async def test_full_image_is_resent_after_a_failed_attempt(self):
         from PIL import Image

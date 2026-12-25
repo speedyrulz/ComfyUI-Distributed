@@ -30,6 +30,39 @@ _CACHE_LOCK = threading.Lock()
 # generations are discarded rather than retained after an item/run finishes.
 NATIVE_CACHE_MAX_ENTRIES = 128
 _RETAINED_OUTPUTS = None
+# End node id -> cache keys that region used in its last successful run. Entries no
+# region of the current workflow used are dropped, or old checkpoints would pile up.
+_REGION_KEYS = {}
+_RELEASES = 0
+
+
+def release_retained():
+    """Drop the private cache; a slot still running will not retain its outputs either."""
+    global _RETAINED_OUTPUTS, _RELEASES
+    with _CACHE_LOCK:
+        _RETAINED_OUTPUTS = None
+        _REGION_KEYS.clear()
+        _RELEASES += 1
+
+
+def _follow_free_memory():
+    """ComfyUI's 'free memory' request only resets its own cache: release this one too."""
+    try:
+        import server
+    except ImportError:
+        return
+    queue = getattr(getattr(server.PromptServer, "instance", None), "prompt_queue", None)
+    original = getattr(queue, "set_flag", None)
+    if original is None or getattr(queue, "_image_list_free_hook", False):
+        return
+
+    def set_flag(name, data):
+        original(name, data)
+        if name == "free_memory" and data:
+            release_retained()
+
+    queue.set_flag = set_flag
+    queue._image_list_free_hook = True
 
 
 def _take_outputs(execution):
@@ -42,11 +75,24 @@ def _take_outputs(execution):
         execution.CacheKeySetInputSignature, max_size=NATIVE_CACHE_MAX_ENTRIES)
 
 
-def _retain_outputs(outputs):
+def _drop_unused_outputs(outputs, region, since, live):
+    """Keep only what ``region`` used after generation ``since``, and other ``live`` regions' entries."""
+    for other in set(_REGION_KEYS) - set(live):
+        del _REGION_KEYS[other]
+    _REGION_KEYS[region] = {key for key, used in outputs.used_generation.items() if used > since}
+    keep = set().union(*_REGION_KEYS.values())
+    for entries in (outputs.cache, outputs.used_generation, outputs.children):
+        for key in entries.keys() - keep:
+            del entries[key]
+
+
+def _retain_outputs(outputs, region=None, since=0, live=()):
     global _RETAINED_OUTPUTS
     # Only the bounded native LRU is eligible. NullCache and test doubles are not.
     if getattr(outputs, "max_size", None) != NATIVE_CACHE_MAX_ENTRIES:
         return
+    if region is not None:
+        _drop_unused_outputs(outputs, region, since, live)
     outputs.clean_unused()
     if len(outputs.cache) > NATIVE_CACHE_MAX_ENTRIES:
         return
@@ -56,6 +102,11 @@ def _retain_outputs(outputs):
 
 class LocalExecutionSlot:
     def __init__(self, *, model_callback=None):
+        self.live_regions = ()  # End node ids of every region in the submitted workflow.
+        self._region = None
+        self._since = 0
+        _follow_free_memory()  # before the run, so a request made during it counts
+        self._releases = _RELEASES
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-list-master")
         self._stop = threading.Event()
         self._future = None
@@ -72,6 +123,7 @@ class LocalExecutionSlot:
             raise ImageListCancelledError("Local image-list slot has stopped")
         if self._future is not None and not self._future.done():
             raise RuntimeError("Local image-list slot already has an in-flight item")
+        self._region = end_id
         self._future = self._pool.submit(self._run, prompt, prompt_id, end_id, workflow_meta)
         return self._future
 
@@ -105,8 +157,9 @@ class LocalExecutionSlot:
                     waiter.exception()
         finally:
             self._pool.shutdown(wait=True, cancel_futures=True)
-            if not cancelled and not self._failed and self._caches is not None:
-                _retain_outputs(self._caches.outputs)
+            if (not cancelled and not self._failed and self._caches is not None
+                    and self._releases == _RELEASES):
+                _retain_outputs(self._caches.outputs, self._region, self._since, self.live_regions)
             self._caches = None
             self._closed = True
 
@@ -165,6 +218,7 @@ class LocalExecutionSlot:
             with torch.inference_mode():
                 if self._caches is None:
                     outputs = _take_outputs(execution)
+                    self._since = getattr(outputs, "generation", 0)
                     objects = execution.HierarchicalCache(execution.CacheKeySetID)
                     self._caches = SimpleNamespace(outputs=outputs, objects=objects, all=[outputs, objects])
                 caches = self._caches

@@ -7,15 +7,16 @@ import { describe, expect, it, vi } from "vitest";
 const source = readFileSync(new URL("../../web/distributedValue.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "");
 
-function setup({ connected = false, targetType = "STRING", nodes = null } = {}) {
+const defaultWorkers = [
+    { id: "gpu-a", name: "GPU A", enabled: true },
+    { id: "gpu-b", name: "GPU B", enabled: true },
+    { id: "off", name: "Disabled", enabled: false },
+];
+
+function setup({ connected = false, targetType = "STRING", nodes = null, workers = defaultWorkers } = {}) {
     let extension;
     const listeners = new Map();
     const tasks = [];
-    const workers = [
-        { id: "gpu-a", name: "GPU A", enabled: true },
-        { id: "gpu-b", name: "GPU B", enabled: true },
-        { id: "off", name: "Disabled", enabled: false },
-    ];
     const target = {
         inputs: [{ name: "value" }],
         widgets: [{ name: "value", type: targetType === "INT" ? "number" : "string", options: { step: 1, precision: 0 } }],
@@ -259,5 +260,53 @@ describe("Distributed Value internal widget visibility", () => {
         expect(linked.options.hidden).toBe(true);
         expect(linked.type).toBe("text");
         expect(linked.serializeValue()).toBe("linked");
+    });
+});
+
+describe("Distributed Value never hands a worker another worker's value", () => {
+    const list = (...enabled) => ["gpu-a", "gpu-b", "gpu-c"].map((id, i) => ({ id, name: id, enabled: enabled[i] }));
+    const change = (h, workers) => h.listeners.get("distributed:workers-changed")({ detail: { workers } });
+    const shown = (h) => h.node.widgets.filter(w => w.name.startsWith("_dv_worker_")).map(w => w.value);
+    const byId = (h) => JSON.parse(h.raw[1].value)._by_worker_id;
+
+    it("leaves an empty text value empty when the worker above it is switched off", async () => {
+        const h = setup({ connected: true, workers: list(true, true, false) });
+        h.raw[1].value = "{}";
+        await h.extension.nodeCreated(h.node);
+        h.node.widgets.find(w => w.name === "_dv_worker_1").callback("styleA");
+
+        change(h, list(false, true, false));
+        expect(shown(h)).toEqual([""]);
+        change(h, list(true, true, false));
+        expect(shown(h)).toEqual(["styleA", ""]);
+        expect(byId(h)).toEqual({ "gpu-a": "styleA" });
+    });
+
+    it("gives a newly enabled worker the default, not a neighbour's number", async () => {
+        const h = setup({ connected: true, targetType: "INT", workers: list(true, false, true) });
+        h.raw[1].value = "{}";
+        await h.extension.nodeCreated(h.node);
+        h.node.widgets.find(w => w.name === "_dv_default").callback(1);
+        h.node.widgets.find(w => w.name === "_dv_worker_1").callback(7);
+        h.node.widgets.find(w => w.name === "_dv_worker_2").callback(11);
+
+        change(h, list(true, true, true));
+        expect(shown(h)).toEqual([7, 1, 11]);
+    });
+
+    it("does the same when the workflow opens with that worker already off", async () => {
+        const h = setup({ connected: true, workers: list(false, true, false) });
+        h.raw[1].value = JSON.stringify({ _type: "STRING", 1: "styleA", _by_worker_id: { "gpu-a": "styleA" } });
+        await h.extension.nodeCreated(h.node);
+        expect(shown(h)).toEqual([""]);
+    });
+
+    it("still reads positional values saved for other workers", async () => {
+        for (const stored of [{ 1: "x", 2: "y" }, { 1: "x", 2: "y", _by_worker_id: { elsewhere: "x" } }]) {
+            const h = setup({ connected: true, workers: list(true, true, false) });
+            h.raw[1].value = JSON.stringify(stored);
+            await h.extension.nodeCreated(h.node);
+            expect(shown(h)).toEqual(["x", "y"]);
+        }
     });
 });

@@ -153,6 +153,19 @@ _DELEGATE_MASTER_SAFE_DYNAMIC_CONFIG_INPUT_PREFIXES = {
 _DELEGATE_MASTER_NODE_CLASS_MAPPINGS = None
 
 
+class DelegateMasterPromptError(ValueError):
+    """An orchestrator-only master would have to sample to finish this workflow.
+
+    ``validation_error`` makes callers treat it like ComfyUI refusing the prompt.
+    """
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.validation_error = {
+            "type": "delegate_master_needs_sampler", "message": message, "details": "", "extra_info": {},
+        }
+
+
 def _get_delegate_master_node_class_mappings():
     """Return ComfyUI node-class mappings when available."""
     if _DELEGATE_MASTER_NODE_CLASS_MAPPINGS is not None:
@@ -329,6 +342,59 @@ def _find_delegate_master_retained_upstream_nodes(prompt_obj, start_ids):
     return connected
 
 
+def _is_delegate_master_sampler_node(node):
+    """Return True when a node turns a diffusion model into latents or media."""
+    class_type = (node or {}).get("class_type")
+    node_class = _get_delegate_master_node_class(class_type)
+    outputs = {
+        _normalize_delegate_master_return_type(return_type)
+        for return_type in getattr(node_class, "RETURN_TYPES", None) or ()
+    }
+    if not outputs & {"LATENT", "IMAGE", "AUDIO", "VIDEO"}:
+        return False
+    input_types = _get_delegate_master_input_types(class_type)
+    connected = node.get("inputs", {})
+    return any(
+        input_name in connected and _normalize_delegate_master_input_type(input_spec) in ("MODEL", "GUIDER")
+        for section_name in ("required", "optional")
+        for input_name, input_spec in (input_types.get(section_name) or {}).items()
+    )
+
+
+def _find_delegate_master_optional_input_nodes(prompt_obj, node_ids, nodes_to_keep):
+    """Return the nodes feeding optional inputs of ``node_ids`` that are not kept yet.
+
+    ComfyUI runs a node whose optional link (audio, mask) is gone, so dropping
+    one changes the result without any error. A dropped required link fails
+    validation, which is reported.
+    """
+    found = set()
+    for node_id in sorted(node_ids):
+        node = prompt_obj.get(node_id) or {}
+        class_type = node.get("class_type")
+        input_types = _get_delegate_master_input_types(class_type)
+        if not input_types:
+            continue  # ComfyUI refuses a prompt with a node it does not know
+        required = input_types.get("required") or {}
+        for input_name, value in node.get("inputs", {}).items():
+            if not (isinstance(value, list) and len(value) == 2) or input_name in required:
+                continue
+            if str(value[0]) in nodes_to_keep:
+                continue  # already there, such as the Collector's own audio output
+            needed = _find_upstream_nodes(prompt_obj, [value[0]]) - nodes_to_keep
+            for source_id in sorted(needed):
+                source = prompt_obj.get(source_id)
+                if _is_delegate_master_sampler_node(source):
+                    raise DelegateMasterPromptError(
+                        f"Input '{input_name}' of {class_type} (node {node_id}) needs the result of "
+                        f"{source.get('class_type')} (node {source_id}), but an orchestrator-only master "
+                        "does not sample. Route that result through a Distributed Collector, or let the "
+                        "master take part in the run."
+                    )
+            found.update(needed)
+    return found
+
+
 WORKER_SINK_CLASS = "DistributedWorkerSink"
 
 
@@ -347,6 +413,13 @@ def prune_prompt_for_worker(prompt_obj, use_worker_sink=False):
     distributed_ids = collector_ids + upscale_ids
     if not distributed_ids:
         return prompt_obj
+    if upscale_ids:
+        # The master alone holds the finished upscale, so a worker stops there.
+        prompt_index = PromptIndex(prompt_obj)
+        distributed_ids = [
+            node_id for node_id in distributed_ids
+            if not prompt_index.has_upstream(node_id, "UltimateSDUpscaleDistributed")
+        ]
 
     connected = _find_upstream_nodes(prompt_obj, distributed_ids)
     pruned_prompt = {}
@@ -407,6 +480,9 @@ def prepare_delegate_master_prompt(prompt_obj, collector_ids):
     nodes_to_keep.update(downstream)
     nodes_to_keep.update(
         _find_delegate_master_retained_upstream_nodes(prompt_obj, nodes_to_keep)
+    )
+    nodes_to_keep.update(
+        _find_delegate_master_optional_input_nodes(prompt_obj, downstream - set(collector_ids), nodes_to_keep)
     )
 
     pruned_prompt = {}
@@ -497,6 +573,7 @@ def _resolve_direct_workers_for_image_list(config, requested_ids):
             "host": worker.get("host"),
             "port": port,
             "type": worker.get("type", "local"),
+            **({"extra_args": worker["extra_args"]} if worker.get("extra_args") else {}),
         })
     return direct
 
@@ -635,6 +712,10 @@ def _override_upscale_nodes(
         if not isinstance(node, dict):
             continue
         inputs = node.setdefault("inputs", {})
+        if prompt_index.has_upstream(node_id, "UltimateSDUpscaleDistributed"):
+            # Workers lack the earlier upscale's result: no job id, the master upscales alone.
+            inputs["multi_job_id"] = ""
+            continue
         inputs["multi_job_id"] = job_id_map.get(node_id, node_id)
         inputs["is_worker"] = not is_master
         inputs["enabled_worker_ids"] = enabled_json

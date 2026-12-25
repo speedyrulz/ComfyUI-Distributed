@@ -3,6 +3,7 @@
 No provider or ComfyUI bootstrap imports. Network I/O is supplied by the caller,
 which must enforce public-HTTPS resolution, redirect and streaming byte limits.
 """
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -171,7 +172,7 @@ async def resolve_artifact(artifact, *, download=None, max_bytes=MAX_ARTIFACT_BY
         payload = await download(transport["url"], max_bytes=artifact["byte_length"])
     if not isinstance(payload, bytes) or len(payload) != artifact["byte_length"]:
         raise ValueError("Media byte length mismatch")
-    if hashlib.sha256(payload).hexdigest() != artifact["sha256"]:
+    if (await asyncio.to_thread(hashlib.sha256, payload)).hexdigest() != artifact["sha256"]:
         raise ValueError("Media checksum mismatch")
     return payload
 
@@ -278,11 +279,13 @@ async def decode_response(response, *, request_id, bindings, download=None, max_
             aid = artifact["id"]
             if aid not in cache:
                 payload = await resolve_artifact(artifact, download=download)
+                # A 4K image takes hundreds of ms to decode: keep it off the server loop.
                 if artifact["kind"] == "VIDEO":
                     from .video_codec import decode_video
-                    cache[aid] = decode_video(artifact["descriptor"], payload)
+                    cache[aid] = await asyncio.to_thread(decode_video, artifact["descriptor"], payload)
                 else:
-                    cache[aid] = decode_payload(artifact["kind"], artifact["descriptor"], payload)
+                    cache[aid] = await asyncio.to_thread(
+                        decode_payload, artifact["kind"], artifact["descriptor"], payload)
             values.append(cache[aid])
         decoded[bid] = values
     return decoded

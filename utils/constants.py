@@ -54,9 +54,9 @@ HEARTBEAT_TIMEOUT = int(os.environ.get('COMFYUI_HEARTBEAT_TIMEOUT', '60'))  # Wo
 # USDU result collection
 DYNAMIC_MODE_MAX_POLL_TIMEOUT = 10.0
 
-# Static mode job poll loop
+# Static mode job poll loop: a worker can reach the node minutes before the master does
 JOB_POLL_INTERVAL = 1.0
-JOB_POLL_MAX_ATTEMPTS = 20
+JOB_POLL_MAX_ATTEMPTS = int(os.environ.get('COMFYUI_JOB_POLL_MAX_ATTEMPTS', '600'))
 
 # Orchestration pipeline
 ORCHESTRATION_WORKER_PROBE_CONCURRENCY = int(

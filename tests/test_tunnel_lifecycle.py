@@ -69,6 +69,7 @@ class TunnelTestCase(unittest.IsolatedAsyncioTestCase):
         config_module.invalidate_config_cache()
         self.addCleanup(config_module.invalidate_config_cache)
         self.children = []
+        self.commands = []
         self.addCleanup(self._kill_children)
         # Keep tunnel log files out of the repository.
         base_dir_patch = patch.object(
@@ -105,7 +106,8 @@ class TunnelTestCase(unittest.IsolatedAsyncioTestCase):
     def _fake_cloudflared(self, script):
         real_popen = subprocess.Popen
 
-        def popen(_cmd, **kwargs):
+        def popen(cmd, **kwargs):
+            self.commands.append(cmd)
             process = real_popen([sys.executable, "-c", script], **kwargs)
             self.children.append(process)
             return process
@@ -230,6 +232,67 @@ class TunnelStartStopTests(TunnelTestCase):
         self.assertIsNone(saved["pid"])
         self.assertIsNone(saved["pid_create_time"])
         self.assertIsNone(saved["pid_start_id"])
+
+
+class TunnelTargetTests(TunnelTestCase):
+    async def test_cloudflared_is_pointed_at_the_address_comfyui_listens_on(self):
+        network_module = sys.modules[f"{_PACKAGE}.utils.network"]
+        self._start_patches(self._fake_cloudflared(_URL_SCRIPT))
+        manager = tunnel_module.CloudflareTunnelManager()
+        for address, target in (
+            ("127.0.0.2", "http://127.0.0.2:8188"),
+            ("0.0.0.0", "http://127.0.0.1:8188"),
+            ("fd00::5", "http://[fd00::5]:8188"),
+        ):
+            server = types.SimpleNamespace(PromptServer=types.SimpleNamespace(
+                instance=types.SimpleNamespace(address=address, port=8188)
+            ))
+            with self.subTest(address=address), patch.object(network_module, "server", server):
+                await asyncio.wait_for(manager.start_tunnel(), timeout=15)
+                command = self.commands[-1]
+                self.assertEqual(command[command.index("--url") + 1], target)
+                await asyncio.wait_for(manager.stop_tunnel(), timeout=10)
+
+
+class TunnelDiedWhileRunningTests(TunnelTestCase):
+    async def _start_then_kill(self):
+        state_module.persist_tunnel_state(master_host="192.168.1.5")
+        self._start_patches(self._fake_cloudflared(_URL_SCRIPT))
+        manager = tunnel_module.CloudflareTunnelManager()
+        await asyncio.wait_for(manager.start_tunnel(), timeout=15)
+        self.assertEqual(self._master_host(), "abc-def.trycloudflare.com")
+        self.children[-1].kill()
+        self.children[-1].wait(timeout=10)
+        return manager
+
+    def _master_host(self):
+        with open(self.config_path, encoding="utf-8") as handle:
+            return json.load(handle)["master"]["host"]
+
+    async def test_status_restores_the_master_host_and_forgets_the_dead_tunnel(self):
+        manager = await self._start_then_kill()
+        status = manager.get_status()
+        self.assertEqual(self._master_host(), "192.168.1.5")
+        self.assertEqual(status["status"], "stopped")
+        self.assertIsNone(status["public_url"])
+        self.assertIsNone(status["pid"])
+        self.assertIsNone(self._tunnel_config()["pid"])
+        self.assertFalse(self._tunnel_config()["public_url"])
+        # The reason stays visible on later status calls.
+        for current in (status, manager.get_status()):
+            self.assertIn("cloudflared exited", current["last_error"])
+
+    async def test_a_worker_leaves_the_masters_tunnel_record_alone(self):
+        manager = await self._start_then_kill()
+        with patch.dict(os.environ, {"COMFYUI_IS_WORKER": "1"}):
+            self.assertEqual(manager.get_status()["status"], "stopped")
+        self.assertEqual(self._master_host(), "abc-def.trycloudflare.com")
+
+    async def test_status_does_not_clear_state_while_a_start_or_stop_holds_the_lock(self):
+        manager = await self._start_then_kill()
+        async with manager._lock:
+            self.assertEqual(manager.get_status()["status"], "stopped")
+        self.assertEqual(self._master_host(), "abc-def.trycloudflare.com")
 
 
 class TunnelPidIdentityTests(TunnelTestCase):

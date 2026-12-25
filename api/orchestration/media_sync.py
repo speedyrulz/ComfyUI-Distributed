@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import mimetypes
 import os
 import re
@@ -13,16 +14,17 @@ from ...utils.network import build_worker_url, get_client_session
 from ...utils.trace_logger import trace_debug, trace_info
 
 
+# Media files ComfyUI's own loaders list.
+_MEDIA_EXTENSIONS = (
+    "png|jpg|jpeg|jfif|webp|gif|bmp|tif|tiff|avif|mp4|m4v|avi|mov|mkv|webm|mpg|mpeg|wmv|flv|"
+    "wav|mp3|flac|m4a|aac|ogg|opus|aiff|aif|wma"
+)
 LIKELY_FILENAME_RE = re.compile(
-    r"\.(ckpt|safetensors|pt|pth|bin|yaml|json|png|jpg|jpeg|webp|gif|bmp|mp4|avi|mov|mkv|webm|"
-    r"wav|mp3|flac|m4a|aac|ogg|opus|aiff|aif|wma|latent|txt|vae|lora|embedding)"
-    r"(\s*\[\w+\])?$",
+    rf"\.({_MEDIA_EXTENSIONS}|ckpt|safetensors|sft|pt|pt2|pth|pkl|bin|gguf|onnx|yaml|json|latent|txt|"
+    r"vae|lora|embedding)(\s*\[\w+\])?$",
     re.IGNORECASE,
 )
-MEDIA_FILE_RE = re.compile(
-    r"\.(png|jpg|jpeg|webp|gif|bmp|mp4|avi|mov|mkv|webm|wav|mp3|flac|m4a|aac|ogg|opus|aiff|aif|wma)(\s*\[\w+\])?$",
-    re.IGNORECASE,
-)
+MEDIA_FILE_RE = re.compile(rf"\.({_MEDIA_EXTENSIONS})(\s*\[\w+\])?$", re.IGNORECASE)
 # One embedding name inside prompt text; a backslash before a parenthesis is an escape.
 EMBEDDING_NAME_RE = re.compile(r"embedding:(?:[^\s,()\\]|\\(?![()]))+", re.IGNORECASE)
 
@@ -81,8 +83,22 @@ def convert_paths_for_platform(obj, target_separator):
         if isinstance(value, list):
             return [_convert(item) for item in value]
         if isinstance(value, dict):
-            return {key: _convert(item) for key, item in value.items()}
+            converted = {key: _convert(item) for key, item in value.items()}
+            if value.get("class_type") == "DistributedValue":
+                _convert_worker_values(converted.get("inputs"))
+            return converted
         return value
+
+    def _convert_worker_values(inputs):
+        """Per-worker values are one JSON string, which the filename match never sees."""
+        raw = inputs.get("worker_values") if isinstance(inputs, dict) else None
+        if not isinstance(raw, str):
+            return
+        try:
+            values = json.loads(raw)
+        except ValueError:
+            return
+        inputs["worker_values"] = json.dumps(_convert(values))
 
     return _convert(obj)
 

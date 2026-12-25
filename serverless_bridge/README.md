@@ -6,12 +6,11 @@ executor `execute_media_request`. It does **not** start ComfyUI, provision an
 endpoint, install models, or provide a provider worker/supervisor. The endpoint
 needs this bridge, not the full ComfyUI-Distributed extension.
 
-The bridge's generic contract supports `IMAGE`, `AUDIO`, `MASK`, `STRING`, and
-native ComfyUI `VIDEO`. **Distributed Collector** (`DistributedCollector`) uses
-only the image/audio outputs and combines their returned lists into ordinary
-IMAGE/AUDIO outputs. It has no MASK/STRING/VIDEO outputs, and the separate
-`DistributedMediaCollector` node has been removed. For Collector setup, ordering,
-and limits, see [serverless images and audio](../docs/serverless-media.md).
+- The bridge's generic contract supports `IMAGE`, `AUDIO`, `MASK`, `STRING`, and native ComfyUI `VIDEO`.
+- **Distributed Collector** (`DistributedCollector`) uses only the image/audio outputs and combines their returned lists into ordinary IMAGE/AUDIO outputs.
+- The Collector has no MASK/STRING/VIDEO outputs, and the separate `DistributedMediaCollector` node has been removed.
+
+For Collector setup, ordering, and limits, see [serverless images and audio](../docs/serverless-media.md).
 
 ## Install in the endpoint image
 
@@ -59,18 +58,15 @@ async def execute_endpoint_input(
     )
 ```
 
-Pass the provider job's **`input` object**, not the whole job. Return the resulting
-`{"media": ...}` object as provider output; Runpod exposes it as `output.media`.
-Do not add another `output` wrapper inside it. `timeout_seconds` must be finite
-and positive. If supplied, `session` is a caller-owned `aiohttp.ClientSession`
-for local Comfy HTTP and remains open; otherwise the executor creates/closes its
-own session. Input dictionaries are copied before graph rewriting.
+- Pass the provider job's **`input` object**, not the whole job.
+- Return the resulting `{"media": ...}` object as provider output; Runpod exposes it as `output.media`. Do not add another `output` wrapper inside it.
+- `timeout_seconds` must be finite and positive.
+- If supplied, `session` is a caller-owned `aiohttp.ClientSession` for local Comfy HTTP and remains open; otherwise the executor creates/closes its own session.
+- Input dictionaries are copied before graph rewriting.
 
-**This callable is not a turnkey Runpod handler.** An outer SDK that catches every
-exception and immediately reuses the worker is unsafe. The supervisor must
-recognize `serverless_bridge.handler.MediaExecutionUncertain`, stop intake, and
-quarantine/reconcile or terminate the owning environment before reuse. Merely
-returning `{"error": ...}` or marking a provider job `FAILED` is not that policy.
+**This callable is not a turnkey Runpod handler.** An outer SDK that catches every exception and immediately reuses the worker is unsafe.
+
+The supervisor must recognize `serverless_bridge.handler.MediaExecutionUncertain`, stop intake, and quarantine/reconcile or terminate the owning environment before reuse. Merely returning `{"error": ...}` or marking a provider job `FAILED` is not that policy.
 
 ## Request and response
 
@@ -117,16 +113,20 @@ def make_text_request(text="hello"):
     }
 ```
 
-`workflow` is an API graph, not an editor workflow. Top-level input fields are
-exactly `workflow`, `media`, and optional `images`. `media` has exactly the six
-fields shown above. `media.outputs` declares one exporter per connected socket;
-its binding must match that node's `binding_json` and request ID exactly. Socket
-names/types are `images/IMAGE`, `audio/AUDIO`, `masks/MASK`, `texts/STRING`, and
-`video/VIDEO`. Use unique request IDs. Identifiers are 1–200 characters from
-`[A-Za-z0-9_.:/-]` (node input names may be any nonempty text); request scopes additionally reject empty, `.` or `..` slash
-components. The executor validates the graph and submits **once**, with exactly
-the declared exporter IDs as `partial_execution_targets`. Unrelated graph roots,
-cycles, undeclared exporters, or caller-supplied `MediaImportV1` nodes fail.
+- `workflow` is an API graph, not an editor workflow.
+- Top-level input fields are exactly `workflow`, `media`, and optional `images`. `media` has exactly the six fields shown above.
+- `media.outputs` declares one exporter per connected socket; its binding must match that node's `binding_json` and request ID exactly.
+- Socket names/types are `images/IMAGE`, `audio/AUDIO`, `masks/MASK`, `texts/STRING`, and `video/VIDEO`.
+- Use unique request IDs. Identifiers are 1–200 characters from `[A-Za-z0-9_.:/-]` (node input names may be any nonempty text); request scopes additionally reject empty, `.` or `..` slash components.
+- The executor validates the graph and submits **once**, with exactly the declared exporter IDs as `partial_execution_targets`.
+- Unrelated graph roots, cycles, undeclared exporters, or caller-supplied `MediaImportV1` nodes fail.
+
+### Inputs and results
+
+Typed inputs go in `media.artifacts` and `media.inputs`. The response is a `media` object with bindings, artifacts and items; do not consume a partial result. [contract.py](contract.py) is the schema authority.
+
+<details>
+<summary>Artifact, input and response fields</summary>
 
 For typed inputs, `media.artifacts` contains records with exactly:
 
@@ -137,15 +137,15 @@ For typed inputs, `media.artifacts` contains records with exactly:
 | `byte_length`, `sha256` | Exact payload byte count and lowercase SHA-256 hex |
 | `transport` | `{"type": "inline", "data_base64": "..."}` or the URL transport below |
 
-Each `media.inputs` entry is
-`{"node_id": "consumer", "input_name": "socket", "artifact_id": "artifact-id"}`.
-It replaces an existing consumer input with a generated import link; every
-artifact must be used, and destinations cannot repeat. The executor verifies
-bytes/checksums, stages owned files, inserts imports, then prunes disconnected
-loader ancestors. Optional legacy `images` entries are `{ "name": "input.png",
-"image": "<base64>" }`, must match the `image` or `file` input of at least one node
-(such as `LoadImage` or `LoadImageMask`), and are rewritten to owned staging paths
-in every node that names them. They are not an arbitrary filename-upload interface.
+Each `media.inputs` entry is `{"node_id": "consumer", "input_name": "socket", "artifact_id": "artifact-id"}`.
+
+- It replaces an existing consumer input with a generated import link; every artifact must be used, and destinations cannot repeat.
+- The executor verifies bytes/checksums, stages owned files, inserts imports, then prunes disconnected loader ancestors.
+
+Optional legacy `images` entries are `{ "name": "input.png", "image": "<base64>" }`.
+
+- Each must match the `image` or `file` input of at least one node (such as `LoadImage` or `LoadImageMask`).
+- They are rewritten to owned staging paths in every node that names them. They are not an arbitrary filename-upload interface.
 
 The returned `media` object has exactly `version`, `profile`, `request_id`,
 `bindings`, `artifacts`, and `items`:
@@ -155,59 +155,69 @@ The returned `media` object has exactly `version`, `profile`, `request_id`,
 - `items`: `{ "binding_id": "...", "item_index": 0, "artifact_id": "..." }`
   records covering every index exactly once, ordered by `item_index` when decoded.
 
-All identity, completeness, type, size, and checksum checks must pass; do not
-consume a partial result. The internal history transport `comfy-file` is local
-only and must not be returned to the master. The executor reads validated
-`media_exports` history records and bounded `/view` payloads before constructing
-the external envelope. [contract.py](contract.py) is the schema authority.
+- All identity, completeness, type, size, and checksum checks must pass; do not consume a partial result.
+- The internal history transport `comfy-file` is local only and must not be returned to the master.
+- The executor reads validated `media_exports` history records and bounded `/view` payloads before constructing the external envelope.
+
+</details>
 
 ## Internal image-list values
 
-Image-list End uses sparse `value_1` … `value_10` bindings of kind `VALUE`.
-These are internal exports, not new Collector sockets. `value-v1` descriptors
-preserve BOOLEAN, arbitrary-size INT, finite binary64 FLOAT, STRING, IMAGE and
-MASK distinctly; tensors/text reuse exact native codecs. Each binding returns
-exactly one value. Only explicit End overrides are exported; the master rebuilds
-unchanged values from its source items. Compression of the main IMAGE never
-changes value-tensor fidelity.
+Image-list End uses these internal `VALUE` exports for its overrides. Deploy the complete updated bridge, including `value_codec.py`, before using End overrides.
 
-Deploy the complete updated bridge, including `value_codec.py`, before using
-End overrides. `MediaImportV1` retains its original five output positions and
-appends the internal wildcard VALUE output at slot 5. Older bridge installations
-do not support these bindings; ordinary provider health checks do not verify
-this support. Request/result size limits still apply.
+<details>
+<summary>Value bindings and compatibility</summary>
+
+- Image-list End uses sparse `value_1` … `value_10` bindings of kind `VALUE`. These are internal exports, not new Collector sockets.
+- `value-v1` descriptors preserve BOOLEAN, arbitrary-size INT, finite binary64 FLOAT, STRING, IMAGE and MASK distinctly; tensors/text reuse exact native codecs.
+- Each binding returns exactly one value. Only explicit End overrides are exported; the master rebuilds unchanged values from its source items.
+- Compression of the main IMAGE never changes value-tensor fidelity.
+- `MediaImportV1` retains its original five output positions and appends the internal wildcard VALUE output at slot 5.
+- Older bridge installations do not support these bindings; ordinary provider health checks do not verify this support.
+- Request/result size limits still apply.
+
+</details>
 
 ## Optional image return encoding
 
-IMAGE `MediaExportV1` nodes may also contain literal `transfer_format` and
-`transfer_quality` controls. The **bridge-level defaults** are `exact` and `90`;
-generic callers that omit the controls retain that representation. Other media
-exports must not carry image controls. Callers should not alter binding identity
-metadata.
+IMAGE exports can be compressed. The bridge-level default is `exact`; the Collector's own default is `legacy_png`, sent to the bridge as `png`. Missing encoders fail without automatic fallback.
 
-The **Collector default is different**: its saved widget value remains
-`legacy_png` with quality `90`. For a `comfy-media-v1` pool, the master compiler
-maps that value to an explicit `png` export, so normal serverless image returns
-use compressed 8-bit PNG. `exact` is opt-in at the Collector. Other selected
-formats are unchanged. Direct workers also support opt-in exact IMAGE transport;
-an older master rejection is an error, not an 8-bit retry. A Collector requesting
-`exact` cannot dispatch to a `legacy-image-v1` pool.
+- Copy/update the complete bridge directory on both sides, including `image_transfer.py` and `image_codec.py`.
+- Pillow and the selected CPU/software PyAV codec must be available; missing encoders fail without automatic fallback.
 
-Formats: `exact`, `legacy_png`, `png`, `ffv1`, `jpeg`, `webp`, `h264`,
-`h265` (**experimental**), `av1`.
-`exact` preserves float tensor bits. The image/video codecs quantize RGB/grayscale
-to 8-bit; PNG/FFV1 are lossless at that precision, while the other codecs are
-lossy. Quality is an integer 1–100 and affects only lossy formats. IMAGE batch
-order, shape and channel count are retained, and alpha is not discarded.
-Native VIDEO/MASK/AUDIO/STRING bridge values still use their original exact codecs;
-the image-format controls do not add those sockets to the Collector.
+<details>
+<summary>Controls, defaults and formats</summary>
 
-Copy/update the complete bridge directory on both sides, including
-`image_transfer.py` and `image_codec.py`. Pillow and the selected CPU/software
-PyAV codec must be available; missing encoders fail without automatic fallback.
-Compressed IMAGE artifacts use `image-transfer-v1`; decode through the shared
-`codec.decode_payload`, which enforces payload and decoded-shape limits.
+**Controls**
+
+- IMAGE `MediaExportV1` nodes may also contain literal `transfer_format` and `transfer_quality` controls.
+- The **bridge-level defaults** are `exact` and `90`; generic callers that omit the controls retain that representation.
+- Other media exports must not carry image controls. Callers should not alter binding identity metadata.
+
+**Collector default**
+
+- The **Collector default is different**: its saved widget value remains `legacy_png` with quality `90`.
+- For a `comfy-media-v1` pool, the master compiler maps that value to an explicit `png` export, so normal serverless image returns use compressed 8-bit PNG.
+- `exact` is opt-in at the Collector. Other selected formats are unchanged.
+- Direct workers also support opt-in exact IMAGE transport; an older master rejection is an error, not an 8-bit retry.
+- A Collector requesting `exact` cannot dispatch to a `legacy-image-v1` pool.
+
+**Formats**
+
+- `exact`, `legacy_png`, `png`, `ffv1`, `jpeg`, `webp`, `h264`, `h265` (**experimental**), `av1`.
+- `exact` preserves float tensor bits.
+- The image/video codecs quantize RGB/grayscale to 8-bit; PNG/FFV1 are lossless at that precision, while the other codecs are lossy.
+- Quality is an integer 1–100 and affects only lossy formats.
+- IMAGE batch order, shape and channel count are retained, and alpha is not discarded.
+- Native VIDEO/MASK/AUDIO/STRING bridge values still use their original exact codecs; the image-format controls do not add those sockets to the Collector.
+
+**Decoding**
+
+- Compressed IMAGE artifacts use `image-transfer-v1`; decode through the shared `codec.decode_payload`, which enforces payload and decoded-shape limits.
+
 See [image transfer choices](../docs/serverless-media.md#image-return-format-and-quality).
+
+</details>
 
 ## Transport budgets and ownership
 
@@ -230,7 +240,8 @@ See [image transfer choices](../docs/serverless-media.md#image-return-format-and
   does not provide SSRF protection. No downloader is installed by default.
 - Optional **async** `publish(metadata, payload)` uploads the exact `bytes` and
   returns exactly `{"type": "url", "url": "https://...", "expires_at": "..."}`.
-  `metadata` is the artifact record without `transport`. Expiry must be a future,
+  `metadata` is the artifact record without `transport`.
+- Expiry must be a future,
   timezone-aware ISO timestamp; URLs use HTTPS port 443, no userinfo/fragment,
   and at most 8192 characters. Keep objects available long enough for collection.
   The callback/operator owns upload credentials, object expiry and cleanup,
@@ -245,25 +256,25 @@ blocks the event loop cannot be hard-timed-out by this executor.
 
 ## Cancellation, quarantine, and file retention
 
-`timeout_seconds` covers staging, submission, polling, downloads and publication.
-On failure/cancellation, there is a separate **10-second callback-drain grace**
-and, when needed, a **10-second prompt-reconciliation grace**. These are recovery
-allowances, not evidence that execution stopped. Ambiguous `/prompt` submission
-is never retried. An identified pending prompt may be deleted from `/queue`,
-with exact read-back; running prompts are never sent `/interrupt`. The pinned
-core route has a snapshot/global-interrupt race even when given a prompt ID.
+- `timeout_seconds` covers staging, submission, polling, downloads and publication.
+- On failure/cancellation, there is a separate **10-second callback-drain grace** and, when needed, a **10-second prompt-reconciliation grace**. These are recovery allowances, not evidence that execution stopped.
+- Ambiguous `/prompt` submission is never retried.
+- An identified pending prompt may be deleted from `/queue`, with exact read-back; running prompts are never sent `/interrupt`. The pinned core route has a snapshot/global-interrupt race even when given a prompt ID.
 
-`MediaExecutionUncertain` means prompt acceptance/termination **or callback
-teardown** is unconfirmed. Even successful terminal Comfy history is insufficient
-if an async downloader/publisher ignores cancellation. The bridge retains input
-and exporter files in that case; late callback exit does not automatically
-remove retained files. Before accepting another job on that environment:
+`MediaExecutionUncertain` means prompt acceptance/termination **or callback teardown** is unconfirmed. Even successful terminal Comfy history is insufficient if an async downloader/publisher ignores cancellation. The bridge retains input and exporter files in that case; late callback exit does not automatically remove retained files.
+
+Before accepting another job on that environment:
 
 1. Quarantine it and stop new intake; do not automatically resubmit the request.
 2. Reconcile the local prompt and all readers, or terminate the owning execution
    environment when their termination cannot be established.
 3. Only then clean retained files and allow reuse/replacement. A provider terminal
    job status alone cannot certify a surviving local Comfy process or callback.
+
+Pass `temp_dir` (the endpoint ComfyUI's temp root) unless the environment is replaced after each job: ComfyUI clears its temp directory only when it starts, so a long-lived endpoint worker keeps every job's exporter files until it restarts.
+
+<details>
+<summary>Which files are kept or removed</summary>
 
 Staged inputs use random exclusive files under
 `input_dir/distributed-media-v1/<sha256(request_id)>/`. Cleanup removes only files
@@ -279,12 +290,12 @@ unidentifiable files are not claimed; directories and all unidentified leftovers
 remain lifecycle-owned. This is not a temp-directory sweep. Independently decoded
 VIDEO objects do not depend on either staging or exporter files.
 
-ComfyUI clears its temp directory only when it starts, so a long-lived endpoint
-worker keeps every job's exporter files until it restarts. Pass `temp_dir` (the
-endpoint ComfyUI's temp root, e.g. `<ComfyUI>/temp`, or `<--temp-directory>/temp`)
-unless the environment is replaced after each job. The configured root may sit
+The endpoint ComfyUI's temp root is, for example, `<ComfyUI>/temp`, or
+`<--temp-directory>/temp`. The configured root may sit
 under a symlink such as `/workspace -> /runpod-volume`: it is resolved once per
 invocation, and nothing below it is followed.
+
+</details>
 
 This guide describes the source contract, not a test result. No live provider/GPU
 validation is claimed, and this directory is not a turnkey provider deployment.

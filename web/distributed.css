@@ -297,67 +297,68 @@
 }
 
 /* ---- Nodes 2.0 Theme ---- */
+/* Dark surfaces: the light theme keeps its own, so its dark text stays readable. */
 
-.distributed-panel--nodes2 .dist-card {
+.distributed-panel--nodes2:not(.distributed-panel--light) .dist-card {
     background: var(--p-surface-800, #1e1e1e);
     border: 1px solid var(--p-surface-700, #2c2c2c);
     border-radius: 8px;
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 }
 
-.distributed-panel--nodes2 .dist-card--blueprint {
+.distributed-panel--nodes2:not(.distributed-panel--light) .dist-card--blueprint {
     border: 2px dashed var(--p-surface-600, #404040);
     background: rgba(255, 255, 255, 0.015);
     box-shadow: none;
 }
 
-.distributed-panel--nodes2 .dist-card--add {
+.distributed-panel--nodes2:not(.distributed-panel--light) .dist-card--add {
     border: 1px dashed var(--p-surface-600, #404040);
     background: transparent;
     box-shadow: none;
 }
 
-.distributed-panel--nodes2 .dist-card__left-col {
+.distributed-panel--nodes2:not(.distributed-panel--light) .dist-card__left-col {
     border-right-color: var(--p-surface-700, #2c2c2c);
     background: var(--p-surface-900, #131313);
 }
 
-.distributed-panel--nodes2 .dist-info-box {
+.distributed-panel--nodes2:not(.distributed-panel--light) .dist-info-box {
     background-color: var(--p-surface-700, #2c2c2c);
     color: var(--p-text-muted-color, #9e9e9e);
     border-radius: 6px;
 }
 
-.distributed-panel--nodes2 .dist-form-input {
+.distributed-panel--nodes2:not(.distributed-panel--light) .dist-form-input {
     background: var(--p-surface-800, #1e1e1e);
     border-color: var(--p-surface-600, #404040);
     border-radius: 6px;
     color: var(--p-text-color, #ffffff);
 }
 
-.distributed-panel--nodes2 .worker-settings {
+.distributed-panel--nodes2:not(.distributed-panel--light) .worker-settings {
     background: var(--p-surface-900, #131313);
     border-color: var(--p-surface-700, #2c2c2c);
     border-radius: 6px;
 }
 
-.distributed-panel--nodes2 .entity-card-content--hovered {
+.distributed-panel--nodes2:not(.distributed-panel--light) .entity-card-content--hovered {
     background-color: var(--p-surface-700, #2c2c2c) !important;
 }
 
-.distributed-panel--nodes2 .placeholder-card--blueprint {
+.distributed-panel--nodes2:not(.distributed-panel--light) .placeholder-card--blueprint {
     border-color: var(--p-surface-600, #404040) !important;
 }
 
-.distributed-panel--nodes2 .placeholder-card--blueprint.is-hovered {
+.distributed-panel--nodes2:not(.distributed-panel--light) .placeholder-card--blueprint.is-hovered {
     border-color: var(--p-surface-500, #555555) !important;
 }
 
-.distributed-panel--nodes2 .placeholder-card--add {
+.distributed-panel--nodes2:not(.distributed-panel--light) .placeholder-card--add {
     border-color: var(--p-surface-600, #404040) !important;
 }
 
-.distributed-panel--nodes2 .placeholder-card--add.is-hovered {
+.distributed-panel--nodes2:not(.distributed-panel--light) .placeholder-card--add.is-hovered {
     border-color: var(--p-surface-500, #555555) !important;
 }
 

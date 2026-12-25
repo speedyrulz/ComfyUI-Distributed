@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TIMEOUTS } from "../../web/constants.js";
 import { createLogModal } from "../../web/ui/logModal.js";
+import { installFakeDom } from "./fakeDom.js";
 
 function fakeElement(tagName) {
     const listeners = {};
@@ -120,6 +121,56 @@ describe("log modal keyboard use", () => {
         document.activeElement = { tagName: "BODY" };                   // focus escaped to the page
         press("Tab");
         expect(document.activeElement).toBe(refresh);
+        modal.unmount();
+    });
+});
+
+describe("log modal text selection", () => {
+    let dom;
+    let originalRaf;
+    let selection;
+
+    beforeEach(() => {
+        dom = installFakeDom();
+        originalRaf = globalThis.requestAnimationFrame;
+        globalThis.requestAnimationFrame = () => 0;
+        selection = { isCollapsed: true, anchorNode: null, focusNode: null };
+        vi.stubGlobal("getSelection", () => selection);
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        globalThis.requestAnimationFrame = originalRaf;
+        dom.restore();
+    });
+
+    function open(content) {
+        const modal = createLogModal();
+        modal.mount(document.body, { workerName: "GPU 1", logData: { content }, fetchLog: vi.fn() });
+        const body = document.getElementById("distributed-log-content");
+        // Stands for the text node a selection lives in: replacing the text removes it.
+        const text = document.createElement("span");
+        body.appendChild(text);
+        return { modal, body, text };
+    }
+
+    it("leaves the text in place when a refresh brings nothing new", () => {
+        const { modal, body, text } = open("Traceback");
+        modal.update({ content: "Traceback" });
+        expect(text.parentNode).toBe(body);
+        modal.unmount();
+    });
+
+    it("waits with new lines while log text is selected, then shows them", () => {
+        const { modal, body, text } = open("Traceback");
+        selection = { isCollapsed: false, anchorNode: text, focusNode: text };
+        modal.update({ content: "Traceback\nmore" });
+        expect(text.parentNode).toBe(body);
+        expect(body.textContent).toBe("Traceback");
+
+        selection = { isCollapsed: true, anchorNode: text, focusNode: text };
+        modal.update({ content: "Traceback\nmore" });
+        expect(body.textContent).toBe("Traceback\nmore");
         modal.unmount();
     });
 });

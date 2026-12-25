@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getWorkerUrl, stopWorker } from "../../web/workerLifecycle.js";
+import { getWorkerUrl, stopWorker, updateWorkerControls } from "../../web/workerLifecycle.js";
 
 
 describe("workerLifecycle URL wiring", () => {
@@ -69,6 +69,32 @@ describe("stopWorker failure replies", () => {
         };
         return { extension, stopBtn, managed, statuses };
     }
+
+    it("keeps Stop busy through a status poll, so it is not sent twice", async () => {
+        const h = setup("unused");
+        let finish;
+        h.extension.api.stopWorker = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+        h.extension.state.getWorker = (id) => ({ managed: h.managed.get(id) });
+        h.extension.state.getWorkerStatus = () => ({ online: true });
+        h.stopBtn.style = {};
+        h.stopBtn.classList.toggle = vi.fn();
+        document.getElementById = (id) => (id === "stop-w1" ? h.stopBtn : id === "controls-w1" ? {} : null);
+
+        const stopping = stopWorker(h.extension, "w1");
+        updateWorkerControls(h.extension, "w1");
+
+        expect(h.stopBtn.disabled).toBe(true);
+        expect(h.stopBtn.textContent).toBe("Stopping…");
+        await stopWorker(h.extension, "w1");
+        expect(h.extension.api.stopWorker).toHaveBeenCalledTimes(1);
+
+        finish({});
+        await stopping;
+        h.managed.set("w1", { pid: 1 });
+        updateWorkerControls(h.extension, "w1");
+        expect(h.stopBtn.disabled).toBe(false);
+        expect(h.stopBtn.textContent).toBe("Stop");
+    });
 
     it("treats 409 'Worker already stopped' as not running and marks the worker offline", async () => {
         const h = setup("Worker already stopped");

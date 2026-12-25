@@ -10,6 +10,8 @@ from .job_models import BaseJobState, ImageJobState, TileJobState
 
 # Configure maximum payload size (50MB default, configurable via environment variable)
 MAX_PAYLOAD_SIZE = int(os.environ.get('COMFYUI_MAX_PAYLOAD_SIZE', str(50 * 1024 * 1024)))
+# How many closed job ids to remember, so a worker that arrives late does not wait for them
+MAX_FINISHED_JOBS = 1000
 
 
 def ensure_tile_jobs_initialized():
@@ -28,6 +30,8 @@ def ensure_tile_jobs_initialized():
         for job_id in invalid_job_ids:
             debug_log(f"Removing invalid job state for {job_id}")
             del prompt_server.distributed_pending_tile_jobs[job_id]
+    if not hasattr(prompt_server, 'distributed_finished_tile_jobs'):
+        prompt_server.distributed_finished_tile_jobs = {}
     return prompt_server
 
 
@@ -46,6 +50,7 @@ async def _init_job_queue(
         if multi_job_id in prompt_server.distributed_pending_tile_jobs:
             debug_log(f"Queue already exists for {multi_job_id}")
             return
+        prompt_server.distributed_finished_tile_jobs.pop(multi_job_id, None)
 
         if mode == 'dynamic':
             job_data = ImageJobState(multi_job_id=multi_job_id)
@@ -177,4 +182,8 @@ async def _cleanup_job(multi_job_id):
     async with prompt_server.distributed_tile_jobs_lock:
         if multi_job_id in prompt_server.distributed_pending_tile_jobs:
             del prompt_server.distributed_pending_tile_jobs[multi_job_id]
+            finished = prompt_server.distributed_finished_tile_jobs
+            finished[multi_job_id] = True
+            if len(finished) > MAX_FINISHED_JOBS:
+                del finished[next(iter(finished))]  # the oldest
             debug_log(f"Cleaned up job {multi_job_id}")

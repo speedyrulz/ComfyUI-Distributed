@@ -13,6 +13,7 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 - **Participating**: Master renders alongside workers, useful when you want every available GPU.
 - **Orchestrator-only**: Master sends jobs to selected workers but skips local rendering. Enable this by opening the Distributed panel and unchecking the master toggle. The master card will display *“Master disabled: running as orchestrator only.”*
 - **Fallback**: If orchestrator-only is enabled but no workers remain selected, the master automatically re-enables execution to guarantee the workflow still runs. The UI shows a green *“Master fallback execution active”* badge so you know work is executing locally again.
+- **Refused runs**: An orchestrator-only master does not sample. If a node after the Collector needs a sampler's output from before it, the run is refused with an error. Send that result through a Distributed Collector, or let the master take part.
 
 ### Types of Workers
 
@@ -20,6 +21,13 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 - **Remote workers**: GPUs on different computers within your network
 - **Cloud workers**: GPUs hosted on cloud services like Runpod
 - **Serverless workers**: Runpod Serverless endpoints that start on demand; see [Serverless workers](serverless-workers.md)
+
+### Workers shown as "Not checked"
+
+If the master's ComfyUI runs with `--offline` or `--disable-api-nodes`, its page cannot reach workers directly:
+
+- The panel shows them as **Not checked**. Runs still use the workers ComfyUI can reach.
+- Panel buttons that call workers directly, such as **Clear worker VRAM**, fail on them. Open each worker's own ComfyUI page, or restart the master without that option.
 
 ## Local workers
 
@@ -84,7 +92,9 @@ For faster result transfers and lower bandwidth usage, see [Compressed Result Tr
 📺 [Watch Tutorial](https://www.youtube.com/watch?v=wxKKWMQhYTk)
 
 **On Runpod:**
-> If using your own template, launch ComfyUI with `--listen --enable-cors-header` and clone `ComfyUI-Distributed` into `custom_nodes`. ⚠️ **Required!**
+> If using your own template, launch ComfyUI with `--listen --enable-cors-header` and clone `ComfyUI-Distributed` into `custom_nodes`. ⚠️ **Required!** Use the same version as on the master; for this fork that is `https://github.com/speedyrulz/ComfyUI-Distributed.git`.
+>
+> The pod template below is published by the upstream project and has not been checked against this fork.
 
 1. Register a [Runpod](https://get.runpod.io/0bw29uf3ug0p) account.
 2. On Runpod, go to Storage > New Network Volume and create a volume that will store the models you need. Start with 40 GB, you can always add more later. Learn more [about Network Volumes](https://docs.runpod.io/pods/storage/create-network-volumes).
@@ -113,6 +123,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 2. **Open** the Distributed panel (sidebar on the left).
 3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
+   - For your own reverse proxy or named tunnel, enter the master's host with `https://` (for example `https://comfy.example.com`); the address is kept and workers call it as written.
 > ℹ️ Cloudflare tunnels create secure connections without exposing ports directly to the internet and are required for Cloud Workers.
 4. **Click** **Add worker**.
 5. **Choose** "Cloud".
@@ -140,6 +151,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 2. **Open** the Distributed panel (sidebar on the left).
 3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
+   - For your own reverse proxy or named tunnel, enter the master's host with `https://` (for example `https://comfy.example.com`); the address is kept and workers call it as written.
 4. **Click** **Add worker**.
 5. **Choose** "Cloud".
 6. **Configure** your cloud worker:

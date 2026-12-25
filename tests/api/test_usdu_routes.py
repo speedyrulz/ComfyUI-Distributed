@@ -213,6 +213,7 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         usdu_routes._prompt_server_holder["value"] = types.SimpleNamespace(
             distributed_tile_jobs_lock=asyncio.Lock(),
             distributed_pending_tile_jobs={},
+            distributed_finished_tile_jobs={},
         )
 
     async def test_heartbeat_updates_worker_status(self):
@@ -420,6 +421,26 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(endpoint=endpoint.__name__, payload=payload, headers=headers):
                 response = await endpoint(_FakeRequest(post_payload=payload, headers=headers))
                 self.assertEqual(response.status, 400)
+
+    async def test_images_for_an_unknown_job_are_refused_before_they_are_decoded(self):
+        cases = [
+            (usdu_routes.submit_tiles_endpoint, "_parse_tiles_from_form", {"batch_size": "1"}),
+            (usdu_routes.submit_image_endpoint, "_decode_full_image_sync",
+             {"image_idx": "0", "full_image": _UploadField(_tiny_png_bytes())}),
+        ]
+        for endpoint, decoder, fields in cases:
+            with self.subTest(endpoint=endpoint.__name__), patch.object(usdu_routes, decoder) as decode:
+                response = await endpoint(_FakeRequest(post_payload={
+                    "multi_job_id": "gone", "worker_id": "worker-a", **fields}))
+                self.assertEqual(response.status, 404)
+                self.assertIn("Job not found", response.payload["message"])
+                decode.assert_not_called()
+
+    async def test_job_status_tells_a_closed_job_from_one_that_is_not_open_yet(self):
+        usdu_routes._prompt_server_holder["value"].distributed_finished_tile_jobs["closed"] = True
+        for job_id, finished in (("closed", True), ("not-yet", False)):
+            response = await usdu_routes.job_status_endpoint(_FakeRequest(query={"multi_job_id": job_id}))
+            self.assertEqual(response.payload, {"ready": False, "finished": finished})
 
     async def test_job_status_endpoint_reports_ready(self):
         prompt_server = usdu_routes._prompt_server_holder["value"]

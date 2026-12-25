@@ -29,6 +29,17 @@ describe("automatic local worker ports", () => {
         };
     }
 
+    it("changes nothing when the saved config could not be loaded", async () => {
+        const extension = makeExtension({ recommended_ip: "192.168.1.5" });
+        extension.configLoadError = "HTTP 502";
+        await detectMasterIP(extension);
+        expect(extension.api.updateWorker).not.toHaveBeenCalled();
+        expect(extension.api.updateSetting).not.toHaveBeenCalled();
+        expect(extension.api.updateMaster).not.toHaveBeenCalled();
+        // Left unset, so the next panel render tries again.
+        expect(extension.networkInfoLoaded).toBeUndefined();
+    });
+
     it("uses server-allocated ports, not hardcoded ports or the browser proxy port", async () => {
         const extension = makeExtension();
         await detectMasterIP(extension);

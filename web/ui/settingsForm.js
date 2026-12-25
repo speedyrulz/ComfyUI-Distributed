@@ -232,6 +232,11 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     // Busy while saving, so a second press cannot send the settings twice.
     const saveBtn = ui.createButton("Save", async () => {
         if (saveBtn.disabled) return;
+        // Disabling drops keyboard focus: move it to the card's settings row, which a redraw keeps.
+        const row = document.activeElement === saveBtn
+            ? saveBtn.closest?.(".dist-card")?.querySelector("[aria-expanded]")
+            : null;
+        row?.focus();
         saveBtn.disabled = true;
         saveBtn.textContent = "Saving…";
         try {
@@ -239,6 +244,8 @@ export function createWorkerSettingsForm(ui, extension, worker) {
         } finally {
             saveBtn.disabled = false;
             saveBtn.textContent = "Save";
+            // Not redrawn (the save failed): give focus back to the button.
+            if (row && saveBtn.isConnected && document.activeElement === row) saveBtn.focus();
         }
     }, "background-color: #4a7c4a;");
     saveBtn.style.cssText = BUTTON_STYLES.base + BUTTON_STYLES.success;

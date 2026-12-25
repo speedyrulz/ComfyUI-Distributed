@@ -101,7 +101,10 @@ def assert_item_execution(prompt, index):
     assert len(running) == 1, running
     entry = running[0]
     if WORKER:
-        assert entry[1] == context.prompt_id and entry[2] == prompt
+        assert entry[1] == context.prompt_id and entry[2] == {
+            # ComfyUI adds is_changed to the executing copy only, never to the queued prompt.
+            node_id: {key: value for key, value in node.items() if key != 'is_changed'}
+            for node_id, node in prompt.items()}
         assert entry[4] == ['4'], entry[4]
     else:
         assert ALLOW_MASTER, 'per-item node ran on delegate-only master'

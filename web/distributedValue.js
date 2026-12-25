@@ -19,7 +19,7 @@ async function fetchWorkers() {
         const resp = await fetch(ENDPOINTS.CONFIG);
         if (!resp.ok) return [];
         const config = await resp.json();
-        return filterEnabledWorkers(config.workers);
+        return Array.isArray(config.workers) ? config.workers : [];
     } catch {
         return [];
     }
@@ -326,9 +326,10 @@ function createDynamicDefaultWidget(node, inputType, comboOptions, targetChanged
 
 function getWorkerInitialValue(node, store, key, workerId, inputType, comboOptions) {
     const byWorkerId = store?._by_worker_id;
-    const saved = (byWorkerId && workerId && byWorkerId[workerId] != null)
-        ? byWorkerId[workerId]
-        : store[key];
+    // A positional value may belong to another worker. Use it only when the ids name
+    // no configured worker: an older workflow, or one saved for other workers.
+    const namesMyWorkers = (node._dvAllWorkers || []).some((w) => byWorkerId?.[w.id] != null);
+    const saved = namesMyWorkers ? byWorkerId[workerId] : store[key];
     if (saved == null) {
         // A worker without its own value uses the default. For text, empty means that.
         const isText = inputType === "STRING" || (inputType === "COMBO" && !comboOptions?.length);
@@ -412,7 +413,7 @@ function createWorkerWidgets(node, workers, inputType, comboOptions) {
 
 function rebuildWidgets(node) {
     hideRawWidgets(node);
-    const workers = node._dvWorkers || [];
+    const workers = filterEnabledWorkers(node._dvAllWorkers);
     const store = readWorkerStore(node);
     const detected = detectTargetType(node);
     const disconnected = !detected.connected;
@@ -445,7 +446,7 @@ function rebuildWidgets(node) {
 
 function refreshNodeWorkers(node, workers) {
     if (!node || !node.graph) return;
-    node._dvWorkers = workers;
+    node._dvAllWorkers = workers;
     rebuildWidgets(node);
 }
 
@@ -461,12 +462,8 @@ function attachWorkersChangedListener() {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
 
     window.addEventListener(WORKERS_CHANGED_EVENT, (event) => {
-        const changedWorkers = filterEnabledWorkers(event?.detail?.workers);
-        if (changedWorkers.length > 0 || Array.isArray(event?.detail?.workers)) {
-            void refreshTrackedNodes(changedWorkers);
-            return;
-        }
-        void refreshTrackedNodes();
+        const workers = event?.detail?.workers;
+        void refreshTrackedNodes(Array.isArray(workers) ? workers : null);
     });
 
     workersChangedListenerAttached = true;
@@ -480,7 +477,7 @@ app.registerExtension({
         try {
             attachWorkersChangedListener();
             trackedNodes.add(node);
-            node._dvWorkers = await fetchWorkers();
+            node._dvAllWorkers = await fetchWorkers();
             rebuildWidgets(node);
 
             const originalOnConnectionsChange = node.onConnectionsChange;

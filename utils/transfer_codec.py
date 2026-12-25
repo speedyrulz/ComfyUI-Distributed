@@ -28,6 +28,7 @@ so the lossless formats reproduce the legacy master tensors bit-for-bit.
 import io
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
@@ -359,6 +360,23 @@ def decode_video(data, width, height, expected_frames=None):
 # Chunking
 # --------------------------------------------------------------------------- #
 
+STILL_THREADS = min(8, os.cpu_count() or 1)
+
+
+def _map_stills(function, items):
+    """Like ``map``, on a few threads: Pillow releases the GIL while it codes a frame.
+
+    Works through ``items`` in small batches, so the results waiting to be used
+    never pile up.
+    """
+    if STILL_THREADS < 2 or len(items) < 2:
+        yield from map(function, items)
+        return
+    with ThreadPoolExecutor(STILL_THREADS) as pool:
+        for start in range(0, len(items), STILL_THREADS):
+            yield from pool.map(function, items[start:start + STILL_THREADS])
+
+
 def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
     """Yield transfer chunks for a uint8 frame batch [B,H,W,3].
 
@@ -416,8 +434,8 @@ def encode_chunks(frames, fmt, quality, max_chunk_bytes, max_frame_bytes=None):
     if fmt in IMAGE_FORMATS:
         frame_cap = min(MAX_IMAGE_CHUNK_FRAMES, frame_cap)
         start, parts, size = 0, [], 0
-        for i in range(total):
-            data = encode_image_frame(frames[i], fmt, quality)
+        encoded = _map_stills(lambda i: encode_image_frame(frames[i], fmt, quality), range(total))
+        for i, data in enumerate(encoded):
             if len(data) > max_frame_bytes:
                 raise _too_large(i, len(data))
             if parts and (len(parts) >= frame_cap or size + len(data) > max_chunk_bytes):
@@ -507,7 +525,7 @@ def decode_chunk(envelope, parts):
     if fmt in IMAGE_FORMATS:
         if len(parts) != count:
             raise TransferCodecError(f"expected {count} image parts, got {len(parts)}")
-        frames = [decode_image_frame(p, expected_size=(width, height)) for p in parts]
+        frames = list(_map_stills(lambda p: decode_image_frame(p, expected_size=(width, height)), parts))
         if channels == 4:
             frames = [_with_opaque_alpha(f) for f in frames]
     else:

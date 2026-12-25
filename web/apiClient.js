@@ -20,6 +20,28 @@ async function errorFromResponse(response) {
     return error;
 }
 
+// ComfyUI started with --offline or --disable-api-nodes sends a
+// Content-Security-Policy that stops this page calling any other host or port.
+const cspBlockedOrigins = new Set();
+globalThis.document?.addEventListener?.("securitypolicyviolation", (event) => {
+    if (!String(event.effectiveDirective).startsWith("connect-src")) return;
+    try {
+        cspBlockedOrigins.add(new URL(event.blockedURI).origin);
+    } catch {
+        // Not a URL: there is no address to remember.
+    }
+});
+
+export async function isBlockedByCsp(url) {
+    // The browser reports the violation just after the fetch has already failed.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    try {
+        return cspBlockedOrigins.has(new URL(url).origin);
+    } catch {
+        return false;
+    }
+}
+
 export function createApiClient(baseUrl) {
     const normalizedBaseUrl = normalizeWorkerUrl(baseUrl);
 
@@ -246,6 +268,11 @@ export function createApiClient(baseUrl) {
                     status: response.status,
                     queueRemaining: Math.max(0, queueRemaining),
                 };
+            } catch (error) {
+                if (error?.name === "TypeError" && await isBlockedByCsp(normalizedWorkerUrl)) {
+                    return { ok: false, blocked: true, status: null, queueRemaining: null };
+                }
+                throw error;
             } finally {
                 clearTimeout(timeoutId);
             }
