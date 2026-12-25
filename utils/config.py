@@ -241,6 +241,9 @@ def _replace_with_retry(src, dst):
 
 def _write_config_file(path, saved_config):
     """Atomically write JSON via a unique temp file in the target directory."""
+    if os.path.islink(path):
+        # Replace the linked file (e.g. on a persistent volume), not the link.
+        path = os.path.realpath(path)
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp_path = tempfile.mkstemp(
         prefix=f"{os.path.basename(path)}.", suffix=".tmp", dir=directory

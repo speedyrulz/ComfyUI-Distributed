@@ -14,7 +14,7 @@ except ImportError:  # pragma: no cover - psutil ships with ComfyUI installs
 
 from ..constants import TUNNEL_START_TIMEOUT
 from ..logging import debug_log
-from ..network import get_server_port, normalize_host
+from ..network import get_server_host, get_server_port, normalize_host
 from ..process import get_process_create_time, get_process_start_id, open_verified_process, terminate_process
 from .binary import ensure_binary
 from .process_reader import ProcessReader
@@ -181,7 +181,8 @@ class CloudflareTunnelManager:
                 "tunnel",
                 "--no-autoupdate",
                 "--url",
-                f"http://127.0.0.1:{port}",
+                # Not always 127.0.0.1: --listen may name one specific address.
+                f"http://{get_server_host()}:{port}",
             ]
 
             debug_log(f"Starting cloudflared: {' '.join(cmd)}")
@@ -364,7 +365,15 @@ class CloudflareTunnelManager:
         if pid:
             alive = self._is_tunnel_process_alive(pid)
             if not alive and self.status == "running":
-                self.status = "stopped"
+                # A worker does not own the tunnel record, and a start or stop
+                # holding the lock is already changing it.
+                if os.environ.get("COMFYUI_IS_WORKER") or self._lock.locked():
+                    self.status = "stopped"
+                else:
+                    # Forget the dead address and put back the master host.
+                    self._stop_locked()
+                    self.last_error = "cloudflared exited unexpectedly. Start the tunnel again."
+                    pid = None
 
         return {
             "status": self.status,

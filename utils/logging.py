@@ -36,8 +36,9 @@ def is_debug_enabled():
 def debug_log(message):
     """Log debug messages only if debug is enabled in config."""
     if is_debug_enabled():
-        print(f"[Distributed] {message}")
+        print(f"[Distributed] {message}", flush=True)
 
 def log(message):
     """Always log important messages."""
-    print(f"[Distributed] {message}")
+    # A worker's stdout is a file: unflushed text is lost when it is stopped.
+    print(f"[Distributed] {message}", flush=True)

@@ -68,8 +68,15 @@ class LaunchCommandBuilder:
             inherited.append("--log-stdout")
 
         verbose = getattr(args, "verbose", None)
-        if verbose and verbose != "INFO":
-            inherited.extend(["--verbose", str(verbose)])
+        if isinstance(verbose, str):  # ComfyUI before 0.50
+            if verbose and verbose != "INFO":
+                inherited.extend(["--verbose", verbose])
+        else:
+            # (level, path) pairs. File outputs stay with the master, so a
+            # worker never writes into the master's log file.
+            for level, path in verbose or []:
+                if path is None:
+                    inherited.extend(["--verbose", level])
 
         return inherited
 

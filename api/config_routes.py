@@ -1,6 +1,7 @@
 import json
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 import server
@@ -94,9 +95,32 @@ _WORKER_FIELDS = [
     ("type", None, False),
 ]
 
+def _normalize_master_host(value):
+    """Like normalize_host, but keep an https:// address the user typed.
+
+    Without the scheme, workers would call a reverse proxy or named tunnel
+    over plain http on the ComfyUI port.
+    """
+    if isinstance(value, str):
+        try:
+            parts = urlsplit(value.strip())
+            hostname = parts.hostname or ""
+        except ValueError:
+            return normalize_host(value)
+        # Cloudflare tunnel hosts stay bare: they are treated as https anyway,
+        # and the web panel puts https:// in front of them itself.
+        if (
+            parts.scheme == "https"
+            and hostname
+            and not hostname.endswith((".trycloudflare.com", ".cloudflare.dev"))
+        ):
+            return f"https://{parts.netloc}{parts.path.rstrip('/')}"
+    return normalize_host(value)
+
+
 _MASTER_FIELDS = [
     ("name", None, False),
-    ("host", normalize_host, True),
+    ("host", _normalize_master_host, True),
     ("port", None, False),
     ("cuda_device", None, False),
     ("extra_args", None, False),

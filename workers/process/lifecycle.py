@@ -180,6 +180,11 @@ class ProcessLifecycle:
 
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = visible_devices
+        # A master started with --cuda-device or --default-device has also set
+        # these (ROCm, Ascend); inherited, they would pick the master's GPU.
+        for name in ("HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"):
+            if name in env:
+                env[name] = visible_devices
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         env["COMFYUI_MASTER_PID"] = str(os.getpid())
         env["COMFYUI_IS_WORKER"] = "1"

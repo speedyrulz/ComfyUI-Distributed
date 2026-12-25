@@ -230,6 +230,27 @@ class SaveConfigTests(unittest.TestCase):
                 parsed = json.load(fh)
         self.assertEqual(parsed["master"], data["master"])
 
+    def test_symlinked_config_file_keeps_the_link_and_updates_its_target(self):
+        for relative, exists in ((False, True), (True, False)):
+            with self.subTest(relative=relative, exists=exists), tempfile.TemporaryDirectory() as tmpdir:
+                os.mkdir(os.path.join(tmpdir, "volume"))
+                target = os.path.join(tmpdir, "volume", "stored.json")
+                link = os.path.join(tmpdir, "config.json")
+                if exists:
+                    with open(target, "w", encoding="utf-8") as fh:
+                        fh.write("{}")
+                try:
+                    os.symlink(os.path.join("volume", "stored.json") if relative else target, link)
+                except (OSError, NotImplementedError):
+                    self.skipTest("symlinks are not available")
+                data = config.get_default_config()
+                data["master"]["host"] = "kept.host"
+                with patch.object(config, "CONFIG_FILE", link):
+                    self.assertTrue(config.save_config(data))
+                self.assertTrue(os.path.islink(link))
+                with open(target, encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["master"]["host"], "kept.host")
+
 
 class _SharingViolation(PermissionError):
     """PermissionError carrying Windows ERROR_SHARING_VIOLATION on any platform."""

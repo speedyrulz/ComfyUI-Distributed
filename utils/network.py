@@ -48,6 +48,10 @@ def get_server_port():
     import server
     return server.PromptServer.instance.port
 
+def get_server_host():
+    """Get the host for reaching this ComfyUI server from this machine."""
+    return _server_host(server.PromptServer.instance)
+
 def get_server_loop():
     """Get the ComfyUI server event loop."""
     import server
