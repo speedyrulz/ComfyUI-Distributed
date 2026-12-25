@@ -44,6 +44,8 @@ class AmbiguousDispatchError(RuntimeError):
     caller must not simply resend: the job may already be running there.
     """
 
+    maybe_sent = True  # for callers that do not import this class
+
 
 class WorkerRejectedError(RuntimeError):
     """The worker answered and refused the prompt; nothing was queued there.
@@ -271,7 +273,9 @@ async def dispatch_worker_prompt(
 ):
     """Send the prepared prompt to a worker ComfyUI instance.
 
-    ``prompt_id`` asks for that id, a lowercase UUID. Only sent over HTTP, so pass ``front`` as well.
+    ``prompt_id`` asks for that id, a lowercase UUID; like ``front`` it always goes over HTTP.
+    The caller can look for the prompt under it, so an HTTP status above 500 is ambiguous as well:
+    a tunnel may answer that for a prompt the worker did accept.
     """
     worker_url = build_worker_url(worker)
     url = build_worker_url(worker, "/prompt")
@@ -296,6 +300,7 @@ async def dispatch_worker_prompt(
         use_websocket = False
     if prompt_id:
         payload["prompt_id"] = prompt_id
+        use_websocket = False
 
     if use_websocket:
         try:
@@ -348,7 +353,8 @@ async def dispatch_worker_prompt(
         # Never reached the worker: a definite failure the caller may retry.
         raise
     except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
-        if isinstance(exc, getattr(aiohttp, "ClientResponseError", ())):
+        answered = isinstance(exc, getattr(aiohttp, "ClientResponseError", ()))
+        if answered and not ("prompt_id" in payload and exc.status > 500):
             raise  # the worker answered with an error status: definite rejection
         raise AmbiguousDispatchError(
             f"Worker /prompt request failed after it may have been received ({exc}); submission status is ambiguous"
@@ -388,6 +394,8 @@ async def preflight_image_list_workers(workers, require_idle=True, timeout=3.0, 
         try:
             async with semaphore:
                 async with session.get(cap_url, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+                    if response.status > 500:  # From a tunnel or proxy that lost its worker.
+                        raise aiohttp.ClientConnectionError(f"HTTP {response.status}")
                     if response.status != 200:
                         raise RuntimeError(
                             f"Image-list worker {worker_id} does not expose the capability endpoint "
@@ -442,6 +450,8 @@ async def preflight_image_list_workers(workers, require_idle=True, timeout=3.0, 
                 check = "queue"
                 queue_url = build_worker_url(worker, "/queue")
                 async with session.get(queue_url, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+                    if response.status > 500:
+                        raise aiohttp.ClientConnectionError(f"HTTP {response.status}")
                     if response.status != 200:
                         raise RuntimeError(f"Image-list worker {worker_id} queue preflight returned HTTP {response.status}")
                     queue = await response.json()

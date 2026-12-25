@@ -81,9 +81,9 @@ def _shares(server, count, collector="3"):
     return [(entry["prompt"][2][collector]["inputs"]["worker_id"], entry["status"]["status_str"]) for entry in entries]
 
 
-def _notice(cluster):
-    """What the panel says about w1."""
-    notice = cluster.master.json("/distributed/worker_status?fresh=1")["workers"]["w1"].get("notice") or {}
+def _notice(cluster, worker_id="w1"):
+    """What the panel says about a worker."""
+    notice = cluster.master.json("/distributed/worker_status?fresh=1")["workers"][worker_id].get("notice") or {}
     return notice.get("code"), notice.get("message")
 
 

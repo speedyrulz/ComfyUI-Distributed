@@ -24,7 +24,10 @@ This document describes the **public HTTP API** added to ComfyUI-Distributed to 
   - Queues the master workflow in ComfyUI’s prompt queue.
   - If any `DistributedCollector` has `load_balance=true`, runs the prompt on one free participant.
 
-If a load-balanced worker submission loses its acknowledgement, the run is held and **not automatically retried or dropped**. Check the worker's actual execution and output before you submit a replacement, which could otherwise duplicate completed work.
+If the worker's answer to a load-balanced submission is lost, the worker may or may not have the run:
+
+- A run that waited in the queue for a free worker: the master looks for it on that worker. If the worker does not have it or stops answering, another worker [renders it](#retrying-a-lost-workers-images).
+- A run sent to an idle worker during the request itself, and any run with `settings.retry_failed_work` off: it is **not automatically retried or dropped**. Check the worker's actual execution and output before you submit a replacement, which could otherwise duplicate completed work.
 
 <details>
 <summary>How load balancing queues and holds runs</summary>
@@ -37,8 +40,9 @@ If a load-balanced worker submission loses its acknowledgement, the run is held 
 - A free worker gets the run that already blocks an orchestrator-only master, then the first waiting run in line.
 - Orchestrator-only mode: a worker that gets an upscale stays busy until the master reaches that upscale. So before an upscale is sent, every waiting run that would be left without a worker that can still free up is handed to its least busy one. This can delay the upscale's request, by the media sync timeout plus 60 seconds at most. A load-balanced run requested while an upscale is being sent to one of its workers is queued behind that upscale.
 - Prompts with `UltimateSDUpscaleDistributed` nodes or serverless workers keep the queue-depth selection instead.
+- Clearing the queue, deleting the run or interrupting it also stops a run that a worker already has, on that worker.
 
-**Lost acknowledgements**
+**Lost acknowledgements that are not retried**
 
 - The master holds the run until a result arrives or that job is found in the worker's queue/history.
 - Missing history, even on repeated checks, does not prove rejection: history may have been truncated, cleared, or lost on restart.
@@ -179,6 +183,7 @@ If `settings.websocket_orchestration=false`:
 Some runs also use HTTP in WebSocket mode:
 
 - A `DistributedCollector` with `load_balance=true` probes every worker with `GET <worker-base>/prompt` to read its queue depth, then checks the WebSocket of the chosen worker only.
+- While `settings.retry_failed_work` is on (the default), image-list items, load-balanced runs that waited for a free worker, and retries are sent with `POST <worker-base>/prompt`. Only there can the master choose the prompt ID, which it needs to find the prompt again if the answer is lost.
 - Distributed Image List runs check `GET <worker-base>/distributed/image-list/capabilities`, upload items with `POST <worker-base>/distributed/image-list/item`, and workers return results to the master's `POST /distributed/image-list/result`.
 
 Also, for collector-based flows:
@@ -336,17 +341,17 @@ Callers share one probe per worker, and a result under 0.8 seconds old is reused
 | `offline` | `skipped` | It did not answer. |
 | `missing_models` | `skipped`; `failed` with `model_preflight` `fail` | It does not have a model, or another dropdown value, that the workflow names. |
 | `rejected` | `failed`; `skipped` when load balancing goes on with another participant | It refused the prompt. |
-| `send_failed` | `failed` | The prompt could not be sent. |
+| `send_failed` | `failed` | The prompt could not be sent, or the worker could not be reached for an image-list item and got no more of that list. |
 | `maybe_accepted` | `failed` | It did not confirm the prompt and may be running it. |
-| `retrying` | `failed` | It was lost, and another worker is [rendering its images again](#retrying-a-lost-workers-images). |
-| `retried` | `failed` | It was lost, and another worker rendered its images; or it came back and sent them after all. |
-| `no_result` | `failed` | The Collector stopped waiting for its result. |
+| `retrying` | `failed` | It was lost, and another worker, or the master in an image list, is [rendering its images again](#retrying-a-lost-workers-images). |
+| `retried` | `failed` | It was lost, and its images were rendered elsewhere; or it came back and sent them after all. |
+| `no_result` | `failed` | The run stopped waiting for its result. |
 | `worker_error` | `failed` | Its run failed. |
 
 - `message` — plain text of up to 300 characters. For `rejected` and `worker_error` it can include the worker's own error text, so show it as text, not markup.
 - `models`, `models_total` — only for `missing_models`: up to 50 entries, and the full count. `folder` is the model folder, or `null` unless exactly one folder on the master has the file. `on_master` says whether the master offers the value.
 
-A new run clears the notices of the workers it requests. With several runs queued (a batch count above 1), a failure in an earlier one is still recorded, unless a later run already has its own notice for that worker. Notices are kept in memory only, so a restart of the master drops them. There is none for serverless workers, for a worker that load balancing simply did not choose, or for a run you cancel. Only Collector runs report `retrying`, `retried`, `no_result` and `worker_error`.
+A new run clears the notices of the workers it requests. With several runs queued (a batch count above 1), a failure in an earlier one is still recorded, unless a later run already has its own notice for that worker. Notices are kept in memory only, so a restart of the master drops them. There is none for serverless workers, for a worker that load balancing simply did not choose, or for a run you cancel. Only Collector runs and image lists report `retrying`, `retried` and `no_result`, and only Collector runs `worker_error`.
 
 ### `POST /distributed/worker/interrupt` and `POST /distributed/worker/clear_memory`
 
@@ -361,19 +366,35 @@ Body: `{"worker_id": "..."}`. The master posts `{}` to the worker's `/interrupt`
 
 ## Retrying a lost worker's images
 
-In a normal Collector run, when a worker crashes, restarts or can no longer be reached, the master sends its share to another worker of the same run, once. The images take the lost worker's place in the result, with the same seeds (another GPU model may give slightly different pixels). Stopping a local worker from the panel during a run counts too. The worker's card says what happened. `settings.retry_failed_work` turns this off (**Retry failed work on another GPU** in the panel); it is on by default and read when the run is queued.
+When a worker crashes, restarts or can no longer be reached, the images it was rendering are rendered again elsewhere, once:
 
-A lost worker is noticed after about the worker timeout, sooner if it restarted and has nothing else queued. A worker that answers that the run's prompt is waiting or running is waited for, however slow it is.
+| Run | What is sent again | Where |
+| --- | --- | --- |
+| Collector run | The worker's whole share, even if part of it had arrived | Another worker of the run |
+| Load-balanced run | The whole run | Another worker that could have taken it |
+| Image list | The image it was working on | Another direct worker of the list, or the master if it takes part |
 
-Changed, with the setting on or off: a Collector run gives up a worker that has not answered for the whole worker timeout, even while other workers are busy. A tunnel outage longer than the timeout therefore counts as a lost worker. If the worker comes back and delivers first, its images are used; none are doubled.
+The images take their usual place in the result, with the same seeds and Distributed Values (another GPU model may give slightly different pixels). If the lost worker delivers first after all, its images are used; none are doubled. Stopping a local worker from the panel during a run counts too. The worker's card says what happened. `settings.retry_failed_work` turns this off (**Retry failed work on another GPU** in the panel); it is on by default and read when the run is queued.
+
+A lost worker is noticed after about the worker timeout (at least 5 seconds in an image list), sooner if it restarted and has nothing else queued. A worker that answers that the run's prompt is waiting or running is waited for, however slow it is. A worker that is too busy to answer at all for that long, for example while it loads a large model, counts as lost.
+
+In an image list, a lost worker gets no more images of that list, even if it comes back. A worker that cannot be reached when it should get an image is left out too; that image has not started, so it can still be retried once later.
+
+While a participating master holds back a load-balanced run (see [load balancing](#what-this-adds)), it stays free for other work during the retry.
+
+Changed, with the setting on or off: a Collector run gives up a worker that has not answered for the whole worker timeout, even while other workers are busy. A tunnel outage longer than the timeout therefore counts as a lost worker.
 
 No retry happens:
 
 - after an error the worker reports, such as out of memory or an interrupt. This includes a worker that rendered but lost the connection while sending, and reports that as an error.
-- for load-balanced runs, image lists, Runpod workers, workflows with an Ultimate SD Upscale Distributed node, or a crash of the master.
-- when no other worker of the run is free to take over: the run had only one, the others have moved on to an upscale queued behind this run, or all were lost. The run then ends without the lost images, and so it does if the retry fails too.
+- on Runpod workers, neither for their work nor to take over a lost worker's.
+- for workflows with an Ultimate SD Upscale Distributed node, which replaces lost tiles itself, or after a crash of the master.
+- on the master, except in an image list it takes part in.
+- when no other worker is free to take over: the run had only one, the others have moved on to an upscale queued behind this run, or all were lost.
 
-The whole share is rendered again, even if part of it had arrived. Deleting a waiting prompt on the worker's own ComfyUI page looks like a restart, so it is retried.
+Without a retry, or when the retry fails too, a Collector run ends without the lost images, a load-balanced run ends with an error because it has none, and an image list fails as a whole.
+
+Deleting a waiting prompt on the worker's own ComfyUI page looks like a restart, so it is retried.
 
 ## Other endpoints
 

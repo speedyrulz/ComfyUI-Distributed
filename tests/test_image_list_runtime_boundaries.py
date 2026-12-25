@@ -76,7 +76,8 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 build_master_callback_url=self.callback,
                 build_worker_url=lambda worker, path='': f"http://{worker['id']}{path}",
                 get_client_session=AsyncMock(return_value=self)),
-            '.utils.logging': types.SimpleNamespace(log=self.logs.append),
+            '.utils.logging': types.SimpleNamespace(log=self.logs.append, debug_log=self.logs.append),
+            '.api.orchestration.run_notices': types.SimpleNamespace(note_job=lambda *notice: None),
         }
         for suffix, module in dependencies.items():
             sys.modules[name + suffix] = module
@@ -84,6 +85,11 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
         paths_module = importlib.util.module_from_spec(paths_spec)
         sys.modules[paths_spec.name] = paths_module
         paths_spec.loader.exec_module(paths_module)
+        runs_spec = importlib.util.spec_from_file_location(
+            name + '.api.orchestration.worker_runs', ROOT / 'api/orchestration/worker_runs.py')
+        runs_module = importlib.util.module_from_spec(runs_spec)
+        sys.modules[runs_spec.name] = runs_module
+        runs_spec.loader.exec_module(runs_module)
         self.config_module = dependencies['.utils.config']
         # Other legacy test modules replace aiohttp during collection. This
         # controlled provider fixture needs only its explicit timeout/error seam.
@@ -330,8 +336,9 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 return Response({'queue_running': [[0, 'not-our-prompt']], 'queue_pending': []})
             return original_get(url, **kwargs)
         self.rt.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        self.dispatch.side_effect = lambda *args, **kwargs: 'prompt-1'  # It never sends a result.
         with patch.object(self, 'get', side_effect=get):
-            with self.assertRaisesRegex(TimeoutError, 'liveness'):
+            with self.assertRaisesRegex(TimeoutError, 'restarted while it had item 0'):
                 await self.rt.run_image_list_job(self.create(1))
         self.assertEqual(self.cancel_requests, [
             ('http://worker/queue', {'delete': ['prompt-1']}),
@@ -339,6 +346,7 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_queue_cleanup_still_interrupts_and_reclaims_staging(self):
         self.completed = False
+        self.queue = {'queue_running': [[0, 'prompt-1']], 'queue_pending': []}
         self.config_module.get_image_list_job_timeout_seconds = lambda config=None: 0.03
         original_post = self.post
         def post(url, **kwargs):

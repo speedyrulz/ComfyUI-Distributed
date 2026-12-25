@@ -1061,6 +1061,218 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(first._prompt_queue(), self.prompt_queue)
 
 
+UPSCALE = {"9": {"class_type": "UltimateSDUpscaleDistributed", "inputs": {"multi_job_id": "later"}}}
+
+
+class HeldRunTests(unittest.IsolatedAsyncioTestCase):
+    """A run held back on a participating master, whose worker prompt is on record (worker timeout 60 s,
+    a check every 10 s), on a fake clock."""
+
+    _queue_run = LoadBalanceQueueTests._queue_run
+
+    async def asyncSetUp(self):
+        await LoadBalanceQueueTests.asyncSetUp(self)
+        self.wr = self.lb.worker_runs
+        self.now = 1000.0
+        clock = types.SimpleNamespace(monotonic=lambda: self.now)
+        sys.modules[PKG + ".utils.config"] = _module("config", get_worker_timeout_seconds=lambda: 60)
+        sys.modules[PKG + ".utils.constants"] = _module("constants", HEARTBEAT_INTERVAL=10.0)
+        self.on_worker = {"w1": {"p-w1": "running"}, "w2": {}}  # prompt id -> state; None: no answer
+        self.upscaling = set()
+        self.cancelled = []
+        self.sent = []  # (worker, slot, prompt id) of the retries
+        self.gate = asyncio.Event()  # lets the retries through
+        self.gate.set()
+        for target, name, value in (
+                (self.lb, "time", clock), (self.wr, "time", clock), (self.wr, "_read", self._read),
+                (self.wr, "_tracker", self.wr.WorkerRunTracker()), (self.wr, "cancel_worker_prompt", self._cancel)):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.lb.run_notices.reset()
+
+    async def _read(self, worker, endpoint):
+        prompts = self.on_worker[worker["id"]]
+        if prompts is None:
+            return None
+        running = [[0, "up", UPSCALE]] if worker["id"] in self.upscaling else []
+        running += [[0, prompt_id, {}] for prompt_id, state in prompts.items() if state == "running"]
+        if endpoint == "/prompt":
+            return {"exec_info": {"queue_remaining": len(running)}}
+        if endpoint == "/queue":
+            return {"queue_running": running, "queue_pending": []}
+        prompt_id = endpoint.rsplit("/", 1)[-1]
+        return {prompt_id: {"status": {"status_str": prompts[prompt_id]}}} if prompt_id in prompts else {}
+
+    async def _cancel(self, worker, prompt_id):
+        self.cancelled.append((worker["id"], prompt_id))
+        return "gone"
+
+    async def _resend(self, worker, slot, _attempt_id, prompt_id, _finished_jobs):
+        self.sent.append((worker["id"], slot, prompt_id))
+        await self.gate.wait()
+        if self.on_worker[worker["id"]] is None:
+            raise RuntimeError("refused")
+        self.on_worker[worker["id"]][prompt_id] = "running"
+        return prompt_id
+
+    async def _hold(self, resend=True, helpers=("w2",)):
+        """Run p1 on w1 as the dispatcher hands it out, and p2 waiting behind it."""
+        record = self._queue_run("p1")
+        self._queue_run("p2")
+        record.notice_run = self.lb.run_notices.Run()
+        send = record.send_to_worker
+
+        async def send_and_record(worker, payload):
+            await send(worker, payload)
+            self.wr.get_tracker().register(
+                record.job_ids, [(worker, "p-w1")], self._resend if resend else None,
+                [candidate for candidate in self.workers if candidate["id"] in helpers])
+
+        record.send_to_worker = send_and_record
+        self.remaining["w1"] = 0
+        await self.queue.run_cycle()
+        self.remaining["w1"] = 1
+        self.assertTrue(record.wait_for_result)
+        return record
+
+    async def _run(self, seconds):
+        """That many seconds of the dispatcher, one cycle each."""
+        for _ in range(seconds):
+            self.now += 1
+            await self.queue.run_cycle()
+            for _ in range(30):  # the checks and retries in the background
+                await asyncio.sleep(0)
+
+    def _notice(self):
+        entry = self.lb.run_notices.snapshot().get("w1")
+        return entry and (entry["code"], entry["message"])
+
+    async def _assert_collector_queued_once(self, record):
+        await self._run(100)
+        self.assertEqual(self.requeued, [("p1", "w1")])
+        self.assertEqual(self.prompt_queue.prompt_ids(), ["p1", "p2"])  # in its old place
+        self.assertFalse(record.requeue_pending)
+
+    async def test_a_worker_that_has_the_prompt_is_waited_for_until_it_delivers(self):
+        record = await self._hold()
+        await self._run(300)
+        self.assertEqual((self.requeued, self.sent, self.job_state_queries), ([], [], []))
+        self.queue.result_delivered("job-p1")
+        await self._assert_collector_queued_once(record)
+        self.assertEqual((self.sent, self.cancelled, self._notice()), ([], [], None))
+
+    async def test_a_lost_run_is_rendered_again_before_its_collector_is_queued(self):
+        for state, wait in (({}, 10), (None, 70)):  # restarted: the first check; silent: the worker timeout after it
+            with self.subTest(state=state):
+                await self.asyncSetUp()
+                record = await self._hold()
+                self.on_worker["w1"] = state
+                await self._run(wait - 1)
+                self.assertEqual(self.sent, [])
+                await self._run(3)
+                self.assertEqual([sent[:2] for sent in self.sent], [("w2", "w1")])
+                reason = "restarted" if state is not None else "stopped answering"
+                self.assertEqual(self._notice(), (
+                    "retrying", f"{reason}, so its images are being rendered again on Fast"))
+                # The master stays free as long as the retry renders.
+                await self._run(300)
+                self.assertEqual((self.requeued, self.prompt_queue.prompt_ids()), ([], ["p2"]))
+                self.queue.result_delivered("job-p1")
+                await self._assert_collector_queued_once(record)
+                self.assertEqual(len(self.sent), 1)
+
+    async def test_a_run_nobody_will_deliver_is_given_up(self):
+        nobody = "restarted, and no other worker of this run was free to render its images again"
+        for why, sent, message in (
+                ("second lost", 1, "restarted, and the second try on Fast failed too"),
+                ("refused", 1, "restarted, and the second try on Fast failed too"),
+                ("no helper", 0, nobody), ("upscale", 0, nobody),
+                ("setting off", 0, "sent no result in time, so the run stopped waiting for it")):
+            with self.subTest(why=why):
+                await self.asyncSetUp()
+                record = await self._hold(resend=why != "setting off", helpers=() if why == "no helper" else ("w2",))
+                self.on_worker["w1"] = {}
+                if why == "upscale":
+                    self.upscaling = {"w2"}
+                if why == "refused":
+                    self.gate.clear()
+                await self._run(12)
+                if why == "refused":
+                    self.on_worker["w2"] = None
+                    self.gate.set()
+                if why == "second lost":
+                    self.assertEqual(self.requeued, [])
+                    self.on_worker["w2"] = {}
+                await self._run(70)  # w2 still has other work, so it is asked once per timeout
+                self.assertEqual(len(self.sent), sent)
+                self.assertEqual(self._notice(), ("no_result", message))
+                await self._assert_collector_queued_once(record)
+
+    async def test_a_run_that_ended_without_its_result_is_never_rendered_again(self):
+        for ending in ("success", "error"):
+            with self.subTest(ending=ending):
+                await self.asyncSetUp()
+                record = await self._hold()
+                self.on_worker["w1"] = {"p-w1": ending}
+                await self._run(60)
+                self.assertEqual(self.requeued, [])  # its report may still be on its way
+                await self._run(15)
+                self.assertEqual(self.sent, [])
+                await self._assert_collector_queued_once(record)
+
+    async def test_without_a_known_prompt_id_the_worker_is_asked_for_the_job(self):
+        record = await self._hold()
+        self.wr.get_tracker().take("job-p1")
+        self.job_state["w1"] = "running"
+        await self._run(100)
+        self.assertEqual((self.requeued, record.watch), ([], None))
+        self.job_state["w1"] = "finished"
+        await self._assert_collector_queued_once(record)
+        self.assertEqual(self.sent, [])
+
+    async def test_clearing_a_held_run_stops_every_prompt_it_has(self):
+        for moment in ("rendering", "sending", "rendering again", "delivered"):
+            with self.subTest(moment=moment):
+                await self.asyncSetUp()
+                record = await self._hold()
+                if moment != "rendering":
+                    self.on_worker["w1"] = {}
+                    if moment == "sending":
+                        self.gate.clear()
+                    await self._run(12)
+                    self.assertEqual(len(self.sent), 1)
+                if moment == "delivered":
+                    self.queue.result_delivered("job-p1")
+                    await self._run(1)
+                    self.assertEqual(self.requeued, [("p1", "w1")])
+                requeued, notice = list(self.requeued), self._notice()
+                self.prompt_queue.wipe_queue()
+                await self._run(1)
+                expected = {("w1", "p-w1"), *((worker, prompt_id) for worker, _slot, prompt_id in self.sent)}
+                self.assertEqual(set(self.cancelled), expected)
+                if moment == "sending":  # that cancel came too early: it looks again once the worker has it
+                    self.cancelled.clear()
+                    self.gate.set()
+                    await self._run(1)
+                    self.assertEqual(self.cancelled, [("w2", self.sent[0][2])])
+                await self._run(100)
+                self.assertEqual((len(self.sent), self.requeued, self._notice()),
+                                 (0 if moment == "rendering" else 1, requeued, notice))
+                self.assertEqual((len(self.wr.get_tracker()), len(self.queue)), (0, 0))
+                self.assertTrue(record.cancelled)
+
+    async def test_a_run_whose_collector_left_the_master_queue_is_stopped_on_its_worker(self):
+        await self._hold()
+        self.queue.result_delivered("job-p1")
+        await self._run(1)
+        # Its master prompt failed before the Collector ran.
+        self.prompt_queue.queue = [item for item in self.prompt_queue.queue if item[1] != "p1"]
+        await self._run(1)
+        self.assertEqual(self.cancelled, [("w1", "p-w1")])
+        self.assertEqual(len(self.wr.get_tracker()), 0)
+
+
 class _Refused(RuntimeError):
     worker_rejected = True
 

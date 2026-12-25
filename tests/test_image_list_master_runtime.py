@@ -44,7 +44,9 @@ class Response:
         pass
 
 
-class MasterRuntimeTests(unittest.IsolatedAsyncioTestCase):
+class MasterRuntimeCase(unittest.IsolatedAsyncioTestCase):
+    """One image-list run with a fake master slot and fake workers."""
+
     def setUp(self):
         name = '_master_slot_tests'
         self.modules = patch.dict(sys.modules)
@@ -127,7 +129,8 @@ class MasterRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for suffix, module in dependencies.items():
             sys.modules[name + suffix] = module
         self.network = dependencies['.utils.network']
-        sys.modules['aiohttp'] = types.SimpleNamespace(ClientTimeout=lambda **kw: kw, ClientError=ConnectionError)
+        sys.modules['aiohttp'] = types.SimpleNamespace(ClientTimeout=lambda **kw: kw, ClientError=ConnectionError,
+                                                       ClientConnectionError=ConnectionError)
         comfy = types.ModuleType('comfy')
         comfy.model_management = types.SimpleNamespace(processing_interrupted=lambda: self.interrupted)
         sys.modules['comfy'] = comfy
@@ -167,6 +170,8 @@ class MasterRuntimeTests(unittest.IsolatedAsyncioTestCase):
             'image': item['image'], 'mask': item['mask'], 'text': item['values']['value_1']})
         return f'remote-{index}'
 
+
+class MasterRuntimeTests(MasterRuntimeCase):
     async def test_local_only_preserves_order_and_uses_no_http(self):
         result = await self.rt.run_image_list_job(self.create())
         self.assertEqual(result[2], [str(i) for i in range(5)])

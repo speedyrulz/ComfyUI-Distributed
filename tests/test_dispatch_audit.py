@@ -184,6 +184,35 @@ class HttpDispatchErrorDetailTests(unittest.IsolatedAsyncioTestCase):
                     target, {"9": {}}, None, "client-1", use_websocket=True, return_prompt_id=True)
                 self.assertEqual(answer, "ws-prompt")
 
+    async def test_an_own_prompt_id_goes_over_http_even_with_the_websocket_on(self):
+        async with _WorkerServer() as worker:
+            with worker.patch_session():
+                answer = await dispatch.dispatch_worker_prompt(
+                    {"id": "w1", "url": worker.url}, {"9": {}}, None, use_websocket=True, return_prompt_id=True,
+                    prompt_id="own")
+        self.assertEqual(answer, "worker-prompt")  # an older ComfyUI may choose another id
+        self.assertEqual(worker.received, {"prompt": {"9": {}}, "prompt_id": "own"})
+
+    async def test_only_with_an_own_id_a_status_above_500_leaves_open_whether_it_arrived(self):
+        for status, prompt_id, ambiguous in (
+                (502, "own", True), (530, "own", True), (500, "own", False), (400, "own", False),
+                (502, None, False), (500, None, False)):
+            with self.subTest(status=status, prompt_id=prompt_id):
+                async with _WorkerServer(prompt_status=status, prompt_body="no") as worker:
+                    with worker.patch_session(), self.assertRaises(Exception) as caught:
+                        await dispatch.dispatch_worker_prompt(
+                            {"id": "w1", "url": worker.url}, {"9": {}}, None, prompt_id=prompt_id)
+                self.assertIs(type(caught.exception), dispatch.AmbiguousDispatchError if ambiguous
+                              else aiohttp.ClientResponseError)
+                self.assertIs(getattr(caught.exception, "maybe_sent", False), ambiguous)
+
+    async def test_a_refused_connection_is_definite_with_an_own_id_too(self):
+        async with _WorkerServer() as worker:
+            await worker.runner.cleanup()
+            with worker.patch_session(), self.assertRaises(aiohttp.ClientConnectorError):
+                await dispatch.dispatch_worker_prompt(
+                    {"id": "w1", "url": worker.url}, {"9": {}}, None, prompt_id="own")
+
     async def test_normal_request_body_is_unchanged(self):
         sent = {}
 

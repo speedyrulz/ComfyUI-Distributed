@@ -218,6 +218,27 @@ class TrackerTests(unittest.IsolatedAsyncioTestCase):
         tracker.forget("b")
         self.assertEqual((run.closed, run.resend, len(tracker)), (True, None, 0))
 
+    async def test_ending_jobs_closes_their_run_and_cancels_each_prompt_once(self):
+        wr = load({})
+        w1, w2 = {"id": "w1"}, {"id": "w2"}
+        tracker, cancelled = wr.get_tracker(), []
+
+        async def fake(runs):
+            cancelled.append(runs)
+            return []
+
+        wr.cancel_runs = fake
+        tracker.register(["a", "b"], [(w1, "p1")], resend=object(), helpers=[w2])
+        tracker.register(["other"], [(w1, "p9")])
+        run = tracker.run("a")
+        run.attempts.append(wr.Attempt("w1~retry", "w1", w2, "p2"))
+        wr.end_jobs(["a", "b"])
+        # At once: a retry that is being sent looks at ``closed`` when its worker answers.
+        self.assertEqual((run.closed, run.resend, len(tracker)), (True, None, 1))
+        wr.end_jobs(["a", "b", "never known"])
+        await asyncio.gather(*wr._background_tasks)
+        self.assertEqual(cancelled, [[(w1, "p1"), (w2, "p2")]])
+
     async def test_silence_is_counted_across_runs_until_the_worker_answers(self):
         wr = load({})
         now = [100.0]
@@ -285,6 +306,19 @@ class WatchTests(unittest.IsolatedAsyncioTestCase):
         second = self.watch("run2")
         for now in (900, 910):
             self.assertEqual(await self.step(second, now), set())
+
+    async def test_a_check_that_misses_after_the_run_ended_leaves_no_trace(self):
+        self.tracker.register(["job"], [({"id": "w1"}, "p1")])
+        watch = self.watch("job")
+        await self.step(watch, 0)
+        attempt = watch.attempt("w1")
+        self.now = 10.0
+        watch.step({"w1"}, 60, 10, True)  # the check is on its way
+        self.wr.end_jobs(["job"])
+        await watch._check
+        self.now = 100.0
+        self.assertEqual(self.tracker.silent_seconds(attempt.worker), 0.0)
+        await asyncio.gather(*self.wr._background_tasks)
 
     async def test_a_check_that_misses_after_the_share_arrived_leaves_no_trace(self):
         self.tracker.register(["job"], [({"id": "w1"}, "p1")])

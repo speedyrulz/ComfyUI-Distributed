@@ -6,6 +6,7 @@ import json
 import sys
 import types
 import unittest
+import uuid
 from unittest.mock import AsyncMock, patch
 
 from test_serverless_integration import load_modules, module, PKG, ROOT
@@ -70,7 +71,15 @@ class FakePendingRun:
 
 
 class AmbiguousDispatchError(RuntimeError):
-    pass
+    maybe_sent = True
+
+
+class FakeTracker:
+    def __init__(self):
+        self.calls = []
+
+    def register(self, job_ids, runs, **kwargs):
+        self.calls.append((set(job_ids), [(worker["id"], prompt_id) for worker, prompt_id in runs], kwargs))
 
 
 class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
@@ -414,6 +423,123 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.select_idle_worker.assert_not_awaited()
         self.q.select_least_busy_worker.assert_awaited_once()
         self.assertEqual(self.lb_queue.records, [])
+
+
+class TrackedRunTests(unittest.IsolatedAsyncioTestCase):
+    """What the run tracker is told about a load-balanced run, on each of the four ways to a worker."""
+
+    PATHS = [(delegate_only, idle) for delegate_only in (True, False) for idle in (True, False)]
+
+    async def asyncSetUp(self):
+        await DeferredLoadBalanceTests.asyncSetUp(self)
+        self.workers = [{"id": name, "name": name, "type": "local", "port": 8189, "enabled": True}
+                        for name in ("w1", "w2", "w3")]
+        self.settings.update(model_preflight="off", websocket_orchestration=False)
+        self.q.load_config = lambda: {"workers": self.workers, "settings": self.settings}
+        self.q.dispatch_worker_prompt.return_value = "worker-prompt"
+        self.tracker = FakeTracker()
+        self.q.get_tracker = lambda: self.tracker
+        self.q.cancel_runs = AsyncMock(return_value=[])
+
+    async def _run(self, delegate_only, idle, rejected=()):
+        """Queue the run and get it to w2, at once or by the dispatcher."""
+        self.settings["master_delegate_only"] = delegate_only
+        self.lb_queue.records.clear()
+        self.tracker.calls.clear()
+        self.q.dispatch_worker_prompt.reset_mock()
+        self.select_idle_worker.side_effect = lambda candidates, **_kw: (
+            next(worker for worker in candidates if worker["id"] == "w2") if idle else None, len(candidates))
+        await self.q.orchestrate_distributed_execution(self.prompt, None, "client")
+        if not idle:
+            record, = self.lb_queue.records
+            self.assertEqual(self.tracker.calls, [])  # nobody has it yet
+            record.candidates = [worker for worker in record.candidates if worker["id"] not in rejected]
+            worker = next(worker for worker in record.candidates if worker["id"] == "w2")
+            await record.send_to_worker(worker, await record.prepare_for_worker(worker))
+
+    def helpers(self):
+        (_, runs, kwargs), = self.tracker.calls
+        self.assertEqual(runs, [("w2", "worker-prompt")])
+        self.assertTrue(callable(kwargs["resend"]))
+        return [worker["id"] for worker in kwargs["helpers"]]
+
+    async def test_the_other_candidates_may_take_it_over(self):
+        for delegate_only, idle in self.PATHS:
+            with self.subTest(delegate_only=delegate_only, idle=idle):
+                await self._run(delegate_only, idle)
+                self.assertEqual(self.helpers(), ["w1", "w3"])  # never the master
+                collector = self.q.dispatch_worker_prompt.await_args.args[1]["2"]["inputs"]
+                self.assertEqual(self.tracker.calls[0][0], {collector["multi_job_id"]})
+
+    async def test_a_worker_that_rejected_the_run_may_not(self):
+        await self._run(True, False, rejected=["w3"])
+        self.assertEqual(self.helpers(), ["w1"])
+
+    async def test_a_serverless_slot_may_not(self):
+        self.workers.append({"id": "pool", "name": "Pool", "type": "serverless", "provider": "runpod",
+                             "endpoint_id": "endpoint", "enabled": True, "jobs_per_run": 2, "concurrency": 1,
+                             "timeout_seconds": 30})
+        self.q.select_least_busy_worker.side_effect = lambda candidates, **_kw: next(
+            worker for worker in candidates if worker["id"] == "w2")
+        await self._run(True, True)
+        candidates = self.q.select_least_busy_worker.await_args.args[0]
+        self.assertIn("serverless", [worker["type"] for worker in candidates])
+        self.assertEqual(self.helpers(), ["w1", "w3"])
+
+    async def test_nobody_may_with_the_setting_off(self):
+        self.settings.update(retry_failed_work=False, websocket_orchestration=True)
+        sys.modules[PKG + ".api.orchestration.dispatch"].worker_ws_is_active = AsyncMock(return_value=True)
+        for delegate_only, idle in self.PATHS:
+            with self.subTest(delegate_only=delegate_only, idle=idle):
+                await self._run(delegate_only, idle)
+                (_, runs, kwargs), = self.tracker.calls  # still known, to cancel it
+                self.assertEqual((runs, kwargs), ([("w2", "worker-prompt")], {}))
+                sent = self.q.dispatch_worker_prompt.await_args.kwargs
+                self.assertTrue(sent["use_websocket"])
+                self.assertIsNone(sent.get("prompt_id"))
+
+    async def test_nobody_may_with_an_upscale_in_the_prompt(self):
+        self.prompt["4"] = {"class_type": "UltimateSDUpscaleDistributed", "inputs": {"upscaled_image": ["2", 0]}}
+        self.prompt["3"]["inputs"]["images"] = ["4", 0]
+        self.q.select_least_busy_worker.side_effect = lambda candidates, **_kw: candidates[1]
+        await self._run(True, True)
+        (_, runs, kwargs), = self.tracker.calls
+        self.assertEqual((runs, kwargs), ([("w2", "worker-prompt")], {}))
+
+    async def test_a_lost_answer_is_tracked_under_the_id_the_dispatcher_chose(self):
+        self.q.dispatch_worker_prompt.side_effect = AmbiguousDispatchError("ack lost")
+        await self._run(False, False)
+        (_, runs, kwargs), = self.tracker.calls
+        sent_id = self.q.dispatch_worker_prompt.await_args.kwargs["prompt_id"]
+        self.assertEqual(str(uuid.UUID(sent_id)), sent_id)
+        self.assertEqual(runs, [("w2", sent_id)])
+        self.assertTrue(callable(kwargs["resend"]))
+
+    async def test_other_failures_and_a_lost_answer_without_an_own_id_are_not_tracked(self):
+        for retry, error in ((True, RuntimeError("refused")), (False, AmbiguousDispatchError("ack lost"))):
+            with self.subTest(retry=retry):
+                self.settings["retry_failed_work"] = retry
+                self.q.dispatch_worker_prompt.side_effect = error
+                with self.assertRaises(type(error)):
+                    await self._run(True, False)
+                self.assertEqual(self.tracker.calls, [])
+
+    async def test_a_run_cleared_while_it_is_sent_is_stopped_and_not_tracked(self):
+        for gone in (False, True):
+            async def clear(*_args, **_kwargs):
+                record, = self.lb_queue.records
+                record.cancelled = True
+                if gone:
+                    self.lb_queue.records.clear()
+                return "worker-prompt"
+
+            with self.subTest(gone=gone):
+                self.q.cancel_runs.reset_mock()
+                self.q.dispatch_worker_prompt.side_effect = clear
+                await self._run(False, True)
+                self.assertEqual(self.tracker.calls, [])
+                (runs,), _ = self.q.cancel_runs.await_args
+                self.assertEqual([(worker["id"], prompt_id) for worker, prompt_id in runs], [("w2", "worker-prompt")])
 
 
 class UnreachableWebsocketNoticeTests(unittest.IsolatedAsyncioTestCase):

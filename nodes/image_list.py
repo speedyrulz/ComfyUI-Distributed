@@ -111,7 +111,8 @@ class DistributedImageListStart(io.ComfyNode):
                 worker_item_token="", worker_context_id="", image_list_enabled_worker_ids="[]",
                 image_list_master_callback="", image_list_execution_id="",
                 image_list_workflow_meta=None, image_list_master_participates=None,
-                image_list_local_execution=False, worker_item_identity=None):
+                image_list_local_execution=False, worker_item_identity=None,
+                image_list_retry=None):  # read from the prompt by the runtime
         worker_item_token = unwrap_single(worker_item_token)
         worker_context_id = unwrap_single(worker_context_id)
         worker_item_identity = unwrap_single(worker_item_identity)

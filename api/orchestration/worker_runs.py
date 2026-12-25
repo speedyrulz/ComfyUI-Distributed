@@ -12,9 +12,10 @@ worker's own ``/queue`` confirms it is the running prompt.
 
 The same record tells a waiting Collector whether each worker still has its
 prompt (``JobWatch``). When a worker crashed, restarted or cannot be reached,
-its share is sent once to another worker of the run. Its id in the prompt (the
-slot) fixes the seeds and the place in the result, so the images are the ones
-the lost worker would have made. An error a worker reports is never retried.
+its share is sent once to another worker of the run (for a load-balanced run,
+to another one that could have taken it). Its id in the prompt (the slot) fixes
+the seeds and the place in the result, so the images are the ones the lost
+worker would have made. An error a worker reports is never retried.
 """
 import asyncio
 import time
@@ -46,11 +47,13 @@ class Attempt:
 class WorkerRun:
     """The worker prompts of one run, shared by all its Collectors."""
 
-    def __init__(self, job_ids, attempts, resend=None):
+    def __init__(self, job_ids, attempts, resend=None, helpers=()):
         self.job_ids = set(job_ids)
         self.attempts = attempts  # the first ones, in dispatch order, then the retries
         self.resend = resend
+        self.helpers = list(helpers)  # workers without a share that may take over a lost one
         self.retries = {}  # slot -> "sending" | "sent" | "none"; at most one retry per slot
+        self.redone = set()  # slots whose retry delivered to a Collector
         self.finished_jobs = set()
         self.closed = False  # cancelled, failed or completely collected: send nothing more
 
@@ -69,11 +72,12 @@ class WorkerRunTracker:
         # worker id -> first check it did not answer; shared, so a queued run need not wait again
         self._silent_since = {}
 
-    def register(self, job_ids, runs, resend=None):
+    def register(self, job_ids, runs, resend=None, helpers=()):
         """Remember ``runs`` (``[(worker, prompt_id)]``) under each Collector job id.
 
         ``resend(worker, slot, attempt_id, prompt_id, finished_jobs)`` queues a
         slot's share on another worker; without it nothing is ever retried.
+        ``helpers`` may take over a share as well, although they have none themselves.
         """
         attempts = [Attempt(_worker_id(worker), _worker_id(worker), worker, str(prompt_id))
                     for worker, prompt_id in runs if prompt_id]
@@ -81,7 +85,7 @@ class WorkerRunTracker:
             return
         for attempt in attempts:
             self.answered(attempt.worker)
-        run = WorkerRun(map(str, job_ids), attempts, resend)
+        run = WorkerRun(map(str, job_ids), attempts, resend, helpers)
         started = time.monotonic()
         for job_id in run.job_ids:
             self._runs[job_id] = run
@@ -290,8 +294,9 @@ async def _retry(run, lost, note):
     """Send a lost share to another worker of the run, trying each at most once."""
     slot, resend = lost.slot, run.resend
     deadline = time.monotonic() + RETRY_SEND_SECONDS
-    # Only this run's workers: they have its models and media.
-    untried = [attempt.worker for attempt in run.attempts if attempt.id == attempt.slot != slot]
+    # Only workers that were checked for this run: they have its models.
+    takers = [attempt.worker for attempt in run.attempts if attempt.id == attempt.slot] + run.helpers
+    untried = list({_worker_id(worker): worker for worker in takers if _worker_id(worker) != slot}.values())
     try:
         while untried and not run.closed and time.monotonic() < deadline:
             queues = await asyncio.gather(*[_read_queue(worker) for worker in untried])
@@ -332,10 +337,17 @@ async def _retry(run, lost, note):
                 attempt.state = "failed"
 
 
+def end_jobs(job_ids):
+    """Close the run of these jobs, which no Collector will take any more, and stop its prompts in the background."""
+    runs = {prompt_id: worker for job_id in job_ids for worker, prompt_id in _tracker.take(job_id)}
+    if runs:
+        run_in_background(cancel_runs([(worker, prompt_id) for prompt_id, worker in runs.items()]))
+
+
 _background_tasks = set()
 
 
-def _in_background(coro):
+def run_in_background(coro):
     def done(task):
         _background_tasks.discard(task)
         if not task.cancelled() and task.exception():
@@ -406,10 +418,11 @@ class JobWatch:
         self._winners[slot] = attempt.id
         first = self._run.of_slot(slot)[0]
         if attempt is not first:
+            self._run.redone.add(slot)
             self._freed[_worker_id(attempt.worker)] = at
             self._note(slot, "retried",
                        f"{first.reason}; its images were rendered again on {_worker_name(attempt.worker)}")
-        elif slot in self._run.retries or slot in self._given_up:
+        elif slot in self._given_up or (slot in self._run.retries and slot not in self._run.redone):
             self._note(slot, "retried", "stopped answering for a while, but sent its images after all")
 
     def step(self, open_slots, timeout, interval, drained):
@@ -428,7 +441,7 @@ class JobWatch:
             self._next_check = now + interval
             due = [attempt for attempt in run.attempts if attempt.slot in open_slots and attempt.state == "alive"]
             if due:
-                self._check = _in_background(self._check_all(due, timeout))
+                self._check = run_in_background(self._check_all(due, timeout))
         if not drained:
             return self._given_up
         given_up = set()
@@ -440,7 +453,7 @@ class JobWatch:
                     attempt.state = "failed"
             if attempts[0].state == "lost" and run.resend is not None and slot not in run.retries:
                 run.retries[slot] = "sending"
-                _in_background(_retry(run, attempts[0], self._note))
+                run_in_background(_retry(run, attempts[0], self._note))
             if run.retries.get(slot) != "sending" and all(a.state in ("lost", "failed") for a in attempts):
                 given_up.add(slot)
         for slot in sorted(given_up - self._given_up):
@@ -474,8 +487,8 @@ class JobWatch:
                 state = await prompt_state(attempt.worker, attempt.prompt_id)
             if state is None and busy:
                 state = "busy"
-        if attempt.state != "alive" or attempt.slot in self._winners:
-            return  # it reported a failure, or its share arrived, meanwhile
+        if attempt.state != "alive" or attempt.slot in self._winners or self._run.closed:
+            return  # it reported a failure, its share arrived, or the run ended, meanwhile
         if state is None:
             if _tracker.silent_seconds(attempt.worker) >= timeout:
                 self._lose(attempt, "stopped answering")
@@ -488,7 +501,7 @@ class JobWatch:
         elif state == "parked" and attempt.id != attempt.slot:
             # The upscale waits for the master, and the master for this retry.
             attempt.state, attempt.reason = "failed", "parked"
-            _in_background(cancel_worker_prompt(attempt.worker, attempt.prompt_id))
+            run_in_background(cancel_worker_prompt(attempt.worker, attempt.prompt_id))
 
     def _lose(self, attempt, reason):
         attempt.state, attempt.reason = "lost", reason
@@ -517,5 +530,5 @@ class JobWatch:
                          if attempt.slot in self._expected and attempt.state != "sending"
                          and winners.get(attempt.slot) != attempt.id]
             if leftovers:
-                _in_background(cancel_runs(leftovers))
+                run_in_background(cancel_runs(leftovers))
         return started

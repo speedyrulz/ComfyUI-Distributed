@@ -14,6 +14,8 @@ import secrets
 import struct
 import threading
 import time
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -68,6 +70,17 @@ class ImageListCancelledError(RuntimeError):
     """Raised after owned worker prompts have been cleaned up on cancellation."""
 
 
+class SlotGone(TimeoutError):
+    """A worker that takes no more items did not finish this one: another slot may do it.
+
+    ``started`` is False when the item never ran there, so that was not a try.
+    """
+
+    def __init__(self, message, started=True):
+        super().__init__(message)
+        self.started = started
+
+
 @dataclass
 class ImageListJob:
     context_id: str
@@ -82,6 +95,9 @@ class ImageListJob:
     received_indexes: set[int] = field(default_factory=set)
     expected_tokens: dict[int, str] = field(default_factory=dict)
     expected_workers: dict[int, str] = field(default_factory=dict)
+    # Tokens of attempts that were given up: an item's first complete result counts, whoever sends it.
+    earlier_tokens: dict[int, list[str]] = field(default_factory=dict)
+    delivered_tokens: dict[int, str] = field(default_factory=dict)  # the one that did
     event: asyncio.Event | None = None
     created_at: float = field(default_factory=time.monotonic)
     failed: str | None = None
@@ -855,7 +871,7 @@ def build_worker_prompt(prompt: dict[str, Any], region: dict[str, Any], item_tok
         # Preserve old raw /prompt and older-worker behavior byte-for-byte.
         start_inputs = kept[start_id].setdefault("inputs", {})
         for name in list(start_inputs):
-            if name in ("images", "mask") or name.startswith(VALUES_INPUT + "."):
+            if name in ("images", "mask", "image_list_retry") or name.startswith(VALUES_INPUT + "."):
                 start_inputs.pop(name)
         start_inputs.update({"worker_item_token": item_token, "worker_context_id": context_id})
     end_inputs.update({"worker_result_token": item_token,
@@ -869,17 +885,28 @@ def create_worker_task_token() -> str:
 
 
 async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_next,
-                           cleanup, interrupted=None):
+                           cleanup, interrupted=None, takers=()):
     """One in-flight job per worker; a worker that finishes takes the next item.
 
     Hand-offs (encode, upload, submit) run as background refills, so one slow
     hand-off never delays collecting or refilling the other workers.
+
+    A worker is left out once ``dispatch`` raises ``SlotGone`` or ``wait_next``
+    returns it as the result. The item goes back; one that was started goes to
+    ``takers`` only, before new items. The error ends the run when a started item
+    is lost a second time or nobody is left for it. Without ``takers`` nothing
+    is done again: the first ``SlotGone`` ends the run.
     """
     if item_count <= 0:
         raise ValueError("Dynamic image-list queue has no items")
     if not workers:
         raise RuntimeError("No free, reachable, feature-compatible direct workers are available")
-    pending_index = 0
+    pending = deque(range(item_count))
+    again: deque[int] = deque()  # Lost items, for takers only.
+    lost: set[int] = set()  # Every item that was lost once.
+    alive = list(workers)
+    idle: set[Any] = set()  # Asked for an item when there was none.
+    gone: deque[Any] = deque()  # (worker, index, SlotGone) from failed hand-offs.
     inflight: dict[Any, Any] = {}
     refills: dict[Any, Any] = {}  # Background hand-off tasks.
     results: dict[int, Any] = {}
@@ -904,32 +931,55 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
         if waiter is None and inflight:
             watched = set(inflight)
             waiter = asyncio.create_task(wait_next(inflight))
-        await asyncio.wait({waiter, *refills.values()} - {None}, timeout=0.1,
-                           return_when=asyncio.FIRST_COMPLETED)
+        if not gone:
+            await asyncio.wait({waiter, *refills.values()} - {None}, timeout=0.1,
+                               return_when=asyncio.FIRST_COMPLETED)
         check_interrupted()
         for key, task in list(refills.items()):
             if task.done():
                 del refills[key]
-                task.result()  # A failed hand-off fails the region, as before.
+                task.result()  # Any other failed hand-off fails the region.
+        if gone:
+            return gone.popleft()
         if waiter is None or not waiter.done():
             return None
         done, waiter = waiter, None
         return done.result()
 
+    def next_item(worker):
+        idle.discard(worker)
+        if again and worker in takers:
+            return again.popleft()
+        if pending:
+            return pending.popleft()
+        idle.add(worker)
+        return None
+
     def refill(worker):
-        nonlocal pending_index
-        refills[worker] = asyncio.create_task(submit(worker, pending_index))
-        pending_index += 1
+        index = next_item(worker)
+        if index is not None:
+            refills[worker] = asyncio.create_task(submit(worker, index))
+
+    def leave_out(worker, index, error):
+        alive.remove(worker)
+        if not takers or (error.started and index in lost):
+            raise error
+        if error.started:
+            lost.add(index)
+        (again if index in lost else pending).appendleft(index)
+        if (again and not any(other in takers for other in alive)) or (pending and not alive):
+            raise error
+        for other in alive:
+            if other in idle:
+                refill(other)
 
     async def first_wave():
         # One at a time, as before, so a failed first hand-off stops the wave;
         # workers that finish meanwhile are already collected and refilled.
-        nonlocal pending_index
         for worker in workers:
-            if pending_index >= item_count:
-                return
-            pending_index += 1
-            await submit(worker, pending_index - 1)
+            index = next_item(worker)
+            if index is not None:
+                await submit(worker, index)
 
     async def submit(worker, index):
         # Bound the shield itself, and inspect the real Comfy interrupt flag while
@@ -945,6 +995,8 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
                     inflight[worker] = handle
                     check_interrupted()
                     return handle
+        except SlotGone as error:
+            gone.append((worker, index, error))
         except (asyncio.CancelledError, ImageListCancelledError):
             try:
                 inflight[worker] = await asyncio.wait_for(
@@ -960,11 +1012,15 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
     try:
         check_interrupted()
         refills[object()] = asyncio.create_task(first_wave())
-        while inflight or refills:
+        while inflight or refills or gone:
             completed = await next_result()
             if completed is None:
                 continue
             worker, index, result = completed
+            if isinstance(result, SlotGone):
+                inflight.pop(worker, None)
+                leave_out(worker, index, result)
+                continue
             if worker not in inflight:
                 raise RuntimeError(f"Unexpected completion from unassigned worker {worker}")
             if isinstance(index, bool) or not isinstance(index, int) or index != inflight[worker].get("index"):
@@ -973,18 +1029,17 @@ async def dynamic_schedule(item_count: int, workers: list[Any], dispatch, wait_n
                 raise RuntimeError(f"Duplicate image-list result for item {index}")
             results[index] = result
             del inflight[worker]
-            if pending_index < item_count:
-                refill(worker)
+            refill(worker)
         missing = sorted(set(range(item_count)) - set(results))
         if missing:
             raise RuntimeError(f"Image-list results are incomplete; missing indexes {missing}")
         return [results[i] for i in range(item_count)]
     except BaseException:
         # Cancelled refills keep a late acknowledged handle in inflight for cleanup.
-        pending = [task for task in (waiter, *refills.values()) if task is not None]
-        for task in pending:
+        tasks = [task for task in (waiter, *refills.values()) if task is not None]
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         if inflight:
             await asyncio.gather(*(asyncio.wait_for(cleanup(worker, handle), CLEANUP_TIMEOUT_SECONDS)
                                    for worker, handle in inflight.items()), return_exceptions=True)
@@ -997,10 +1052,12 @@ def authorize_master_result(context_id: str, item_index: int, token: str) -> Ima
         state = _MASTER_JOBS.get(context_id)
         if state is None:
             raise ValueError("Unknown or expired image-list context")
-        expected = state.expected_tokens.get(item_index)
-        if expected is None or not secrets.compare_digest(expected, token):
+        known = list(state.earlier_tokens.get(item_index, ()))
+        if item_index in state.expected_tokens:
+            known.append(state.expected_tokens[item_index])
+        if not any(secrets.compare_digest(expected, token) for expected in known):
             raise ValueError("Image-list result token does not match an assigned item")
-        if item_index in state.received_indexes:
+        if state.delivered_tokens.get(item_index) == token:
             raise ValueError(f"Duplicate image-list result for item {item_index}")
         return state
 
@@ -1011,7 +1068,10 @@ def set_master_result(context_id: str, item_index: int, token: str, result: dict
     _checked_overrides(result, end_override_names(state.original_prompt[state.end_id].get("inputs", {})))
     with _LOCK:
         state = authorize_master_result(context_id, item_index, token)
+        if item_index in state.received_indexes:
+            return  # Another attempt at this item was first; this worker did nothing wrong.
         state.received_indexes.add(item_index)
+        state.delivered_tokens[item_index] = token
         state.results[item_index] = result
         event = state.event
     if event is not None:
@@ -1030,6 +1090,17 @@ def register_assignment(context_id: str, item_index: int, worker_id: str, token:
             raise RuntimeError(f"Image-list item {item_index} was already assigned")
         state.expected_tokens[item_index] = token
         state.expected_workers[item_index] = worker_id
+
+
+def release_assignment(context_id: str, item_index: int) -> None:
+    """The item may be assigned again; a result of this attempt still counts if it is first."""
+    state = get_master_job(context_id)
+    if state is None:
+        return
+    with _LOCK:
+        state.expected_workers.pop(item_index, None)
+        if item_index in state.expected_tokens:
+            state.earlier_tokens.setdefault(item_index, []).append(state.expected_tokens.pop(item_index))
 
 
 async def _worker_item_image_capability(session: Any, worker: dict[str, Any]) -> tuple[str | None, int]:
@@ -1357,9 +1428,114 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
         local_executor.live_regions = [node_id for node_id, node in state.original_prompt.items()
                                        if isinstance(node, dict) and node.get("class_type") == END_CLASS]
 
+    worker_names = {worker["id"]: worker.get("name") or worker["id"] for worker in workers}
+    start_inputs = state.original_prompt[state.start_id].get("inputs", {})
+    retry = start_inputs.get("image_list_retry")
+    if retry is None:  # Queued through ComfyUI's own /prompt.
+        retry = (config.get("settings", {}) or {}).get("retry_failed_work", True)
+    # A worker behind an upscale may wait for this very list, so its item is taken
+    # back when a slot no upscale can hold is there to do it.
+    never_held = state.master_participates or bool(serverless_slots)
+    # index -> (worker id, what happened to it, its handle), for items a worker was lost with.
+    lost_items: dict[int, tuple[str, str, dict[str, Any]]] = {}
+    second_tries: dict[int, str] = {}  # index -> who has it now, for the panel
+
+    def note(worker_id, code, message):
+        from ..api.orchestration import run_notices
+        run_notices.note_job(start_inputs.get("image_list_execution_id"), worker_id, code, message)
+
+    def drop(handle):
+        """Stop an attempt nobody needs any more, without making the list wait for that."""
+        if handle.get("worker") is None or owned_uploads.pop(handle["token"], None) is None:
+            return
+        from ..api.orchestration import worker_runs
+
+        async def stop():
+            if handle["prompt_id"]:
+                await worker_runs.cancel_worker_prompt(handle["worker"], handle["prompt_id"])
+            url = build_worker_url(handle["worker"], f"/distributed/image-list/item/{handle['token']}")
+            async with session.delete(url, timeout=aiohttp.ClientTimeout(total=5)):
+                pass
+
+        worker_runs.run_in_background(stop())
+
+    def give_back(handle):
+        """The item did not start there: another slot may take it as if this one had never been asked."""
+        release_assignment(context_id, handle["index"])
+        second_tries.pop(handle["index"], None)
+        drop(handle)
+
+    def finished(worker_id, index, result):
+        """What wait_next returns for a finished item."""
+        if index in lost_items:
+            lost_worker, reason, handle = lost_items[index]
+            late = state.delivered_tokens.get(index) == handle["token"]
+            note(lost_worker, "retried", "stopped answering for a while, but its image arrived after all" if late
+                 else f"{reason}; its image was rendered again on {second_tries.get(index, 'another worker')}")
+            drop(handle)
+        return worker_id, index, result
+
+    def left(worker_id, handle, message, reason=None):
+        """What wait_next returns for a worker that will not finish its item.
+
+        ``reason`` says how it was lost; without one the item had not started.
+        """
+        index = handle["index"]
+        with _LOCK:
+            result = state.results.pop(index, None)
+        if result is not None:  # It, or an earlier attempt, had sent it already.
+            drop(handle)
+            return finished(worker_id, index, result)
+        log(f"[Distributed Image List] {message}")
+        if reason is None:
+            give_back(handle)
+        else:
+            lost_items.setdefault(index, (worker_id, reason, handle))
+            release_assignment(context_id, index)
+        return worker_id, index, SlotGone(message, started=reason is not None)
+
+    def late_result(handle):
+        """The item's result, taken out, if an earlier attempt sent it."""
+        future = handle.get("future")
+        if future is not None and (not future.done() or isinstance(future.exception(), ImageListCancelledError)):
+            return None  # The master cannot stop one item: its slot is free when its own try ends.
+        with _LOCK:
+            if state.delivered_tokens.get(handle["index"]) in (None, handle["token"]):
+                return None
+            return state.results.pop(handle["index"], None)
+
     async def dispatch(worker_id: Any, index: int) -> dict[str, Any]:
         if worker_id in serverless_slots:
             return await controller.dispatch(worker_id, index)
+        handle = {"index": index, "token": None, "worker": None}
+        if index in state.results:
+            return handle  # An earlier attempt sent it after all: wait_next finds that.
+        if index in lost_items:
+            lost_worker, reason, _ = lost_items[index]
+            second_tries[index] = "the master" if worker_id is master_slot else worker_names[worker_id]
+            note(lost_worker, "retrying",
+                 f"{reason}, so its image is being rendered again on {second_tries[index]}")
+        try:
+            return await start_item(worker_id, handle)
+        except ImageListCancelledError:
+            raise
+        except Exception as exc:
+            if index in state.results:
+                drop(handle)
+                return {"index": index, "token": None, "worker": None}
+            # Once the prompt may have arrived, start_item returns or raises something else.
+            if not isinstance(exc, (aiohttp.ClientConnectionError, asyncio.TimeoutError, ConnectionError)):
+                raise
+            message = f"Image-list worker {worker_id} could not be reached for item {index}: {exc!r}"
+            log(f"[Distributed Image List] {message}")
+            give_back(handle)
+            note(worker_id, "send_failed", "could not be reached, so " + (
+                "it got no more images of this list" if retry else "the image list failed"))
+            raise SlotGone(message, started=False) from exc
+
+    async def start_item(worker_id: Any, handle: dict[str, Any]) -> dict[str, Any]:
+        """Give the master or a direct worker its item; ``handle`` is filled in once a worker may have it."""
+        index = handle["index"]
         if worker_id is master_slot:
             assert local_executor is not None
             # Hashing a large item takes hundreds of ms: keep it off the server loop.
@@ -1394,7 +1570,7 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                 **transfer_requirements, **value_preflight,
             )
             if worker_id not in statuses:
-                raise RuntimeError(f"Image-list worker {worker_id} unavailable before return dispatch")
+                raise ConnectionError(f"Image-list worker {worker_id} unavailable before return dispatch")
         token = create_worker_task_token()
         register_assignment(context_id, index, worker_id, token)
         if worker_id not in item_image_capabilities:
@@ -1404,13 +1580,14 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
             encoded_item = encode_item(state.items[index], *item_image_capabilities[worker_id])
             return encode_request_payload({"token": token, "context_id": context_id, "item": encoded_item})
         body = await asyncio.get_running_loop().run_in_executor(None, encode_body)
-        handle = {"prompt_id": None, "token": token, "index": index, "worker": worker,
-                  "submission_pending": False}
+        handle.update(prompt_id=None, token=token, worker=worker, submission_pending=False)
         # Own even a lost upload response; DELETE is idempotent.
         owned_uploads[token] = handle
         input_url = build_worker_url(worker, "/distributed/image-list/item")
         async with session.post(input_url, data=body, headers={"Content-Type": "application/json"},
                                 timeout=aiohttp.ClientTimeout(total=60)) as response:
+            if response.status > 500:  # From a tunnel or proxy that lost its worker.
+                raise ConnectionError(f"HTTP {response.status}")
             if response.status >= 400:
                 raise RuntimeError(f"Worker {worker_id} rejected image-list item {index}: HTTP {response.status}")
             try:
@@ -1431,10 +1608,14 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                 if separator:
                     worker_prompt = convert_paths_for_platform(worker_prompt, separator)
             from ..api.orchestration.media_sync import sync_worker_media
-            await asyncio.wait_for(
-                sync_worker_media(worker, worker_prompt, budget_seconds=MEDIA_SYNC_TIMEOUT_SECONDS),
-                timeout=MEDIA_SYNC_TIMEOUT_SECONDS,
-            )
+            try:
+                await asyncio.wait_for(
+                    sync_worker_media(worker, worker_prompt, budget_seconds=MEDIA_SYNC_TIMEOUT_SECONDS),
+                    timeout=MEDIA_SYNC_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # The worker answers, so it is not lost: this fails the list like any refusal.
+                raise RuntimeError(f"Sending media files to image-list worker {worker_id} took too long") from None
             prepared_worker_prompts[worker_id] = worker_prompt
         # Reuse legacy media rewrites, never assignment identity or a mutable
         # submitted graph. Keeping this template legacy also permits a worker to
@@ -1442,12 +1623,19 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
         worker_prompt = build_worker_prompt(prepared_worker_prompts[worker_id], region, token,
                                             context_id, index, callback_url, **identity_options)
         handle["submission_pending"] = True
-        prompt_id = await dispatch_worker_prompt(
-            worker, worker_prompt, state.workflow_meta,
-            client_id=f"image-list-{context_id[:20]}", use_websocket=use_websocket,
-            return_prompt_id=True,
-            partial_execution_targets=[state.end_id],
-        )
+        own_id = str(uuid.uuid4()) if retry else None
+        try:
+            prompt_id = await dispatch_worker_prompt(
+                worker, worker_prompt, state.workflow_meta,
+                client_id=f"image-list-{context_id[:20]}", use_websocket=use_websocket,
+                return_prompt_id=True,
+                partial_execution_targets=[state.end_id],
+                prompt_id=own_id,
+            )
+        except Exception as exc:
+            if own_id is None or not getattr(exc, "maybe_sent", False):
+                raise
+            prompt_id = own_id  # wait_next finds out whether it arrived.
         if not isinstance(prompt_id, str) or not prompt_id:
             raise RuntimeError(f"Worker {worker_id} did not return a prompt_id; submission status is ambiguous")
         handle.update(prompt_id=prompt_id, last_seen=time.monotonic(), submission_pending=False)
@@ -1462,6 +1650,11 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                 completed = controller.poll(inflight)
                 if completed is not None:
                     return completed
+            for wid, handle in inflight.items():
+                result = None if wid in serverless_slots else late_result(handle)
+                if result is not None:
+                    drop(handle)
+                    return finished(wid, handle["index"], result)
             local = inflight.get(master_slot)
             if local is not None and local["future"].done():
                 # A posted result does not release this slot until execution has
@@ -1473,12 +1666,13 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                     raise RuntimeError(f"Master completed item {local['index']} without posting a result")
                 delete_worker_item(local["token"])
                 local_tokens.discard(local["token"])
-                return master_slot, local["index"], result
+                return finished(master_slot, local["index"], result)
             # Treat worker-side execution errors as failures even when End never posts a result.
             async def history_status(worker_id, handle):
+                """The item's result, an error, "gone", "parked", or None while there is no news."""
                 assert session is not None
-                malformed = (f"Worker {worker_id} returned a malformed /history response "
-                             f"for image-list item {handle['index']}")
+                malformed = RuntimeError(f"Worker {worker_id} returned a malformed /history response "
+                                         f"for image-list item {handle['index']}")
                 url = build_worker_url(handle["worker"], f"/history/{handle['prompt_id']}")
                 try:
                     async with session.get(url, timeout=aiohttp.ClientTimeout(total=3)) as response:
@@ -1489,59 +1683,71 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                         return malformed
                     entry = data.get(handle["prompt_id"])
                     if not isinstance(entry, dict):
-                        async with session.get(build_worker_url(handle["worker"], "/queue"),
-                                               timeout=aiohttp.ClientTimeout(total=3)) as response:
-                            response.raise_for_status()
-                            queue = await response.json()
-                        if isinstance(queue, dict) and any(
-                            isinstance(row, (list, tuple)) and len(row) > 1 and row[1] == handle["prompt_id"]
-                            for key in ("queue_running", "queue_pending")
-                            for row in (queue.get(key) if isinstance(queue.get(key), list) else [])
-                        ):
+                        from ..api.orchestration import worker_runs
+                        where = await worker_runs.prompt_state(handle["worker"], handle["prompt_id"])
+                        if where in ("pending", "parked", "running"):
                             handle["last_seen"] = time.monotonic()
-                        return None
+                        return where if where in ("gone", "parked") else None
                     status = entry.get("status", {}) or {}
                     if not isinstance(status, dict):
                         return malformed
                     if status.get("status_str") == "error":
-                        return f"Worker {worker_id} failed image-list item {handle['index']}: {status.get('messages', status)}"
+                        return RuntimeError(f"Worker {worker_id} failed image-list item {handle['index']}: "
+                                            f"{status.get('messages', status)}")
                     if status.get("completed") and status.get("status_str") not in (None, "success"):
-                        return f"Worker {worker_id} failed image-list item {handle['index']}: {status}"
+                        return RuntimeError(f"Worker {worker_id} failed image-list item {handle['index']}: {status}")
                     if status.get("completed"):
                         with _LOCK:
                             result = state.results.get(handle["index"])
                         if result is None:
-                            return f"Worker {worker_id} completed item {handle['index']} without posting a result"
-                        return worker_id, handle["index"], result
+                            return RuntimeError(
+                                f"Worker {worker_id} completed item {handle['index']} without posting a result")
+                        return result
                 except (asyncio.TimeoutError, aiohttp.ClientError):
                     return None
                 except ValueError:  # Invalid JSON from /history or /queue.
                     return malformed
                 return None
-            errors = await asyncio.gather(*(history_status(wid, handle) for wid, handle in inflight.items()
-                                            if wid is not master_slot and wid not in serverless_slots))
-            failure = next((error for error in errors if isinstance(error, str)), None)
-            if failure:
-                raise RuntimeError(failure)
+
+            async def check(worker_id, handle):
+                news = await history_status(worker_id, handle)
+                # Judged right after its own check: another worker's slow answers say nothing about this one.
+                if news is None and time.monotonic() - handle["last_seen"] > timeout_seconds:
+                    news = "silent"
+                return worker_id, handle, news
+
+            checked = await asyncio.gather(*(check(wid, handle) for wid, handle in inflight.items()
+                                             if wid is not master_slot and wid not in serverless_slots))
+            for wid, handle, news in checked:
+                if isinstance(news, Exception):
+                    result = late_result(handle)
+                    if result is None:
+                        raise news
+                    drop(handle)
+                    return finished(wid, handle["index"], result)
             # A cloud manager task may finish during direct HTTP history waits.
             if controller is not None:
                 completed = controller.poll(inflight)
                 if completed is not None:
                     return completed
-            completed = next((entry for entry in errors if isinstance(entry, tuple)), None)
-            if completed is not None:
-                # The callback precedes the worker prompt finishing. Wait for its
-                # successful history before releasing the slot / next region.
-                with _LOCK:
-                    state.results.pop(completed[1], None)
-                owned_uploads.pop(inflight[completed[0]]["token"], None)
-                return completed
-            now = time.monotonic()
-            expired = [f"{wid}/item {handle['index']}" for wid, handle in inflight.items()
-                       if wid is not master_slot and wid not in serverless_slots
-                       and now - handle["last_seen"] > timeout_seconds]
-            if expired:
-                raise TimeoutError(f"Image-list owned-prompt liveness timeout after {timeout_seconds:.1f}s: {', '.join(expired)}")
+            for wid, handle, news in checked:
+                if isinstance(news, dict):
+                    # The callback precedes the worker prompt finishing. Wait for its
+                    # successful history before releasing the slot / next region.
+                    with _LOCK:
+                        state.results.pop(handle["index"], None)
+                    owned_uploads.pop(handle["token"], None)
+                    return finished(wid, handle["index"], news)
+            for wid, handle, news in checked:
+                index = handle["index"]
+                if news == "gone":
+                    return left(wid, handle, f"Image-list worker {wid} restarted while it had item {index}", "restarted")
+                if news == "silent":
+                    return left(wid, handle, f"Image-list owned-prompt liveness timeout after {timeout_seconds:.1f}s: "
+                                             f"{wid}/item {index}", "stopped answering")
+                # A second try is always taken back: it must not make a list wait that did not wait before.
+                if news == "parked" and retry and (never_held or index in lost_items):
+                    return left(wid, handle, f"Image-list worker {wid} is held by an upscale; item {index} goes back")
             try:
                 await asyncio.wait_for(state.event.wait(), timeout=0.25)
             except asyncio.TimeoutError:  # Not the builtin TimeoutError on 3.10.
@@ -1560,6 +1766,8 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
             return
         assert session is not None
         worker = handle["worker"]
+        if worker is None:
+            return  # Nothing was sent: another attempt had delivered the item.
         prompt_id = handle.get("prompt_id")
         if prompt_id:
             # Try both independently: failure of queue deletion must not suppress
@@ -1594,8 +1802,26 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
     try:
         slots = (([master_slot] if local_executor is not None else [])
                  + [worker["id"] for worker in workers] + serverless_slots)
-        results = await dynamic_schedule(len(state.items), slots,
-                                         dispatch, wait_next, cleanup, interrupted)
+        try:
+            results = await dynamic_schedule(
+                len(state.items), slots, dispatch, wait_next, cleanup, interrupted,
+                [slot for slot in slots if slot not in serverless_slots] if retry else ())
+        except ImageListCancelledError:
+            raise
+        except Exception as exc:
+            for index, (worker_id, reason, _) in lost_items.items():
+                if index in state.received_indexes:
+                    continue
+                if not retry:
+                    outcome = ", so the image list failed"
+                elif not isinstance(exc, SlotGone):
+                    outcome = ", and the image list failed before its image arrived"
+                elif index in second_tries:
+                    outcome = f", and the second try on {second_tries[index]} failed too"
+                else:
+                    outcome = ", and no other GPU of this list was free to render its image again"
+                note(worker_id, "no_result", reason + outcome)
+            raise
         return _collect_output_lists(results, state=state, include_values=include_values)
     finally:
         if local_executor is not None:
