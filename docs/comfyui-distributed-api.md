@@ -299,25 +299,35 @@ Anyone who can open the master's UI, for example through its tunnel, can use the
 
 ### `GET /distributed/worker_status`
 
-The state of each direct (not serverless) worker that is enabled or still launching.
+The state and progress of each direct (not serverless) worker that is enabled or still launching.
 
 ```json
-{"status": "success", "workers": {"1": {"state": "online", "queue_remaining": 0, "age_ms": 120}}}
+{"status": "success",
+ "workers": {"1": {"state": "online", "queue_remaining": 1, "age_ms": 120,
+   "node": {"name": "KSampler", "value": 12, "max": 20, "left_ms": 8000},
+   "work": {"kind": "tiles", "done": 18, "total": 24, "here": 7, "left_ms": 41000}}},
+ "master": {"work": {"kind": "tiles", "done": 18, "total": 24, "here": 5, "left_ms": 41000}}}
 ```
 
 - `state`:
-  - `online` — the worker's `GET /prompt` answered.
+  - `online` — the worker answered `GET /distributed/progress`, or `GET /prompt` for an older worker.
   - `offline` — it did not answer, or its saved address cannot be used.
   - `checking` — no recent answer yet.
   - `unconfigured` — a remote or cloud worker with no host; it is not called.
 - `queue_remaining` — the worker's queue length; `0` unless it is online and reported one.
 - `age_ms` — how old the answer is, or `null` if there is none.
 - `notice` — present only when a recent run left the worker out or lost it. It is there in every `state`.
+- `node` — what the worker says it is running; only when `online` and there is something to say. `name` is the node's display name (at most 60 characters). `value` and `max` are the steps of its current pass, and `left_ms` the estimated time left in that pass; each is absent when unknown. Like `queue_remaining` it is `age_ms` old. A worker with an older version of ComfyUI-Distributed sends none.
+- `work` — what the master counts for the running run, so it also works with older workers; only when `online`. `kind` is:
+  - `tiles` — an Ultimate SD Upscale: `done` of `total` tiles are rendered, `here` of them by this worker. A tile covers the whole batch, so `total` is the tiles per image. `left_ms`, when present, is the estimated time until every tile of this upscale is rendered.
+  - `images` — an image list: `done`, `total` and `here` count images.
+  - `delivered` — this worker has sent all its results of a Collector run that is still going on. It has no other field.
+- `master` — `{"work": ...}` for the master's own share of an upscale or image list; absent when there is none.
 - More fields may be added to an entry; ignore the ones you do not know.
 
 Callers share one probe per worker, and a result under 0.8 seconds old is reused. The route waits about 0.8 seconds for probes; a worker that is slower keeps its previous result for up to about 10 seconds, then shows `checking`. With `?fresh=1` it waits for a probe of every worker sent after the request (each has a 3 second limit). `settings.worker_probe_concurrency` limits how many run at once, so with many unreachable workers an answer can take longer with `fresh=1`, or show `checking` without it.
 
-`online` means only that `/prompt` answered. It does not check the ComfyUI-Distributed routes a run uses.
+`online` means only that one of those two routes answered. It does not check the ComfyUI-Distributed routes a run uses. A worker without `/distributed/progress` is asked `/prompt` in the same check and, if that answers, is not asked for progress again for 60 seconds.
 
 #### Worker notices
 
@@ -352,6 +362,17 @@ Callers share one probe per worker, and a result under 0.8 seconds old is reused
 - `models`, `models_total` — only for `missing_models`: up to 50 entries, and the full count. `folder` is the model folder, or `null` unless exactly one folder on the master has the file. `on_master` says whether the master offers the value.
 
 A new run clears the notices of the workers it requests. With several runs queued (a batch count above 1), a failure in an earlier one is still recorded, unless a later run already has its own notice for that worker. Notices are kept in memory only, so a restart of the master drops them. There is none for serverless workers, for a worker that load balancing simply did not choose, or for a run you cancel. Only Collector runs and image lists report `retrying`, `retried` and `no_result`, and only Collector runs `worker_error`.
+
+### `GET /distributed/progress`
+
+Served by every instance, for the master's status check: its queue length, exactly as `/prompt` gives it, and the node it is running.
+
+```json
+{"exec_info": {"queue_remaining": 1},
+ "node": {"name": "KSampler", "value": 12, "max": 20, "left_ms": 8000}}
+```
+
+`node` is `null` when nothing is running or it cannot be told. `value` and `max` are there only when `max` is over 1, `left_ms` only after enough steps of the same pass were seen. The answer holds no workflow text, node title or file name. The node comes from an internal record of ComfyUI, which is only read when this route is asked.
 
 ### `POST /distributed/worker/interrupt` and `POST /distributed/worker/clear_memory`
 

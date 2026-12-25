@@ -205,6 +205,19 @@ class JobCompleteUnknownJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(queue.qsize(), 2)
 
+    async def test_a_worker_has_delivered_with_its_last_result_only(self):
+        arrived = []
+        tracker = types.SimpleNamespace(arrived=lambda *delivery: arrived.append(delivery))
+        job_routes.prompt_server.distributed_pending_jobs["job"] = asyncio.Queue()
+        with patch.object(job_routes, "get_tracker", lambda: tracker):
+            for items in ([{"worker_id": "w1", "is_last": False}],
+                          [{"worker_id": "w1", "is_last": True, "worker_error": "out of memory"}]):
+                await job_routes._enqueue_worker_items("job", items)
+            self.assertEqual(arrived, [])
+            await job_routes._enqueue_worker_items(
+                "job", [{"worker_id": "w1~retry", "is_last": False}, {"worker_id": "w1~retry", "is_last": True}])
+        self.assertEqual(arrived, [("job", "w1~retry")])
+
 
 class CompressedChunkPeakMemoryTests(unittest.TestCase):
     def test_frames_are_converted_one_at_a_time(self):

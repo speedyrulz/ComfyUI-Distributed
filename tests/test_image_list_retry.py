@@ -382,6 +382,7 @@ class RetryTests(base.MasterRuntimeCase):
             ("w1", "retrying", "restarted, so its image is being rendered again on W2"),
             ("w1", "retried", "restarted; its image was rendered again on W2")])
         self.assertEqual(self.cancelled, [("w1", self.prompt_id("w1", 0))])  # It may be back with the prompt.
+        self.assertEqual(self.state.finished_by, {index: "w2" for index in range(4)})
         self.assert_clean()
 
     async def test_a_silent_workers_item_is_rendered_again(self):
@@ -482,6 +483,7 @@ class RetryTests(base.MasterRuntimeCase):
         self.deliver("w1", 0)
         self.assertEqual(await run, ["0 by w1", "1 by w2", "2 by w2"])
         self.assertIn(("w2", self.prompt_id("w2", 0)), self.cancelled)
+        self.assertEqual(self.state.finished_by, {0: "w1", 1: "w2", 2: "w2"})
         self.assertEqual(self.notes[-1], (
             "w1", "retried", "stopped answering for a while, but its image arrived after all"))
         self.assert_clean()
@@ -796,6 +798,7 @@ class RetryTests(base.MasterRuntimeCase):
         self.deliver("w3", 2)
         self.assertEqual(await run, ["0 by w2", "1 by w2", "2 by w3"])
         self.assertNotIn(("w3", 0), self.sent)
+        self.assertEqual(self.state.finished_by, {0: "w2", 1: "w2", 2: "w3"})
 
     # Interrupt.
 

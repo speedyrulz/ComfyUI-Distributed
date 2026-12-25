@@ -80,6 +80,7 @@ async def _requeue_unfinished_tiles(multi_job_id):
         missing = [task for task in task_ids if task not in queued and not done(task)]
         for task in queued + missing:
             job_data.pending_tasks.put_nowait(task)
+            job_data.rendered_by.pop(task, None)
         return missing
 
 

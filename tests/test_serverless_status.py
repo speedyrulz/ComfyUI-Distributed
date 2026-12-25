@@ -17,11 +17,13 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
             result.__dict__.update(kwargs)
             return result
         self.manager = types.SimpleNamespace(health=AsyncMock(return_value={"ok": True, "queueRemaining": 0, "message": "Ready (scales from zero)"}), public_jobs=lambda _: [], cancel=AsyncMock(return_value=1))
+        self.work = {}
         self.pool = {"id": "pool", "type": "serverless", "endpoint_id": "ep"}
         modules = {PKG: mod(PKG, __path__=[str(ROOT)]), PKG + ".api": mod("api", __path__=[str(ROOT/'api')]),
                    PKG + ".utils": mod("utils", __path__=[]),
                    PKG + ".utils.config": mod("config", load_config=lambda: {"workers": [self.pool]}),
                    PKG + ".api.orchestration": mod("orchestration", __path__=[str(ROOT/'api/orchestration')]),
+                   PKG + ".api.orchestration.run_progress": mod("run_progress", snapshot=lambda: self.work),
                    PKG + ".api.orchestration.serverless_runtime": mod("runtime", get_manager=lambda: self.manager),
                    "server": mod("server", PromptServer=types.SimpleNamespace(instance=types.SimpleNamespace(routes=types.SimpleNamespace(get=lambda _: lambda f: f, post=lambda _: lambda f: f))))}
         with patch.dict(sys.modules, modules):
@@ -36,6 +38,17 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(result.text)["ok"])
         self.manager.health.assert_awaited_once_with(self.pool, fresh=True)
         self.manager.cancel.assert_not_awaited()
+
+    async def test_the_answer_has_the_pools_own_share_of_an_image_list(self):
+        request = types.SimpleNamespace(match_info={"worker_id": "pool"})
+        share = {"kind": "images", "done": 5, "total": 8, "here": 2}
+        for work, expected in (({}, None), ({"other": share}, None), ({"other": {}, "pool": share}, share)):
+            with self.subTest(work=work):
+                self.work = work
+                answer = json.loads((await self.routes.serverless_status_endpoint(request)).text)
+                self.assertTrue(answer["ok"])
+                self.assertEqual(answer.get("work"), expected)
+                self.assertEqual("work" in answer, expected is not None)
 
     async def test_unknown_pool_cannot_cancel_other_jobs(self):
         request = types.SimpleNamespace(json=AsyncMock(return_value={"worker_id": "other"}))

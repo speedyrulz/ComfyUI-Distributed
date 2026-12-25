@@ -464,5 +464,11 @@ class ServerlessManager:
         visible = [record for record in records if is_unresolved(record)]
         visible.extend(record for record in records if not is_unresolved(record))
         unresolved_count = sum(is_unresolved(record) for record in records)
-        return [{key: record.get(key) for key in ("record_id", "job_id", "status", "worker_id", "execution_id", "error")}
-                for record in visible[:max(20, unresolved_count)]]
+        jobs = []
+        for record in visible[:max(20, unresolved_count)]:
+            job = {key: record.get(key) for key in ("record_id", "job_id", "status", "worker_id", "execution_id", "error")}
+            # Nobody updates a record an earlier session left open, so its age says nothing.
+            if self._task_is_active(record["record_id"]):
+                job["phase_ms"] = max(0, int((time.time() - record["updated_at"]) * 1000))
+            jobs.append(job)
+        return jobs

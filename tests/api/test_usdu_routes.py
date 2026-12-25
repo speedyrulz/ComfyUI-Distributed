@@ -128,6 +128,7 @@ def _load_usdu_routes_module():
         last_request: dict = field(default_factory=dict)
         durations: dict = field(default_factory=dict)
         speculated: set = field(default_factory=set)
+        rendered_by: dict = field(default_factory=dict)
 
     @dataclass
     class ImageJobState(BaseJobState):
@@ -145,6 +146,7 @@ def _load_usdu_routes_module():
         last_request: dict = field(default_factory=dict)
         durations: dict = field(default_factory=dict)
         speculated: set = field(default_factory=set)
+        rendered_by: dict = field(default_factory=dict)
 
         @property
         def pending_tasks(self):

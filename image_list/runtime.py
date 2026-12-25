@@ -98,6 +98,9 @@ class ImageListJob:
     # Tokens of attempts that were given up: an item's first complete result counts, whoever sends it.
     earlier_tokens: dict[int, list[str]] = field(default_factory=dict)
     delivered_tokens: dict[int, str] = field(default_factory=dict)  # the one that did
+    # For the panel: whom each attempt was given to, and who rendered each finished item.
+    token_workers: dict[str, str] = field(default_factory=dict)
+    finished_by: dict[int, str] = field(default_factory=dict)
     event: asyncio.Event | None = None
     created_at: float = field(default_factory=time.monotonic)
     failed: str | None = None
@@ -660,6 +663,11 @@ def get_master_job(context_id: str) -> ImageListJob | None:
         return _MASTER_JOBS.get(context_id)
 
 
+def active_jobs() -> list[ImageListJob]:
+    with _LOCK:
+        return [state for state in _MASTER_JOBS.values() if state.active]
+
+
 def remove_master_job(context_id: str) -> None:
     with _LOCK:
         _MASTER_JOBS.pop(context_id, None)
@@ -1090,6 +1098,7 @@ def register_assignment(context_id: str, item_index: int, worker_id: str, token:
             raise RuntimeError(f"Image-list item {item_index} was already assigned")
         state.expected_tokens[item_index] = token
         state.expected_workers[item_index] = worker_id
+        state.token_workers[token] = worker_id
 
 
 def release_assignment(context_id: str, item_index: int) -> None:
@@ -1506,6 +1515,7 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
 
     async def dispatch(worker_id: Any, index: int) -> dict[str, Any]:
         if worker_id in serverless_slots:
+            state.expected_workers[index] = worker_id[1]  # The pool, for the panel.
             return await controller.dispatch(worker_id, index)
         handle = {"index": index, "token": None, "worker": None}
         if index in state.results:
@@ -1753,6 +1763,16 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
             except asyncio.TimeoutError:  # Not the builtin TimeoutError on 3.10.
                 pass
 
+    async def next_finished(inflight: dict[Any, Any]):
+        """wait_next, noting who rendered the item it returns."""
+        completed = await wait_next(inflight)
+        _, index, result = completed
+        if not isinstance(result, SlotGone):
+            # The token names a worker that was given up but sent its image after all; pools have none.
+            state.finished_by[index] = state.token_workers.get(
+                state.delivered_tokens.get(index), state.expected_workers.get(index))
+        return completed
+
     async def cleanup(worker_id: Any, handle: dict[str, Any]) -> None:
         if worker_id in serverless_slots:
             # The controller owns exact manager records, including dispatches
@@ -1804,7 +1824,7 @@ async def _run_image_list_slots(state, config, workers, region, controller, *, i
                  + [worker["id"] for worker in workers] + serverless_slots)
         try:
             results = await dynamic_schedule(
-                len(state.items), slots, dispatch, wait_next, cleanup, interrupted,
+                len(state.items), slots, dispatch, next_finished, cleanup, interrupted,
                 [slot for slot in slots if slot not in serverless_slots] if retry else ())
         except ImageListCancelledError:
             raise

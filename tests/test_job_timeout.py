@@ -83,6 +83,7 @@ def _load_job_timeout_module():
         batch_size: int = 0
         num_tiles_per_image: int = 0
         batched_static: bool = False
+        rendered_by: dict = field(default_factory=dict)
 
         @property
         def pending_tasks(self):
@@ -104,6 +105,7 @@ def _load_job_timeout_module():
         batch_size: int = 0
         num_tiles_per_image: int = 0
         batched_static: bool = False
+        rendered_by: dict = field(default_factory=dict)
 
     job_models_module.BaseJobState = BaseJobState
     job_models_module.ImageJobState = ImageJobState

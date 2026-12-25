@@ -149,6 +149,14 @@ closed locally, while interrupted `SUBMITTING` records without IDs become
 
 </details>
 
+### Progress in the status answer
+
+In `GET /distributed/serverless/status/<worker_id>`, an entry of `jobs` that this
+master is following has `phase_ms`: the time since that job's status last
+changed. A record left open by an earlier session has none. While the pool holds
+image-list items, or has finished some, the answer also has `work`, as in
+[`worker_status`](comfyui-distributed-api.md#get-distributedworker_status).
+
 ### Reconcile or acknowledge recovery
 
 Recovery uses the same trusted-master API as the panel; it never resubmits a job. Before you resolve a job by hand, verify on Runpod that it is no longer running or queued: an unverified job can still be billable.

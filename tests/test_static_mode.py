@@ -497,7 +497,7 @@ class StaticMasterSpeculationTests(unittest.IsolatedAsyncioTestCase):
         job.pending_tasks, job.completed_tasks = asyncio.Queue(), {}
         job.worker_status = {"w1": 0.0}
         job.assigned_at, job.last_request = {1: {"w1"}}, {"w1": (time.monotonic() - 100, 1)}
-        job.durations, job.speculated = {"w1": list(durations)}, set()
+        job.durations, job.speculated, job.rendered_by = {"w1": list(durations)}, set(), {}
         return job
 
     async def _collect(self, job, speculate_as):

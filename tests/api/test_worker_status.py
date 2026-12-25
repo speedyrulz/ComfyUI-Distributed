@@ -41,6 +41,10 @@ def _load_modules():
         execution.validate_prompt = None
         execution.SENSITIVE_EXTRA_DATA_KEYS = ()
         sys.modules["execution"] = execution
+    # What the master counts has its own tests; these cover how the route reports it.
+    run_progress = types.ModuleType(f"{_PACKAGE}.api.orchestration.run_progress")
+    run_progress.snapshot = lambda: {}
+    sys.modules[run_progress.__name__] = run_progress
     try:
         routes = __import__(f"{_PACKAGE}.api.worker_routes", fromlist=["*"])
         network = __import__(f"{_PACKAGE}.utils.network", fromlist=["*"])
@@ -244,6 +248,204 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.probes.calls), 3)
 
 
+def _progress(queue_remaining=0, **node):
+    return {**_answer(queue_remaining), "node": node or None}
+
+
+class ProgressProbeTests(unittest.IsolatedAsyncioTestCase):
+    """Which of the two worker routes the cache asks, and what it takes from the answer."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.calls = []
+        self.progress = None  # what /distributed/progress gives; an exception is raised
+        self.prompt = _answer(1)
+        self.url = "http://10.0.0.1:8188"
+
+        async def probe(url):
+            self.calls.append("prompt")
+            return self.prompt
+
+        async def probe_progress(url):
+            self.calls.append("progress")
+            if isinstance(self.progress, Exception):
+                raise self.progress
+            return self.progress
+
+        self.cache = status.WorkerStatusCache(
+            probe, lambda _worker: self.url, clock=lambda: self.now, probe_progress=probe_progress)
+
+    async def check(self, after=1.0):
+        self.now += after
+        self.calls.clear()
+        return (await self.cache.collect([_worker()], {}, 8))["w1"]
+
+    async def test_one_request_when_the_worker_has_the_route(self):
+        self.progress = _progress(2, name="KSampler", value=12, max=20, left_ms=8000)
+        entry = await self.check()
+        self.assertEqual(self.calls, ["progress"])
+        self.assertEqual(entry, {"state": "online", "queue_remaining": 2, "age_ms": 0,
+                                 "node": {"name": "KSampler", "value": 12, "max": 20, "left_ms": 8000}})
+        self.progress = _progress()
+        self.assertNotIn("node", await self.check())
+
+    async def test_older_worker_is_asked_prompt_at_once_and_remembered_for_a_minute(self):
+        entry = await self.check()
+        self.assertEqual(self.calls, ["progress", "prompt"])
+        self.assertEqual(entry, {"state": "online", "queue_remaining": 1, "age_ms": 0})
+        await self.check(after=59)
+        self.assertEqual(self.calls, ["prompt"])
+        await self.check(after=1)
+        self.assertEqual(self.calls, ["progress", "prompt"])
+
+    async def test_not_remembered_when_prompt_fails_too(self):
+        self.prompt = None
+        self.assertEqual((await self.check())["state"], "offline")
+        await self.check()
+        self.assertEqual(self.calls, ["progress", "prompt"])
+
+    async def test_unreachable_worker_is_asked_once(self):
+        for error in (asyncio.TimeoutError(), OSError("refused")):
+            with self.subTest(error=type(error).__name__):
+                self.progress = error
+                entry = await self.check()
+                self.assertEqual((entry["state"], self.calls), ("offline", ["progress"]))
+
+    async def test_forgotten_worker_is_asked_for_progress_again(self):
+        await self.check()
+        self.cache.forget("w1")
+        await self.check()
+        self.assertEqual(self.calls, ["progress", "prompt"])
+
+    async def test_node_goes_away_with_the_worker(self):
+        self.progress = _progress(1, name="KSampler")
+        self.assertEqual((await self.check())["node"], {"name": "KSampler"})
+        self.progress = OSError("gone")
+        self.assertEqual(await self.check(), {"state": "offline", "queue_remaining": 0, "age_ms": 0})
+
+    async def test_hostile_node_answers(self):
+        nan, inf = float("nan"), float("inf")
+        named = {"name": "n"}
+        cases = [
+            (None, None), ("KSampler", None), ([], None), ({}, None), ({"name": 5}, None),
+            ({"name": " \n\t "}, None), ({"value": 1, "max": 2}, None),
+            ({"name": "  a\n\n b\t" + "x" * 100}, {"name": ("a b " + "x" * 100)[:60]}),
+            ({**named, "value": 3, "max": 2}, named), ({**named, "value": nan, "max": 2}, named),
+            ({**named, "value": 1, "max": inf}, named), ({**named, "value": -1, "max": 2}, named),
+            ({**named, "value": True, "max": 2}, named), ({**named, "value": "1", "max": 2}, named),
+            ({**named, "value": 1, "max": 10 ** 400}, named), ({**named, "value": 1}, named),
+            ({**named, "left_ms": 5}, named),
+            ({**named, "value": 1, "max": 2, "left_ms": nan}, {**named, "value": 1, "max": 2}),
+            ({**named, "value": 1, "max": 2, "left_ms": -5}, {**named, "value": 1, "max": 2}),
+            ({**named, "value": 1.9, "max": 2, "left_ms": 0, "title": "secret"},
+             {**named, "value": 1, "max": 2, "left_ms": 0}),
+        ]
+        for node, expected in cases:
+            with self.subTest(node=str(node)[:60]):
+                self.progress = {**_answer(), "node": node}
+                entry = await self.check()
+                self.assertEqual((entry["state"], entry.get("node")), ("online", expected))
+                json.dumps(entry, allow_nan=False)
+
+
+class ProgressRequestTests(unittest.IsolatedAsyncioTestCase):
+    """network.probe_worker_progress against a real server."""
+
+    async def asyncSetUp(self):
+        self.paths = []
+        self.reply = lambda: web.json_response(_progress(1, name="KSampler"))
+
+        async def handle(request):
+            self.paths.append(request.path)
+            reply = self.reply()
+            return await reply if asyncio.iscoroutine(reply) else reply
+
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", handle)
+        self.server = TestServer(app, host="127.0.0.1")
+        await self.server.start_server()
+        self.addAsyncCleanup(self.server.close)
+        self.addAsyncCleanup(network.cleanup_client_session)
+        self.url = f"http://127.0.0.1:{self.server.port}/"
+
+    async def test_answer_of_a_current_worker(self):
+        self.assertEqual(await network.probe_worker_progress(self.url), _progress(1, name="KSampler"))
+        self.assertEqual(self.paths, ["/distributed/progress"])
+
+    async def test_answers_that_mean_the_route_is_missing(self):
+        replies = {
+            "404": lambda: web.Response(status=404),
+            "500": lambda: web.Response(status=500),
+            "page": lambda: web.Response(text="<html>", content_type="text/html"),
+            "broken": lambda: web.Response(text="{", content_type="application/json"),
+            "list": lambda: web.json_response([1]),
+            "other": lambda: web.json_response({"status": "ok"}),
+        }
+        for name, reply in replies.items():
+            with self.subTest(name):
+                self.reply = reply
+                self.assertIsNone(await network.probe_worker_progress(self.url))
+
+    async def test_timeout_and_refused_connection_are_raised(self):
+        async def hang():
+            await asyncio.sleep(1)
+            return web.Response()
+
+        self.reply = hang
+        with self.assertRaises(asyncio.TimeoutError):
+            await network.probe_worker_progress(self.url, timeout=0.1)
+        await self.server.close()
+        with self.assertRaises(Exception):
+            await network.probe_worker_progress(self.url, timeout=1)
+
+
+class ProgressRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_queue_info_and_the_running_node(self):
+        prompt_server = types.SimpleNamespace(get_queue_info=lambda: _answer(3))
+        server = types.SimpleNamespace(PromptServer=types.SimpleNamespace(instance=prompt_server))
+        looked = []
+        with patch.object(routes, "server", server), \
+                patch.object(routes, "look_again", looked.append), \
+                patch.object(routes, "current_node", lambda _server: {"name": "KSampler"}):
+            response = await routes.get_progress_endpoint(_Request())
+        self.assertEqual(json.loads(response.text), {**_answer(3), "node": {"name": "KSampler"}})
+        self.assertEqual(looked, [prompt_server])
+
+    async def test_status_route_adds_the_counted_work(self):
+        workers = [_worker(), _worker("old", host="10.0.0.2"), _worker("gone", host="10.0.0.3"),
+                   _worker("idle", host="10.0.0.4")]
+
+        async def probe(url):
+            return None if "10.0.0.3" in url else _answer()
+
+        async def probe_progress(url):
+            return _progress(1, name="KSampler") if "10.0.0.1" in url else None
+
+        tiles = {"kind": "tiles", "done": 3, "total": 9, "here": 1}
+        counted = {"w1": tiles, "old": {"kind": "delivered"}, "gone": tiles, "master": tiles, "unlisted": tiles}
+        cache = status.WorkerStatusCache(probe, network.build_worker_url, probe_progress=probe_progress)
+        manager = types.SimpleNamespace(processes={})
+        with patch.object(routes, "load_config", lambda: {"workers": workers}), \
+                patch.object(routes, "get_worker_manager", return_value=manager), \
+                patch.object(routes, "_worker_status_cache", cache), \
+                patch.object(routes.run_progress, "snapshot", lambda: counted):
+            body = json.loads((await routes.get_worker_status_endpoint(_Request())).text)
+
+        self.assertEqual(body["master"], {"work": tiles})
+        entries = body["workers"]
+        self.assertEqual({key: entry.get("work") for key, entry in entries.items()},
+                         {"w1": tiles, "old": {"kind": "delivered"}, "gone": None, "idle": None})
+        self.assertEqual(entries["gone"]["state"], "offline")
+        self.assertEqual({key: entry.get("node") for key, entry in entries.items() if "node" in entry},
+                         {"w1": {"name": "KSampler"}})
+
+        with patch.object(routes, "load_config", lambda: {"workers": []}), \
+                patch.object(routes, "get_worker_manager", return_value=manager), \
+                patch.object(routes, "_worker_status_cache", cache):
+            body = json.loads((await routes.get_worker_status_endpoint(_Request())).text)
+        self.assertEqual(body, {"status": "success", "workers": {}})
+
+
 class _Request:
     headers = {}
     path = "/distributed/test"
@@ -268,9 +470,12 @@ class CommandRouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.received = []
         self.reply = lambda: web.Response(text="secret body")
+        self.missing = set()  # paths this worker does not have
 
         async def handle(request):
             self.received.append((request.method, request.path_qs, await request.text()))
+            if request.path in self.missing:
+                return web.Response(status=404)
             reply = self.reply()
             return await reply if asyncio.iscoroutine(reply) else reply
 
@@ -363,6 +568,7 @@ class CommandRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_route_reports_only_states_and_numbers(self):
         self.workers[0]["enabled"] = True
+        self.missing = {"/distributed/progress"}  # an older worker
         self.reply = lambda: web.json_response({"exec_info": {"queue_remaining": 3}, "note": "secret"})
         manager = types.SimpleNamespace(processes={})
         with patch.object(routes, "get_worker_manager", return_value=manager):
@@ -372,7 +578,7 @@ class CommandRouteTests(unittest.IsolatedAsyncioTestCase):
         body = json.loads(response.text)
         entry = body["workers"]["w1"]
         self.assertEqual((body["status"], entry["state"], entry["queue_remaining"]), ("success", "online", 3))
-        self.assertEqual(self.received, [("GET", "/prompt", "")])
+        self.assertEqual(self.received, [("GET", "/distributed/progress", ""), ("GET", "/prompt", "")])
 
     async def test_status_route_adds_the_notice_in_every_state(self):
         notices = routes.run_notices

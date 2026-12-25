@@ -27,6 +27,7 @@ except ImportError:
 from .queue_request import FrontRequest, parse_queue_request_payload
 from .request_guard import _rejection_reason
 from .orchestration import run_notices
+from .orchestration.worker_runs import get_tracker
 
 prompt_server = server.PromptServer.instance
 
@@ -429,8 +430,11 @@ async def _enqueue_worker_items(multi_job_id, items):
                     item.setdefault("received_at", received_at)
                     await pending.put(item)
                 size = pending.qsize()
-                if any(item.get("is_last") for item in items):
+                last = next((item for item in items if item.get("is_last")), None)
+                if last is not None:
                     _notify_worker_result(multi_job_id)
+                    if "worker_error" not in last:
+                        get_tracker().arrived(multi_job_id, last["worker_id"])
                 return size
         # A cancelled run's queue is gone for good; do not hold the request
         # (and its decoded tensors) for the whole grace period.

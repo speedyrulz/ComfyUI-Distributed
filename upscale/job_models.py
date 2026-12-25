@@ -28,6 +28,8 @@ class TileJobState(BaseJobState):
     last_request: dict = field(default_factory=dict)
     durations: dict = field(default_factory=dict)
     speculated: set = field(default_factory=set)
+    # Task -> the participant that rendered it first, for the panel; without those queued again.
+    rendered_by: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -51,6 +53,8 @@ class ImageJobState(BaseJobState):
     last_request: dict = field(default_factory=dict)
     durations: dict = field(default_factory=dict)
     speculated: set = field(default_factory=set)
+    # Task -> the participant that rendered it first, for the panel; without those queued again.
+    rendered_by: dict = field(default_factory=dict)
 
     @property
     def pending_tasks(self):

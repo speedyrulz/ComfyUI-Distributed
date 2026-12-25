@@ -218,6 +218,7 @@ def _load_worker_routes_module():
         return None
 
     network_module.probe_worker = _probe_worker
+    network_module.probe_worker_progress = _probe_worker
 
     async def _get_client_session():
         raise RuntimeError("not used in these tests")
@@ -262,6 +263,10 @@ def _load_worker_routes_module():
     schemas_module.require_fields = _require_fields
     schemas_module.validate_worker_id = _validate_worker_id
     sys.modules[f"{package_name}.api.schemas"] = schemas_module
+
+    run_progress_module = types.ModuleType(f"{package_name}.api.orchestration.run_progress")
+    run_progress_module.snapshot = lambda: {}
+    sys.modules[run_progress_module.__name__] = run_progress_module
 
     spec = importlib.util.spec_from_file_location(f"{package_name}.api.worker_routes", module_path)
     module = importlib.util.module_from_spec(spec)

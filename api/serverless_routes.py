@@ -3,6 +3,7 @@ from aiohttp import web
 import server
 
 from ..utils.config import load_config
+from .orchestration.run_progress import snapshot
 from .orchestration.serverless_runtime import get_manager
 from .orchestration.runpod_client import RunpodError
 from .request_guard import same_origin_only
@@ -21,8 +22,11 @@ async def _status(worker_id, fresh=False):
     try:
         manager = get_manager()
         jobs = manager.public_jobs(worker_id)
-        result = await manager.health(worker, fresh=fresh)
-        return web.json_response(dict(result, jobs=jobs))
+        result = dict(await manager.health(worker, fresh=fresh), jobs=jobs)
+        work = snapshot().get(str(worker_id))
+        if work is not None:
+            result["work"] = work
+        return web.json_response(result)
     except Exception as exc:
         message = str(exc) if isinstance(exc, RunpodError) else "Check the saved endpoint ID and API key"
         return web.json_response({"ok": False, "queueRemaining": 0, "message": message, "jobs": jobs})

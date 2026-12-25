@@ -577,3 +577,95 @@
     opacity: 0.45;
     cursor: not-allowed;
 }
+
+/* How far a worker is, lined up under its status word. Always one line, so the cards do not move. */
+.dist-worker-progress {
+    display: none;
+    container-type: inline-size;
+    margin: 0 12px 10px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--dist-card-title);
+}
+
+.dist-worker-progress--shown {
+    display: block;
+}
+
+.dist-worker-progress__line {
+    display: flex;
+    min-height: 1.4em;
+    margin-left: 30px;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+/* What does not fit is cut in this order; the tooltip has it all. */
+.dist-worker-progress__what,
+.dist-worker-progress__here,
+.dist-worker-progress__time {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.dist-worker-progress__what {
+    flex-shrink: 10000;
+}
+
+.dist-worker-progress__here {
+    flex-shrink: 100;
+}
+
+.dist-worker-progress__count,
+.dist-worker-progress__rest {
+    flex-shrink: 0;
+}
+
+.dist-worker-progress__what:not(:empty) + .dist-worker-progress__count {
+    margin-left: 6px;
+}
+
+.dist-worker-progress__here,
+.dist-worker-progress__rest {
+    white-space: pre;
+}
+
+.dist-worker-progress__time {
+    margin-left: auto;
+    padding-left: 8px;
+    color: var(--dist-card-subtext);
+}
+
+.dist-worker-progress__bar {
+    height: 3px;
+    margin: 4px 0 0 30px;
+    border-radius: 2px;
+    overflow: hidden;
+}
+
+.dist-worker-progress__bar--known {
+    background: var(--dist-divider);
+}
+
+.dist-worker-progress__fill {
+    height: 100%;
+    background: var(--dist-card-subtext);
+}
+
+@container (max-width: 240px) {
+    /* No room to show it, but still read out. */
+    .dist-worker-progress__here {
+        position: absolute;
+        clip-path: inset(50%);
+    }
+
+    .dist-worker-progress__line {
+        font-size: 11px;
+    }
+
+    .dist-worker-progress__line,
+    .dist-worker-progress__bar {
+        margin-left: 0;
+    }
+}

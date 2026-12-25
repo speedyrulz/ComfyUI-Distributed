@@ -47,6 +47,7 @@ def note_request(job_data, participant_id, now):
     participant_id = str(participant_id)
     since, task_id = job_data.last_request.get(participant_id, (now, None))
     if task_id is not None:
+        job_data.rendered_by.setdefault(task_id, participant_id)
         durations = job_data.durations.setdefault(participant_id, [])
         durations.append(max(0.0, now - since))
         del durations[:-MAX_DURATION_SAMPLES]

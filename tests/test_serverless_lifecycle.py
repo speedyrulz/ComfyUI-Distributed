@@ -245,6 +245,40 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({record["record_id"] for record in records}, {str(index) for index in range(22)})
         self.assertTrue(all(record["status"] == "UNKNOWN" for record in records))
 
+    async def test_only_followed_jobs_say_how_long_their_status_has_lasted(self):
+        self.retained("IN_PROGRESS")
+        self.manager.ledger.update("done", worker_id="pool", status="COMPLETED", updated_at=2)
+        running, finish = asyncio.Event(), asyncio.Event()
+
+        async def status(_job_id):
+            if running.is_set():
+                await finish.wait()
+                return {"status": "COMPLETED", "output": {}}
+            running.set()
+            return {"status": "IN_PROGRESS"}
+
+        self.api.status = status
+        self.manager.poll_seconds = 0
+        with patch.object(runtime, "PER_WORKER_JOB_LIMIT", 2):
+            await self.manager.start("exec", "prompt", [self.prepared])
+            while self._live().get("status") != "IN_PROGRESS":
+                await asyncio.sleep(0.01)
+            changed = next(record["updated_at"] for record in self.manager.ledger.all()
+                           if record.get("execution_id") == "exec")
+            for later, expected in ((192.5, 192500), (-60, 0)):  # the clock may be set back
+                with patch.object(runtime, "time", types.SimpleNamespace(time=lambda: changed + later)):
+                    self.assertAlmostEqual(self._live()["phase_ms"], expected, delta=1)
+                    others = [job for job in self.manager.public_jobs("pool") if job["execution_id"] != "exec"]
+            self.assertEqual({job["record_id"] for job in others}, {"old", "done"})
+            self.assertFalse(any("phase_ms" in job for job in others))
+            finish.set()
+            await self.manager.wait_for_execution("exec")
+        self.assertEqual(self._live()["status"], "COMPLETED")
+        self.assertNotIn("phase_ms", self._live())
+
+    def _live(self):
+        return next(job for job in self.manager.public_jobs("pool") if job["execution_id"] == "exec")
+
 
 class GlobalCapacityTests(unittest.IsolatedAsyncioTestCase):
     """The documented 64-job limit also counts jobs retained in the journal."""

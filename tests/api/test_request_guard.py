@@ -155,6 +155,7 @@ GUARDED = {
     ("GET", "/distributed/managed_workers"),
     ("GET", "/distributed/local-worker-status"),
     ("GET", "/distributed/worker_status"),
+    ("GET", "/distributed/progress"),
     ("POST", "/distributed/worker/interrupt"),
     ("POST", "/distributed/worker/clear_memory"),
     ("GET", "/distributed/worker_log/{worker_id}"),
