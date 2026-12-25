@@ -22,6 +22,7 @@ const SETTING_LABELS = {
     auto_launch_workers: "Auto-launch of local workers",
     stop_workers_on_master_exit: "Stop local workers on master exit",
     master_delegate_only: "Orchestrator-only master",
+    retry_failed_work: "Retry failed work on another GPU",
 };
 
 // Exported for tests; ComfyUI only uses the registerExtension side effect below.

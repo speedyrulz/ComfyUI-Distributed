@@ -85,6 +85,7 @@ CONFIG_SCHEMA = {
     "websocket_orchestration": (bool, None),
     "model_preflight": (str, lambda value: value in ("skip", "fail", "off")),
     "speculative_tile_reruns": (bool, None),
+    "retry_failed_work": (bool, None),
     "has_auto_populated_workers": (bool, None),
     "worker_groups": (list, _is_worker_group_list),
 }
@@ -116,6 +117,7 @@ _SETTINGS_FIELDS = {
     "websocket_orchestration",
     "model_preflight",
     "speculative_tile_reruns",
+    "retry_failed_work",
     "has_auto_populated_workers",
 }
 

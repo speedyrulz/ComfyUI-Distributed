@@ -338,13 +338,15 @@ Callers share one probe per worker, and a result under 0.8 seconds old is reused
 | `rejected` | `failed`; `skipped` when load balancing goes on with another participant | It refused the prompt. |
 | `send_failed` | `failed` | The prompt could not be sent. |
 | `maybe_accepted` | `failed` | It did not confirm the prompt and may be running it. |
+| `retrying` | `failed` | It was lost, and another worker is [rendering its images again](#retrying-a-lost-workers-images). |
+| `retried` | `failed` | It was lost, and another worker rendered its images; or it came back and sent them after all. |
 | `no_result` | `failed` | The Collector stopped waiting for its result. |
 | `worker_error` | `failed` | Its run failed. |
 
 - `message` — plain text of up to 300 characters. For `rejected` and `worker_error` it can include the worker's own error text, so show it as text, not markup.
 - `models`, `models_total` — only for `missing_models`: up to 50 entries, and the full count. `folder` is the model folder, or `null` unless exactly one folder on the master has the file. `on_master` says whether the master offers the value.
 
-A new run clears the notices of the workers it requests. With several runs queued (a batch count above 1), a failure in an earlier one is still recorded, unless a later run already has its own notice for that worker. Notices are kept in memory only, so a restart of the master drops them. There is none for serverless workers, for a worker that load balancing simply did not choose, or for a run you cancel. Only Collector runs report `no_result` and `worker_error`.
+A new run clears the notices of the workers it requests. With several runs queued (a batch count above 1), a failure in an earlier one is still recorded, unless a later run already has its own notice for that worker. Notices are kept in memory only, so a restart of the master drops them. There is none for serverless workers, for a worker that load balancing simply did not choose, or for a run you cancel. Only Collector runs report `retrying`, `retried`, `no_result` and `worker_error`.
 
 ### `POST /distributed/worker/interrupt` and `POST /distributed/worker/clear_memory`
 
@@ -357,12 +359,28 @@ Body: `{"worker_id": "..."}`. The master posts `{}` to the worker's `/interrupt`
 
 ---
 
+## Retrying a lost worker's images
+
+In a normal Collector run, when a worker crashes, restarts or can no longer be reached, the master sends its share to another worker of the same run, once. The images take the lost worker's place in the result, with the same seeds (another GPU model may give slightly different pixels). Stopping a local worker from the panel during a run counts too. The worker's card says what happened. `settings.retry_failed_work` turns this off (**Retry failed work on another GPU** in the panel); it is on by default and read when the run is queued.
+
+A lost worker is noticed after about the worker timeout, sooner if it restarted and has nothing else queued. A worker that answers that the run's prompt is waiting or running is waited for, however slow it is.
+
+Changed, with the setting on or off: a Collector run gives up a worker that has not answered for the whole worker timeout, even while other workers are busy. A tunnel outage longer than the timeout therefore counts as a lost worker. If the worker comes back and delivers first, its images are used; none are doubled.
+
+No retry happens:
+
+- after an error the worker reports, such as out of memory or an interrupt. This includes a worker that rendered but lost the connection while sending, and reports that as an error.
+- for load-balanced runs, image lists, Runpod workers, workflows with an Ultimate SD Upscale Distributed node, or a crash of the master.
+- when no other worker of the run is free to take over: the run had only one, the others have moved on to an upscale queued behind this run, or all were lost. The run then ends without the lost images, and so it does if the retry fails too.
+
+The whole share is rendered again, even if part of it had arrived. Deleting a waiting prompt on the worker's own ComfyUI page looks like a restart, so it is retried.
+
 ## Other endpoints
 
 The panel uses these routes; scripts can call them too. Bodies are JSON.
 
 - `GET /distributed/config` — the saved config. API keys are never returned.
-- `POST /distributed/config/update_setting` — `{"key": "...", "value": ...}` for one of `worker_timeout_seconds`, `debug`, `auto_launch_workers`, `stop_workers_on_master_exit`, `master_delegate_only`, `websocket_orchestration`, `model_preflight`, `speculative_tile_reruns`. The last two are described in [Settings without a panel control](#settings-without-a-panel-control).
+- `POST /distributed/config/update_setting` — `{"key": "...", "value": ...}` for one of `worker_timeout_seconds`, `debug`, `auto_launch_workers`, `stop_workers_on_master_exit`, `master_delegate_only`, `websocket_orchestration`, `retry_failed_work`, `model_preflight`, `speculative_tile_reruns`. The last two are described in [Settings without a panel control](#settings-without-a-panel-control).
 - `POST /distributed/config/update_worker` — `{"worker_id": "...", ...}` with the fields to change (`enabled`, `name`, `type`, `host`, `port`, `cuda_device`, `extra_args`); an unknown ID adds a worker. Serverless fields are described in [Serverless workers](serverless-workers.md). A `host` that cannot be used as a worker address is refused: it must give an `http(s)` host name or IP with a valid port, without `?`, `#`, backslashes, spaces or control characters. A bulk `POST /distributed/config` applies the same check to new or changed hosts.
 - `POST /distributed/config/delete_worker` — `{"worker_id": "..."}`. The worker is also removed from every group.
 - `POST /distributed/config/save_group` — creates a worker group, or with `group_id` changes the fields given: `{"group_id"?, "name"?, "worker_ids"?}`. A new group needs a `name` (1 to 60 characters, unique ignoring case); without `worker_ids` it takes the workers that are enabled now, and `[]` means the master alone. At most 32 groups. Returns `{"status": "success", "group": {"id", "name", "worker_ids"}}`. Groups are stored under `worker_groups` in `gpu_config.json`.

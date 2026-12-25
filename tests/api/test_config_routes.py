@@ -241,6 +241,8 @@ class UpdateSettingValidationTests(unittest.IsolatedAsyncioTestCase):
             ("worker_timeout_seconds", -5),
             ("debug", "yes"),
             ("master_delegate_only", 1),
+            ("retry_failed_work", "no"),
+            ("retry_failed_work", 0),
         ]:
             with self.subTest(key=key, value=value):
                 cfg = _server_config()
@@ -256,6 +258,7 @@ class UpdateSettingValidationTests(unittest.IsolatedAsyncioTestCase):
             ("debug", True),
             ("debug", False),
             ("has_auto_populated_workers", True),
+            ("retry_failed_work", False),
         ]:
             with self.subTest(key=key, value=value):
                 cfg = _server_config()

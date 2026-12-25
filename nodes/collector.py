@@ -86,16 +86,13 @@ def merge_audio_pieces(pieces):
         raise ValueError(f"Cannot combine audio with mismatched batch shapes ({shapes}): {exc}") from exc
 
 
-def _forget_worker_runs(job_id):
-    """The Collector finished: the workers' prompts for this job are done.
-
-    Returns when the run was dispatched (monotonic seconds), or None if unknown.
-    """
+def _watch_worker_runs(job_id, slots, note):
+    """The watch over the workers' prompts for this job, or None without the api package."""
     try:
-        from ..api.orchestration.worker_runs import get_tracker
-    except ImportError:  # api package unavailable (stripped-down harness)
+        from ..api.orchestration.worker_runs import JobWatch
+    except ImportError:  # stripped-down harness
         return None
-    return get_tracker().forget(job_id)
+    return JobWatch(job_id, slots, note)
 
 
 # Next to no time means the images came from ComfyUI's cache: that says nothing about the GPU.
@@ -122,12 +119,14 @@ def _record_master_speed(job_id, images, reached_at):
     return False
 
 
-def _record_worker_speeds(started, done_at, worker_images, cached=False):
+def _record_worker_speeds(started, done_at, worker_images, cached=False, retried=None):
     """Feed each regular worker's images-per-second into the speed model used by Distributed Batch Size.
 
     Called when the collection is over, so everyone, the master included, is
-    also noted as free for the next run. A ``cached`` run is not measured.
+    also noted as free for the next run. A ``cached`` run is not measured, nor
+    are the ``retried`` workers (id -> when it finished a retry, or None).
     """
+    retried = retried or {}
     try:
         from ..utils import worker_speed
     except ImportError:
@@ -137,10 +136,15 @@ def _record_worker_speeds(started, done_at, worker_images, cached=False):
             continue
         seconds = 0.0 if cached or started is None else worker_speed.busy_seconds(worker_id, started, finished)
         worker_speed.mark_free(worker_id, finished)
+        if worker_id in retried:
+            continue
         if seconds < MIN_MEASURED_SECONDS:
             continue
         images = sum(int(tensor.shape[0]) for tensor in (worker_images.get(worker_id) or {}).values())
         worker_speed.record(worker_id, images, seconds)
+    for worker_id, finished in retried.items():
+        if finished is not None:
+            worker_speed.mark_free(worker_id, finished)
     worker_speed.mark_free(worker_speed.MASTER, time.monotonic())
 
 
@@ -829,6 +833,14 @@ class DistributedCollectorNode:
         worker_images[worker_id][image_index] = tensor
         return 1
 
+    @staticmethod
+    def _keep_attempt(slot, kept, attempt_ids, *stores):
+        """Of one slot's attempts keep a single one's frames and audio, under the slot's id."""
+        for store in stores:
+            found = {attempt_id: store.pop(attempt_id) for attempt_id in attempt_ids if attempt_id in store}
+            if kept in found:
+                store[slot] = found[kept]
+
     # Collector sockets a comfy-media-v1 serverless pool may return.
     TYPED_MEDIA_SOCKETS = ("images", "audio")
 
@@ -1060,15 +1072,14 @@ class DistributedCollectorNode:
         return False
 
     @staticmethod
-    def _note_no_result(multi_job_id, worker_ids):
-        """Tell the panel which workers the Collector gave up on (not after a user's interrupt)."""
+    def _note_worker(multi_job_id, worker_id, code, message=None):
+        """Tell the panel what became of a worker's share (not after a user's interrupt)."""
         try:
             if getattr(comfy.model_management, "processing_interrupted", lambda: False)():
                 return
             from ..api.orchestration import run_notices
-            for worker_id in worker_ids:
-                run_notices.note_job(multi_job_id, worker_id, "no_result",
-                                     "sent no result in time, so the run stopped waiting for it")
+            run_notices.note_job(multi_job_id, worker_id, code,
+                                 message or "sent no result in time, so the run stopped waiting for it")
         except Exception as exc:
             debug_log(f"Collector - Run notice not recorded: {exc}")
 
@@ -1146,13 +1157,16 @@ class DistributedCollectorNode:
         collected_count = 0
         workers_done = set()
         done_at = {}  # worker id -> when its final result reached the master
-        
+        watch = _watch_worker_runs(
+            multi_job_id, expected_workers, lambda *notice: self._note_worker(multi_job_id, *notice))
+
         # Use unified worker timeout from config/UI with simple sliced waits
         base_timeout = float(get_worker_timeout_seconds())
         slice_timeout = min(max(0.1, HEARTBEAT_INTERVAL / 20.0), base_timeout)
         last_activity = time.time()
-        
-        
+        idle = set()  # slots without a record that are not waited for any longer
+        lost = set()  # the same for slots the watch gave up on
+
         # Get queue size before starting
         async with prompt_server.distributed_jobs_lock:
             q = prompt_server.distributed_pending_jobs[multi_job_id]
@@ -1185,11 +1199,23 @@ class DistributedCollectorNode:
                 raise RuntimeError(f"Serverless participant {participant} failed: {message}")
 
             result_worker_id = str(result["worker_id"])
+            # Each attempt at a worker's share reports under its own id. None: this worker has no record.
+            attempt = watch.attempt(result_worker_id) if watch else None
+            slot = attempt.slot if attempt else result_worker_id
+            idle.discard(slot)
+            if attempt and slot in workers_done:
+                debug_log(f"Master - Ignoring {result_worker_id}: another attempt already delivered this share")
+                return
             if "worker_error" in result:
-                if result_worker_id in expected_workers and result_worker_id not in workers_done:
+                if slot in expected_workers and slot not in workers_done:
+                    if attempt and not watch.reported_error(attempt):
+                        log(f"Master - {result_worker_id} failed: {result['worker_error']}")
+                        return
                     raise RuntimeError(f"Worker {result_worker_id} failed: {result['worker_error']}")
                 debug_log(f"Master - Ignoring error report from unexpected or finished worker {result_worker_id}")
                 return
+            if attempt:
+                watch.received(attempt)
             if "media" in result:
                 if result_worker_id not in serverless_workers:
                     raise RuntimeError(f"Unexpected serverless media participant {result_worker_id}")
@@ -1222,14 +1248,22 @@ class DistributedCollectorNode:
                 worker_audio[result_worker_id] = result_audio
                 debug_log(f"Master - Got audio from worker {result_worker_id}")
             if is_last:
+                finished = result.get("received_at") or time.monotonic()
                 if result_worker_id in expected_workers:
-                    done_at.setdefault(result_worker_id, result.get("received_at") or time.monotonic())
-                mark_worker_done(result_worker_id)
+                    done_at.setdefault(result_worker_id, finished)
+                if attempt:
+                    # The first complete attempt has the share; the others' frames go.
+                    self._keep_attempt(slot, attempt.id, watch.attempt_ids(slot), worker_images, worker_audio)
+                    watch.completed(attempt, finished)
+                mark_worker_done(slot)
 
         try:
-            while len(workers_done) < num_workers:
+            while workers_done != expected_workers:
+                if not (expected_workers - workers_done - idle - lost) and q.empty():
+                    break
                 # Check for user interruption to abort collection promptly.
                 comfy.model_management.throw_exception_if_processing_interrupted()
+                timed_out = False
                 try:
                     async with prompt_server.distributed_jobs_lock:
                         q = prompt_server.distributed_pending_jobs[multi_job_id]
@@ -1241,82 +1275,80 @@ class DistributedCollectorNode:
                     base_timeout = float(get_worker_timeout_seconds())
 
                 except asyncio.TimeoutError:
-                    if (time.time() - last_activity) < base_timeout:
-                        comfy.model_management.throw_exception_if_processing_interrupted()
-                        continue
-                    comfy.model_management.throw_exception_if_processing_interrupted()
-                    missing_workers = expected_workers - workers_done
+                    timed_out = True
 
-                    # A queue delivery can race the timed wait. Process it before
-                    # declaring an owned provider slot stopped without a result.
-                    async with prompt_server.distributed_jobs_lock:
-                        current_q = prompt_server.distributed_pending_jobs.get(multi_job_id)
-                        queue_has_results = current_q is not None and not current_q.empty()
-                    if queue_has_results:
-                        continue
+                if watch:
+                    lost = watch.step(expected_workers - workers_done, base_timeout,
+                                      min(HEARTBEAT_INTERVAL, base_timeout), q.empty())
 
-                    missing_serverless = missing_workers & serverless_workers
-                    if missing_serverless:
-                        manager = get_serverless_manager()
-                        if manager is None:
-                            raise RuntimeError("Serverless manager is unavailable for pending collector slots")
-                        pending_serverless = []
-                        for participant_id in sorted(missing_serverless):
-                            if manager.is_pending(multi_job_id, participant_id):
-                                pending_serverless.append(participant_id)
-                            elif manager.owns(multi_job_id, participant_id):
-                                raise RuntimeError(
-                                    f"Serverless participant {participant_id} stopped without delivering a result"
-                                )
+                if not timed_out or (time.time() - last_activity) < base_timeout:
+                    continue
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                # Nobody sent anything for a while. The watch judges every worker whose
+                # prompt is on record; the rest share this one clock.
+                missing_workers = expected_workers - workers_done - idle - (watch.slots if watch else set())
+
+                # A queue delivery can race the timed wait. Process it before
+                # declaring an owned provider slot stopped without a result.
+                if not missing_workers or not q.empty():
+                    continue
+
+                missing_serverless = missing_workers & serverless_workers
+                if missing_serverless:
+                    manager = get_serverless_manager()
+                    if manager is None:
+                        raise RuntimeError("Serverless manager is unavailable for pending collector slots")
+                    for participant_id in sorted(missing_serverless):
                         # Provider deadlines are managed by the serverless runtime;
                         # do not apply the regular worker heartbeat timeout to it.
-                        if pending_serverless:
+                        if manager.is_pending(multi_job_id, participant_id):
                             continue
-
-                    missing_regular = missing_workers - serverless_workers
-                    elapsed = time.time() - last_activity
-                    for missing_worker_id in sorted(missing_regular):
-                        log(
-                            "Master - Heartbeat timeout: "
-                            f"worker={missing_worker_id}, elapsed={elapsed:.1f}s"
-                        )
-                    if missing_regular:
-                        log(
-                            f"Master - Heartbeat timeout. Still waiting for workers: {list(sorted(missing_regular))} "
-                            f"(elapsed={elapsed:.1f}s)"
-                        )
-
-                    # Probe only regular worker /prompt endpoints, all at once: each
-                    # probe can take its full timeout when the worker is down.
-                    any_busy = False
-                    if missing_regular:
-                        try:
-                            cfg_workers = load_config().get('workers', [])
-                            busy_flags = await asyncio.gather(
-                                *[self._worker_has_queued_work(wid, cfg_workers) for wid in sorted(missing_regular)]
+                        if manager.owns(multi_job_id, participant_id):
+                            raise RuntimeError(
+                                f"Serverless participant {participant_id} stopped without delivering a result"
                             )
-                            any_busy = any(busy_flags)
-                        except Exception as e:
-                            debug_log(f"Collector probe setup error: {e}")
+                        idle.add(participant_id)
 
-                    if any_busy:
-                        last_activity = time.time()
-                        base_timeout = float(get_worker_timeout_seconds())
-                        continue
+                missing_regular = missing_workers - serverless_workers
+                if not missing_regular:
+                    continue
+                elapsed = time.time() - last_activity
+                for missing_worker_id in sorted(missing_regular):
+                    log(
+                        "Master - Heartbeat timeout: "
+                        f"worker={missing_worker_id}, elapsed={elapsed:.1f}s"
+                    )
+                log(
+                    f"Master - Heartbeat timeout. Still waiting for workers: {list(sorted(missing_regular))} "
+                    f"(elapsed={elapsed:.1f}s)"
+                )
 
-                    async with prompt_server.distributed_jobs_lock:
-                        final_q = prompt_server.distributed_pending_jobs.get(multi_job_id)
-                        remaining_items = []
-                        if final_q is not None:
-                            while not final_q.empty():
-                                try:
-                                    remaining_items.append(final_q.get_nowait())
-                                except asyncio.QueueEmpty:
-                                    break
-                    for item in remaining_items:
-                        consume_result(item)
-                    self._note_no_result(multi_job_id, sorted(missing_regular - workers_done))
-                    break
+                # Probe only regular worker /prompt endpoints, all at once: each
+                # probe can take its full timeout when the worker is down.
+                any_busy = False
+                try:
+                    cfg_workers = load_config().get('workers', [])
+                    busy_flags = await asyncio.gather(
+                        *[self._worker_has_queued_work(wid, cfg_workers) for wid in sorted(missing_regular)]
+                    )
+                    any_busy = any(busy_flags)
+                except Exception as e:
+                    debug_log(f"Collector probe setup error: {e}")
+
+                if any_busy:
+                    last_activity = time.time()
+                    base_timeout = float(get_worker_timeout_seconds())
+                elif q.empty():  # else what arrived during the probes comes first
+                    idle |= missing_regular
+                    for missing_worker_id in sorted(missing_regular):
+                        self._note_worker(multi_job_id, missing_worker_id, "no_result")
+
+            for slot in sorted(expected_workers - workers_done) if watch else ():
+                # Nobody completed it: use what one attempt sent, never a mix.
+                attempt_ids = watch.attempt_ids(slot)
+                if len(attempt_ids) > 1:
+                    kept = max(attempt_ids, key=lambda name: (len(worker_images.get(name, ())), name in worker_audio))
+                    self._keep_attempt(slot, kept, attempt_ids, worker_images, worker_audio)
 
             if exact_requested and workers_done != expected_workers:
                 raise RuntimeError(
@@ -1329,7 +1361,10 @@ class DistributedCollectorNode:
             async with prompt_server.distributed_jobs_lock:
                 prompt_server.distributed_pending_jobs.pop(multi_job_id, None)
 
-            _record_worker_speeds(_forget_worker_runs(multi_job_id), done_at, worker_images, cached)
+            if watch:
+                _record_worker_speeds(watch.finish(workers_done), done_at, worker_images, cached, watch.retried())
+            else:
+                _record_worker_speeds(None, done_at, worker_images, cached)
 
             combined_audio = self._combine_audio(master_audio, worker_audio, self.EMPTY_AUDIO, enabled_workers)
             serverless_results = set(worker_images) & serverless_workers
@@ -1359,6 +1394,8 @@ class DistributedCollectorNode:
                 # fallback batch downstream to SaveImage.
                 raise
         except BaseException:
+            if watch:
+                watch.stop()
             # Remove the queue first, preventing cancelled work from delivering into
             # a collector that is already unwinding.
             async with prompt_server.distributed_jobs_lock:
