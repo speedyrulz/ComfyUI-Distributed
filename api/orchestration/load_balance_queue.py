@@ -4,11 +4,12 @@ A Collector workflow queued with ``load_balance`` enabled while every
 participant is busy stays in the master's own ComfyUI prompt queue, so it is
 still visible and cancellable there, and nothing is sent to a worker yet. One
 dispatcher task then watches the candidate workers; as soon as one reports an
-empty queue, the oldest waiting run is taken out of the master queue,
+empty queue, the first waiting run in line is taken out of the master queue,
 dispatched to that worker, and re-queued on the master as a delegate prompt
-that only collects the result. When the master participates, its executor
-takes whichever waiting run it reaches first in the normal way: the run's
-prompt is the full workflow, and the Collector claims it for the master.
+that only collects the result, under the number it had. When the master
+participates, its executor takes whichever waiting run it reaches first in the
+normal way: the run's prompt is the full workflow, and the Collector claims it
+for the master.
 
 A delegate prompt blocks ComfyUI's single executor while it waits for its
 worker, which would stall every full workflow queued behind it on a
@@ -279,6 +280,7 @@ class PendingRun:
         self.notice_run = None  # run_notices.Run of the request that queued this run
         self.assigned = None  # None | MASTER | worker dict
         self.claiming = False
+        self.number = 0  # place in the master queue; kept when its delegate prompt is queued
         # False until the master prompt is actually in the ComfyUI queue; the
         # dispatcher never sweeps or claims a run before that.
         self.queued = False
@@ -745,6 +747,9 @@ class LoadBalanceQueue:
             return []
         statuses = await probe_worker_queues(probe_targets, probe_concurrency, probe_timeout)
         idle_workers = [status["worker"] for status in statuses if status["queue_remaining"] == 0]
+        # An executing run (orchestrator-only master) blocks the whole queue until it gets a worker.
+        running = self._running_ids()
+        pending.sort(key=lambda record: (record.prompt_id not in running, record.number))
         claims = []
         for worker in idle_workers:
             record = next((record for record in pending

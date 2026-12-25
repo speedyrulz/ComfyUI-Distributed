@@ -6,7 +6,6 @@ import asyncio
 import base64
 import io
 import json
-from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -191,41 +190,10 @@ def _load_job_routes_module():
     queue_orchestration_module.orchestrate_distributed_execution = AsyncMock(return_value=("prompt_dist", 7, 1, {}))
     sys.modules[f"{package_name}.api.queue_orchestration"] = queue_orchestration_module
 
-    @dataclass(frozen=True)
-    class _QueuePayload:
-        prompt: dict
-        workflow_meta: object
-        client_id: str
-        delegate_master: object
-        enabled_worker_ids: list
-        auto_prepare: bool
-        trace_execution_id: object
-
-    def _parse_queue_request_payload(data):
-        if not isinstance(data, dict):
-            raise ValueError("Expected a JSON object body")
-        prompt = data.get("prompt")
-        if not isinstance(prompt, dict):
-            raise ValueError("Field 'prompt' must be an object")
-        enabled = data.get("enabled_worker_ids")
-        if not isinstance(enabled, list):
-            raise ValueError("enabled_worker_ids required")
-        client_id = data.get("client_id")
-        if not isinstance(client_id, str) or not client_id.strip():
-            raise ValueError("client_id required")
-        return _QueuePayload(
-            prompt=prompt,
-            workflow_meta=data.get("workflow"),
-            client_id=client_id,
-            delegate_master=data.get("delegate_master"),
-            enabled_worker_ids=enabled,
-            auto_prepare=bool(data.get("auto_prepare", True)),
-            trace_execution_id=data.get("trace_execution_id"),
-        )
-
-    queue_request_module = types.ModuleType(f"{package_name}.api.queue_request")
-    queue_request_module.parse_queue_request_payload = _parse_queue_request_payload
-    sys.modules[f"{package_name}.api.queue_request"] = queue_request_module
+    request_name = f"{package_name}.api.queue_request"
+    request_spec = importlib.util.spec_from_file_location(request_name, module_path.with_name("queue_request.py"))
+    sys.modules[request_name] = importlib.util.module_from_spec(request_spec)
+    request_spec.loader.exec_module(sys.modules[request_name])
 
     spec = importlib.util.spec_from_file_location(f"{package_name}.api.job_routes", module_path)
     module = importlib.util.module_from_spec(spec)
@@ -348,6 +316,35 @@ class SkippedWorkersTests(unittest.IsolatedAsyncioTestCase):
                 body = await self._queue(headers)
                 self.assertNotIn("skipped_workers", body)
                 self.assertEqual(body["prompt_id"], "prompt")
+
+
+class FrontTests(unittest.IsolatedAsyncioTestCase):
+    async def _queue(self, note=None, **fields):
+        async def orchestrate(*_args, front, **_kwargs):
+            self.requested = front.applied
+            if note:
+                front.refuse(note)
+            return "prompt", 1, 0, {}
+
+        payload = {"prompt": {}, "enabled_worker_ids": ["w1"], "client_id": "c", **fields}
+        with patch.object(job_routes, "orchestrate_distributed_execution", new=orchestrate):
+            return await job_routes.distributed_queue_endpoint(_HeaderRequest(payload, {}))
+
+    async def test_the_answer_says_whether_front_was_applied(self):
+        for fields, note, front in (({}, None, False), ({"front": False}, None, False),
+                                    ({"front": True}, None, True), ({"front": True}, "Queued in normal order.", False)):
+            with self.subTest(fields=fields, note=note):
+                body = (await self._queue(note, **fields)).payload
+                self.assertIs(self.requested, fields.get("front", False))
+                self.assertIs(body["front"], front)
+                self.assertEqual(body.get("front_note", "absent"), note or "absent")
+
+    async def test_anything_but_a_boolean_is_refused(self):
+        for value in (1, "true", None, [], {}):
+            with self.subTest(value=value):
+                response = await self._queue(front=value)
+                self.assertEqual(response.status, 400)
+                self.assertIn("front must be a boolean", response.payload["message"])
 
 
 class WorkerErrorNoticeTests(unittest.IsolatedAsyncioTestCase):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers.comfy_servers import ROOT, comfy_cluster, seed_prompt
+from helpers.comfy_servers import ROOT, comfy_cluster, local_prompt, seed_prompt, upscale_prompt
 
 
 def _files(top, skip):
@@ -126,6 +126,84 @@ def test_worker_without_the_model_is_skipped_and_says_so(servers):
     answer, _ = _queue_run(cluster, seed_prompt(51))
     assert answer["skipped_workers"] == []
     assert "notice" not in _worker_status(cluster)
+
+
+def _queue(server, prompt, worker_ids=(), **fields):
+    body = {"prompt": prompt, "client_id": "two-servers", "enabled_worker_ids": list(worker_ids), **fields}
+    return server.json("/distributed/queue", body)
+
+
+def _finish_order(cluster, count):
+    """The last ``count`` prompts each server finished: ids on the master, seeds on the worker."""
+    return list(cluster.master.json("/history"))[-count:], cluster.workers[0].finished_seeds()[-count:]
+
+
+def test_front_run_is_next_on_the_master_and_the_worker(servers):
+    cluster = servers[0]
+    master, (worker,), ids = cluster.master, cluster.workers, cluster.worker_ids
+    # Two slow runs: the first holds both servers until its gate opens.
+    first = _queue(master, seed_prompt(60, 60.0, gate="front"), ids)
+    _wait_until(cluster, lambda: master.queued_ids("running") and worker.queued_ids("running"), "the first run starts")
+    second = _queue(master, seed_prompt(62, 0.3), ids)
+    front = _queue(master, seed_prompt(64), ids, front=True)
+
+    assert (first["front"], second["front"], front["front"]) == (False, False, True)
+    assert "front_note" not in front and front["number"] < 0 < second["number"]
+    runs = [first["prompt_id"], front["prompt_id"], second["prompt_id"]]
+    assert master.queued_ids("running") + master.queued_ids("pending") == runs
+    for server in cluster.servers:
+        server.open_gate("front")
+    entries = [master.wait_history(run, timeout=20) for run in runs]
+    assert [master.read_seeds(entry) for entry in entries] == [[60, 61], [64, 65], [62, 63]]
+    assert _finish_order(cluster, 3) == (runs, [60, 64, 62]), cluster.logs()
+
+
+def test_load_balanced_run_keeps_its_place(servers):
+    cluster = servers[0]
+    master, (worker,), ids = cluster.master, cluster.workers, cluster.worker_ids
+    busy = _queue(master, local_prompt(70, 60.0, gate="place"))
+    _queue(worker, local_prompt(71, 60.0, gate="place"))
+    _wait_until(cluster, lambda: master.queued_ids("running") and worker.queued_ids("running"), "both are busy")
+    balanced = _queue(master, seed_prompt(72, load_balance=True), ids)
+    later = _queue(master, local_prompt(74))
+    assert master.queued_ids("pending") == [balanced["prompt_id"], later["prompt_id"]]
+
+    # The worker frees up, takes the waiting run and delivers it while the master is still busy.
+    worker.open_gate("place")
+    _wait_until(cluster, lambda: 72 in worker.finished_seeds(), "the worker runs the waiting run", timeout=20)
+    _wait_until(cluster, lambda: balanced["prompt_id"] in master.queued_ids("pending"), "its result is queued")
+    (item,) = [item for item in master.json("/queue")["queue_pending"] if item[1] == balanced["prompt_id"]]
+    assert item[0] == balanced["number"] < later["number"]
+    assert "2" not in item[2], "only the collecting half is left"
+
+    master.open_gate("place")
+    entry = master.wait_history(balanced["prompt_id"], timeout=20)
+    master.wait_history(later["prompt_id"], timeout=20)
+    assert master.read_seeds(entry) == [73], cluster.logs()  # DistributedSeed on the first worker
+    runs = [busy["prompt_id"], balanced["prompt_id"], later["prompt_id"]]
+    assert list(master.json("/history"))[-3:] == runs, cluster.logs()
+
+
+def test_front_run_does_not_overtake_an_upscale_its_worker_waits_for(servers):
+    """In front, the master would wait for the worker, and the worker for the upscale behind it."""
+    cluster = servers[0]
+    master, (worker,), ids = cluster.master, cluster.workers, cluster.worker_ids
+    busy = _queue(master, local_prompt(80, 60.0, gate="stall"))
+    _wait_until(cluster, lambda: master.queued_ids("running"), "the master is busy")
+    upscale = _queue(master, upscale_prompt(82), ids)
+    # The worker sits in the real node, asking the master for a job that is not open yet.
+    _wait_until(cluster, lambda: "USDU Dist Worker[" in worker.log_tail() and worker.queued_ids("running"),
+                "the worker waits in the upscale")
+    front = _queue(master, seed_prompt(84), ids, front=True)
+    assert (front["front"], front["number"] > upscale["number"]) == (False, True)
+    assert "Ultimate SD Upscale" in front["front_note"]
+
+    master.open_gate("stall")
+    runs = [busy["prompt_id"], upscale["prompt_id"], front["prompt_id"]]
+    entries = [master.wait_history(run, timeout=20) for run in runs]
+    assert master.read_seeds(entries[1]) == [82], cluster.logs()
+    assert master.read_seeds(entries[2]) == [84, 85], cluster.logs()
+    assert _finish_order(cluster, 2) == (runs[1:], [82, 84]), cluster.logs()
 
 
 # Kills the shared worker: tests that need it go above.

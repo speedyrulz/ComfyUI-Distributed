@@ -35,13 +35,19 @@ SAVE_NODE = "4"
 _NOT_COPIED = {".git", "node_modules", "tests", "__pycache__", ".pytest_cache", "logs", "bin", ".venv", "venv"}
 
 # Test-only nodes. The image is flat gray holding seed % 256, so a test can read
-# back which seed made it; sleep_seconds keeps a run busy and honours interrupts.
+# back which seed made it; sleep_seconds keeps a run busy and honours interrupts,
+# and ends early once a file named by "gate" is in the input folder (open_gate).
+# DistTestUpscaleInputs lets the real Ultimate SD Upscale Distributed run without
+# models: only its sampling of a tile is replaced, by the unchanged tile.
 _TEST_NODES = '''
+import os
+import sys
 import time
 
 import torch
 import comfy.model_management
 import folder_paths
+import nodes
 
 
 class DistTestModel:
@@ -65,36 +71,76 @@ class DistTestImage:
         return {"required": {
             "seed": ("INT", {"default": 0, "min": 0, "max": 2 ** 62}),
             "sleep_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 600.0}),
-        }}
+        }, "optional": {"gate": ("STRING", {"default": ""})}}
 
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "make"
     CATEGORY = "testing"
 
-    def make(self, seed, sleep_seconds):
+    def make(self, seed, sleep_seconds, gate=""):
         end = time.monotonic() + sleep_seconds
-        while time.monotonic() < end:
+        while time.monotonic() < end and not (
+                gate and os.path.exists(os.path.join(folder_paths.get_input_directory(), gate))):
             comfy.model_management.throw_exception_if_processing_interrupted()
             time.sleep(0.05)
         # +0.25 survives both truncation and rounding to 8 bits.
         return (torch.full((1, 16, 16, 3), (seed % 256 + 0.25) / 255.0),)
 
 
-NODE_CLASS_MAPPINGS = {"DistTestImage": DistTestImage, "DistTestModel": DistTestModel}
+class DistTestUpscaleInputs:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("MODEL", "CONDITIONING", "VAE")
+    FUNCTION = "make"
+    CATEGORY = "testing"
+
+    def make(self):
+        upscale = nodes.NODE_CLASS_MAPPINGS["UltimateSDUpscaleDistributed"]
+        runtime = sys.modules[upscale.__module__]._UpscaleRuntime
+        runtime.process_tiles_batch = lambda self, tile_batch, *args: tile_batch
+        return ("no model", [], "no vae")
+
+
+NODE_CLASS_MAPPINGS = {"DistTestImage": DistTestImage, "DistTestModel": DistTestModel,
+                       "DistTestUpscaleInputs": DistTestUpscaleInputs}
 '''
 
 # Requests stay on this machine whatever proxy the environment names.
 _http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def seed_prompt(seed, sleep_seconds=0.0):
+def seed_prompt(seed, sleep_seconds=0.0, gate="", load_balance=False):
     """DistributedSeed -> DistTestImage -> DistributedCollector -> SaveImage."""
     return {
         "1": {"class_type": "DistributedSeed", "inputs": {"seed": seed}},
-        "2": {"class_type": "DistTestImage", "inputs": {"seed": ["1", 0], "sleep_seconds": sleep_seconds}},
-        "3": {"class_type": "DistributedCollector", "inputs": {"images": ["2", 0], "load_balance": False}},
+        "2": {"class_type": "DistTestImage", "inputs": {"seed": ["1", 0], "sleep_seconds": sleep_seconds,
+                                                         "gate": gate}},
+        "3": {"class_type": "DistributedCollector", "inputs": {"images": ["2", 0], "load_balance": load_balance}},
         SAVE_NODE: {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "dist_test"}},
     }
+
+
+def local_prompt(seed, sleep_seconds=0.0, gate=""):
+    """DistTestImage -> SaveImage: nothing distributed."""
+    return {
+        "2": {"class_type": "DistTestImage", "inputs": {"seed": seed, "sleep_seconds": sleep_seconds, "gate": gate}},
+        SAVE_NODE: {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "dist_test"}},
+    }
+
+
+def upscale_prompt(seed):
+    """DistTestImage -> UltimateSDUpscaleDistributed (real, except for the sampling) -> SaveImage."""
+    prompt = local_prompt(seed)
+    prompt["5"] = {"class_type": "DistTestUpscaleInputs", "inputs": {}}
+    prompt["3"] = {"class_type": "UltimateSDUpscaleDistributed", "inputs": {
+        "upscaled_image": ["2", 0], "model": ["5", 0], "positive": ["5", 1], "negative": ["5", 1], "vae": ["5", 2],
+        "seed": seed, "steps": 1, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 0.5,
+        "tile_width": 64, "tile_height": 64, "padding": 8, "mask_blur": 0, "force_uniform_tiles": True,
+        "tiled_decode": False}}
+    prompt[SAVE_NODE]["inputs"]["images"] = ["3", 0]
+    return prompt
 
 
 def _free_ports(count):
@@ -204,6 +250,23 @@ class ComfyServer:
         """Queue through POST /distributed/queue and return the prompt id."""
         body = {"prompt": prompt, "client_id": uuid.uuid4().hex, "enabled_worker_ids": list(worker_ids), **fields}
         return self.json("/distributed/queue", body, timeout=RUN_TIMEOUT)["prompt_id"]
+
+    def open_gate(self, name):
+        """Let every DistTestImage on this server that waits for ``name`` go on."""
+        (self.base / "input" / name).touch()
+
+    def queued_ids(self, state):
+        """Prompt ids "running" or "pending" here, in the order they (will) run."""
+        return [item[1] for item in sorted(self.json("/queue")[f"queue_{state}"], key=lambda item: item[:2])]
+
+    def finished_seeds(self):
+        """The first seed in every finished prompt, oldest first."""
+        found = []
+        for entry in self.json("/history").values():
+            graph = entry["prompt"][2]
+            found.append(next(node["inputs"]["seed"] for node_id, node in sorted(graph.items())
+                              if isinstance(node["inputs"].get("seed"), int)))
+        return found
 
     def wait_history(self, prompt_id, timeout=RUN_TIMEOUT, check=True):
         """Wait for the history entry; with ``check`` it must also have succeeded."""

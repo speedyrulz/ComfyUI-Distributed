@@ -171,6 +171,34 @@ class HttpDispatchErrorDetailTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(worker.received, {"prompt": {"9": {}}})
 
 
+    async def test_front_goes_over_http_even_with_the_websocket_on(self):
+        async with _WorkerServer() as worker:
+            target = {"id": "w1", "url": worker.url}
+            with worker.patch_session():
+                answer = await dispatch.dispatch_worker_prompt(
+                    target, {"9": {}}, None, "client-1", use_websocket=True, return_prompt_id=True, front=True)
+                self.assertEqual(answer, "worker-prompt")  # the websocket route answers "ws-prompt"
+                self.assertEqual(worker.received, {"prompt": {"9": {}}, "client_id": "client-1", "front": True})
+
+                answer = await dispatch.dispatch_worker_prompt(
+                    target, {"9": {}}, None, "client-1", use_websocket=True, return_prompt_id=True)
+                self.assertEqual(answer, "ws-prompt")
+
+    async def test_normal_request_body_is_unchanged(self):
+        sent = {}
+
+        class Session:
+            def post(self, _url, *, json, timeout):
+                sent.update(body=json)
+                raise RuntimeError("seen")
+
+        with patch.object(dispatch, "get_client_session", AsyncMock(return_value=Session())):
+            with self.assertRaisesRegex(RuntimeError, "seen"):
+                await dispatch.dispatch_worker_prompt({"id": "w1", "url": "http://w"}, {"9": {}}, {"nodes": []}, "c")
+        self.assertEqual(json.dumps(sent["body"]), '{"prompt": {"9": {}}, "extra_data": {"extra_pnginfo": '
+                                                   '{"workflow": {"nodes": []}}}, "client_id": "c"}')
+
+
 class WebsocketRejectionTypeTests(unittest.IsolatedAsyncioTestCase):
     async def test_negative_ack_is_a_marked_definite_rejection(self):
         ack = {"ok": False, "error": "Invalid prompt", "node_errors": {"4": {"class_type": "X"}}}

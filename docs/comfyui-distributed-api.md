@@ -33,6 +33,8 @@ If a load-balanced worker submission loses its acknowledgement, the run is held 
 
 - When every participant is busy, the prompt waits in the master queue (under the returned `prompt_id`) and is handed to whichever worker frees up first, or taken by the master when it participates.
 - When a participating master hands a run to a worker, the master's collect-only prompt is queued only once the worker's result arrives, so the master GPU keeps running other queued prompts meanwhile. Until then the `prompt_id` is not in `/queue` or `/history`.
+- A run keeps its place in the master queue: its collect-only prompt gets the `number` the run was queued with. The one exception: if that prompt has to be queued before the result arrived (orchestrator-only mode, or a worker that lost the run) while an upscale still in the queue uses the same worker, the run goes last.
+- A free worker gets the run that already blocks an orchestrator-only master, then the first waiting run in line.
 - Prompts with `UltimateSDUpscaleDistributed` nodes or serverless workers keep the queue-depth selection instead.
 
 **Lost acknowledgements**
@@ -73,6 +75,7 @@ Queue a workflow for distributed execution.
   "enabled_worker_ids": ["1", "2"],
   "workers": ["1", "2"],
   "auto_prepare": true,
+  "front": false,
   "trace_execution_id": "exec_1700000000_ab12cd"
 }
 ```
@@ -99,6 +102,11 @@ Queue a workflow for distributed execution.
   - Kept for wire compatibility.
   - Backend orchestration always runs with auto-prepare semantics.
   - If top-level `prompt` is omitted, backend will attempt `workflow.prompt`.
+- `front` (optional, boolean, default `false`)
+  - Queues the run ahead of everything still waiting, like `front` on ComfyUI's own `/prompt`. It never interrupts a running prompt, and of several front runs the newest goes first.
+  - Workers get the run at the front too, always through `POST /prompt`, even with `websocket_orchestration` on. Only the master's queue changes for a run with an `UltimateSDUpscaleDistributed` node, for an image list and for serverless jobs.
+  - The run is queued in normal order, and `front_note` says why, if the master would have to wait for a worker that an upscale still in the queue also uses: both could then wait for each other for minutes. This applies to runs with a `DistributedCollector` that waits for workers, and in orchestrator-only mode also to load-balanced runs. An image list in orchestrator-only mode is queued in normal order too while any run in the queue still needs one of its workers, because it fails when no worker is idle. A load-balanced run on a participating master is not affected.
+  - Any other type is refused with status `400`.
 - `trace_execution_id` (optional, string)
   - Passed through to orchestration logs.
   - Server log lines include the marker as `[exec:<trace_execution_id>]`.
@@ -130,6 +138,7 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
   "node_errors": {},
   "worker_count": 2,
   "auto_prepare_supported": true,
+  "front": false,
   "skipped_workers": [
     {"id": "2", "name": "Box B", "code": "offline", "level": "skipped", "message": "offline: it did not answer the master"}
   ]
@@ -137,10 +146,12 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
 ```
 
 - `prompt_id` — the master prompt id queued into ComfyUI.
-- `number` — the prompt's position number in ComfyUI's queue, as ComfyUI's own `/prompt` returns it.
+- `number` — the prompt's position number in ComfyUI's queue, as ComfyUI's own `/prompt` returns it. It is negative (or `0`) for a front run.
 - `node_errors` — ComfyUI's validation errors per node; empty when the prompt is valid.
 - `worker_count` — number of workers that received a dispatched prompt (only those that passed the health check).
 - `auto_prepare_supported` — always `true`; kept for older clients.
+- `front` — `true` only if the run really went to the front of the master's queue. An older version does not send this key.
+- `front_note` — only when `front` was asked for and not applied: one sentence that says why.
 - `skipped_workers` — the direct workers this run left out or lost before the answer, `[]` when none. Each has `id`, `name`, `code`, `level`, `message` and, for `missing_models`, `models` and `models_total` (see [notices](#worker-notices)). The key is absent for a browser request from another website. What happens later (during the run, or to a run waiting for a free worker) shows only in `GET /distributed/worker_status`. An error answer does not have the key; read the reasons from that route.
 
 ### Status Codes

@@ -144,8 +144,8 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
         """Register a run. ``prepare_gate`` (an Event) delays preparation until set;
         ``ambiguous`` makes the first send raise AmbiguousDispatchError after the
         worker has in fact accepted the job (its acknowledgement was lost)."""
+        number = len(self.prompt_queue.queue) + len(self.prompt_queue.currently_running)
         if queued:
-            number = len(self.prompt_queue.queue) + len(self.prompt_queue.currently_running)
             self.prompt_queue.put((number, prompt_id, {"full": prompt_id}, {}, [], {}))
         self.pending_jobs[f"job-{prompt_id}"] = asyncio.Queue()
         remaining_requeue_errors = [requeue_errors]
@@ -178,10 +178,11 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
             if record.cancelled:
                 raise InsertionRefused("cancelled before insertion")
             self.requeued.append((prompt_id, worker["id"]))
-            self.prompt_queue.put((100 + len(self.requeued), prompt_id, {"delegate": worker["id"]}, {}, [], {}))
+            self.prompt_queue.put((record.number, prompt_id, {"delegate": worker["id"]}, {}, [], {}))
 
         record = self.lb.PendingRun(prompt_id, [f"job-{prompt_id}"], self.workers, master_may_run,
                                     prepare_for_worker, send_to_worker, requeue_as_delegate)
+        record.number = number
         self.queue.register(record)
         if queued:
             self.queue.mark_queued(record)
@@ -818,8 +819,8 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
         await self.queue.run_cycle()
         self.assertEqual(self.dispatched, [("p1", "w2")])
         self.assertEqual(self.requeued, [("p1", "w2")])
-        # p1 moved behind p2 as a delegate prompt under the same id
-        self.assertEqual(self.prompt_queue.prompt_ids(), ["p2", "p1"])
+        # p1 kept its place as a delegate prompt under the same id
+        self.assertEqual(self.prompt_queue.prompt_ids(), ["p1", "p2"])
         self.assertEqual(self.queue.lookup_job("job-p1").assigned_id, "w2")
         self.assertIsNone(self.queue.lookup_job("job-p2").assigned)
         # the worker that just got a run is not probed again right away
@@ -846,11 +847,11 @@ class LoadBalanceQueueTests(unittest.IsolatedAsyncioTestCase):
         self.job_state["w2"] = "running"
         await self.queue.run_cycle()
         self.assertEqual(self.requeued, [])
-        # The worker delivers: the collector is queued behind the real work.
+        # The worker delivers: the collector is queued in the run's place.
         self.assertTrue(self.queue.result_delivered("job-p1"))
         await self.queue.run_cycle()
         self.assertEqual(self.requeued, [("p1", "w2")])
-        self.assertEqual(self.prompt_queue.prompt_ids(), ["p2", "p1"])
+        self.assertEqual(self.prompt_queue.prompt_ids(), ["p1", "p2"])
         self.assertFalse(record.requeue_pending)
         self.queue.finish_job(record, "job-p1")
         self.assertIsNone(self.queue.lookup_job("job-p1"))
