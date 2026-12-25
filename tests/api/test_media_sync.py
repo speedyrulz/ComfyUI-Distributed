@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -192,6 +193,30 @@ class ConvertPathsForPlatformTests(unittest.TestCase):
         result = ms.convert_paths_for_platform(obj, "/")
         self.assertEqual(result["ckpt"], "C:/Models/model.safetensors")
 
+    def test_every_model_file_type_gets_the_worker_separator(self):
+        for ext in ("safetensors", "sft", "ckpt", "pt", "pt2", "pth", "pkl", "bin", "gguf", "onnx"):
+            with self.subTest(ext=ext):
+                self.assertEqual(ms.convert_paths_for_platform(f"FLUX1\\ae.{ext}", "/"), f"FLUX1/ae.{ext}")
+                self.assertEqual(ms.convert_paths_for_platform(f"FLUX1/ae.{ext}", "\\"), f"FLUX1\\ae.{ext}")
+
+    def test_per_worker_values_get_the_worker_separator(self):
+        values = {"1": "SDXL\\a.safetensors", "2": "a cat / a dog", "_by_worker_id": {"w1": "SDXL\\a.safetensors"}}
+        prompt = {
+            "1": {"class_type": "DistributedValue",
+                  "inputs": {"default_value": "SDXL\\b.safetensors", "worker_values": json.dumps(values)}},
+            "2": {"class_type": "OtherNode", "inputs": {"worker_values": json.dumps(values)}},
+        }
+        result = ms.convert_paths_for_platform(prompt, "/")
+        self.assertEqual(json.loads(result["1"]["inputs"]["worker_values"]), {
+            "1": "SDXL/a.safetensors", "2": "a cat / a dog", "_by_worker_id": {"w1": "SDXL/a.safetensors"}})
+        self.assertEqual(result["1"]["inputs"]["default_value"], "SDXL/b.safetensors")
+        self.assertEqual(result["2"], prompt["2"])  # other nodes' JSON text is theirs
+
+    def test_unusable_per_worker_values_are_untouched(self):
+        for raw in ("not json {", "", ["5", 0], None):
+            prompt = {"1": {"class_type": "DistributedValue", "inputs": {"worker_values": raw}}}
+            self.assertEqual(ms.convert_paths_for_platform(prompt, "/"), prompt)
+
 
 # ---------------------------------------------------------------------------
 # _find_media_references
@@ -202,6 +227,12 @@ class FindMediaReferencesTests(unittest.TestCase):
         prompt = {"1": {"class_type": "LoadVideo", "inputs": {"file": "1 - Copy.mp4"}}}
         refs = ms._find_media_references(prompt)
         self.assertIn("1 - Copy.mp4", refs)
+
+    def test_finds_every_file_type_the_comfyui_loaders_list(self):
+        prompt = {ext: {"class_type": "Load", "inputs": {"image" if index < 5 else "file": f"sub\\m.{ext}"}}
+                  for index, ext in enumerate(("tif", "tiff", "avif", "jfif", "TIF",
+                                               "m4v", "mpg", "mpeg", "wmv", "flv"))}
+        self.assertEqual(ms._find_media_references(prompt), sorted(f"sub/m.{ext}" for ext in prompt))
 
     def test_strips_annotation_suffix(self):
         prompt = {"1": {"class_type": "LoadImage", "inputs": {"image": "photo.jpg [abc123]"}}}
