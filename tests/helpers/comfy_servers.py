@@ -1,0 +1,287 @@
+"""Start a real master and real workers (ComfyUI on the CPU) for end-to-end tests.
+
+    with comfy_cluster(source_root, count=2) as cluster:
+        entry = cluster.master.run(seed_prompt(5), cluster.worker_ids)
+        cluster.master.read_images(entry, SAVE_NODE)
+
+Every server gets its own temporary base directory (with a copy of this
+extension and its own gpu_config.json) and an in-memory database. Server 0 is
+the master; the others are saved in its config as enabled remote workers with
+ids "w1", "w2", ... Standard library only; images are read with Pillow.
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+READY_TIMEOUT = 120.0
+RUN_TIMEOUT = 60.0
+POLL = 0.1
+SAVE_NODE = "4"
+
+# Not part of the extension as ComfyUI loads it, or written by a running one.
+_NOT_COPIED = {".git", "node_modules", "tests", "__pycache__", ".pytest_cache", "logs", "bin", ".venv", "venv"}
+
+# Test-only nodes. The image is flat gray holding seed % 256, so a test can read
+# back which seed made it; sleep_seconds keeps a run busy and honours interrupts.
+_TEST_NODES = '''
+import time
+
+import torch
+import comfy.model_management
+
+
+class DistTestImage:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "seed": ("INT", {"default": 0, "min": 0, "max": 2 ** 62}),
+            "sleep_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 600.0}),
+        }}
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "make"
+    CATEGORY = "testing"
+
+    def make(self, seed, sleep_seconds):
+        end = time.monotonic() + sleep_seconds
+        while time.monotonic() < end:
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            time.sleep(0.05)
+        # +0.25 survives both truncation and rounding to 8 bits.
+        return (torch.full((1, 16, 16, 3), (seed % 256 + 0.25) / 255.0),)
+
+
+NODE_CLASS_MAPPINGS = {"DistTestImage": DistTestImage}
+'''
+
+# Requests stay on this machine whatever proxy the environment names.
+_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def seed_prompt(seed, sleep_seconds=0.0):
+    """DistributedSeed -> DistTestImage -> DistributedCollector -> SaveImage."""
+    return {
+        "1": {"class_type": "DistributedSeed", "inputs": {"seed": seed}},
+        "2": {"class_type": "DistTestImage", "inputs": {"seed": ["1", 0], "sleep_seconds": sleep_seconds}},
+        "3": {"class_type": "DistributedCollector", "inputs": {"images": ["2", 0], "load_balance": False}},
+        SAVE_NODE: {"class_type": "SaveImage", "inputs": {"images": ["3", 0], "filename_prefix": "dist_test"}},
+    }
+
+
+def _free_ports(count):
+    sockets = [socket.socket() for _ in range(count)]
+    try:
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+class ComfyServer:
+    def __init__(self, name, source_root, base, port, extra_args=()):
+        self.name = name
+        self.source_root = Path(source_root).resolve()
+        self.base = Path(base)
+        self.port = port
+        self.url = f"http://127.0.0.1:{port}"
+        self.extra_args = list(extra_args)
+        self.extension_dir = self.base / "custom_nodes" / "ComfyUI-Distributed"
+        self.log_path = self.base / "server.log"
+        self.process = None
+
+    def prepare(self, config):
+        for name in ("custom_nodes", "input", "output", "temp", "user", "front_end"):
+            (self.base / name).mkdir(parents=True, exist_ok=True)
+
+        def ignore(directory, names):
+            # CI checks ComfyUI out inside the repository: never copy it.
+            return [name for name in names
+                    if name in _NOT_COPIED or name.startswith("gpu_config.json")
+                    or self.source_root == (Path(directory) / name).resolve()]
+
+        shutil.copytree(ROOT, self.extension_dir, ignore=ignore)
+        (self.extension_dir / "gpu_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        nodes = self.base / "custom_nodes" / "dist_test_nodes"
+        nodes.mkdir()
+        (nodes / "__init__.py").write_text(_TEST_NODES, encoding="utf-8")
+
+    def start(self):
+        env = {key: value for key, value in os.environ.items()
+               if not key.upper().startswith(("COMFYUI_", "RUNPOD_"))
+               and key.upper() not in ("PYTHONPATH", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")}
+        env.update(
+            PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
+            CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="",
+            HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1", NO_PROXY="*",
+            # Small tensors: more threads only slow down a busy machine.
+            OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+        )
+        command = [
+            sys.executable, str(self.source_root / "main.py"), "--cpu",
+            "--listen", "127.0.0.1", "--port", str(self.port),
+            "--base-directory", str(self.base),
+            "--front-end-root", str(self.base / "front_end"),
+            "--database-url", "sqlite:///:memory:",
+            "--disable-auto-launch", "--disable-api-nodes",
+            *self.extra_args,
+        ]
+        with open(self.log_path, "ab") as log_file:  # the child keeps its own handle
+            self.process = subprocess.Popen(command, cwd=self.base, env=env, stdin=subprocess.DEVNULL,
+                                            stdout=log_file, stderr=subprocess.STDOUT)
+
+    def log_tail(self, lines=60):
+        try:
+            text = self.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        state = "not started" if self.process is None else f"exit code {self.process.poll()}"
+        return f"----- {self.name} (port {self.port}, {state}) -----\n" + "\n".join(text.splitlines()[-lines:])
+
+    def request(self, path, body=None, timeout=30.0):
+        """GET, or POST when a body is given. Returns the raw response bytes."""
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(f"{self.url}/api{path}", data=data, headers={"Content-Type": "application/json"})
+        try:
+            with _http.open(request, timeout=timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise AssertionError(f"{path} on {self.name}: HTTP {exc.code}: {detail}\n{self.log_tail()}") from None
+
+    def json(self, path, body=None, timeout=30.0):
+        return json.loads(self.request(path, body, timeout))
+
+    def wait_ready(self, timeout=READY_TIMEOUT):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise AssertionError(f"{self.name} stopped while starting\n{self.log_tail()}")
+            try:
+                # Both our nodes and the test pack must have loaded.
+                loaded = (self.json("/object_info/DistributedCollector", timeout=5)
+                          and self.json("/object_info/DistTestImage", timeout=5))
+            except OSError:
+                pass  # not listening yet
+            else:
+                if not loaded:
+                    raise AssertionError(f"{self.name} is up without the test nodes\n{self.log_tail()}")
+                return
+            time.sleep(POLL)
+        raise AssertionError(f"{self.name} not ready after {timeout}s\n{self.log_tail()}")
+
+    def queue(self, prompt, worker_ids=(), **fields):
+        """Queue through POST /distributed/queue and return the prompt id."""
+        body = {"prompt": prompt, "client_id": uuid.uuid4().hex, "enabled_worker_ids": list(worker_ids), **fields}
+        return self.json("/distributed/queue", body, timeout=RUN_TIMEOUT)["prompt_id"]
+
+    def wait_history(self, prompt_id, timeout=RUN_TIMEOUT, check=True):
+        """Wait for the history entry; with ``check`` it must also have succeeded."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise AssertionError(f"{self.name} stopped during a run\n{self.log_tail()}")
+            entry = self.json(f"/history/{prompt_id}").get(prompt_id)
+            if entry:
+                status = entry.get("status") or {}
+                if check and status.get("status_str") != "success":
+                    raise AssertionError(f"Run failed on {self.name}: {status}\n{self.log_tail()}")
+                return entry
+            time.sleep(POLL)
+        raise AssertionError(f"No history for {prompt_id} on {self.name} after {timeout}s\n{self.log_tail()}")
+
+    def run(self, prompt, worker_ids=(), timeout=RUN_TIMEOUT, **fields):
+        return self.wait_history(self.queue(prompt, worker_ids, **fields), timeout)
+
+    def read_images(self, entry, node_id=SAVE_NODE):
+        """The node's saved images, in order, as PIL images fetched through /view."""
+        from PIL import Image
+
+        images = []
+        for ref in entry["outputs"][node_id]["images"]:
+            query = urllib.parse.urlencode({key: ref[key] for key in ("filename", "subfolder", "type")})
+            images.append(Image.open(io.BytesIO(self.request(f"/view?{query}"))).convert("RGB"))
+        return images
+
+    def read_seeds(self, entry, node_id=SAVE_NODE):
+        """seed % 256 of each DistTestImage result, in output order."""
+        return [image.getpixel((0, 0))[0] for image in self.read_images(entry, node_id)]
+
+    def kill(self):
+        """End the process at once (SIGKILL; TerminateProcess on Windows)."""
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait(timeout=30)
+
+    def stop(self):
+        if self.process is None or self.process.poll() is not None:
+            return
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.kill()
+
+
+class ComfyCluster:
+    def __init__(self, servers):
+        self.servers = servers
+        self.master = servers[0]
+        self.workers = servers[1:]
+        self.worker_ids = [f"w{index}" for index in range(1, len(servers))]
+
+    def logs(self, lines=60):
+        return "\n".join(server.log_tail(lines) for server in self.servers)
+
+    def stop(self):
+        for server in self.servers:
+            server.stop()
+
+
+@contextlib.contextmanager
+def comfy_cluster(source_root, count=2, extra_args=None, settings=None):
+    """Run ``count`` ComfyUI servers.
+
+    ``extra_args`` maps a server index to extra command-line arguments;
+    ``settings`` adds to the master's gpu_config.json settings.
+    """
+    extra_args = extra_args or {}
+    # A process that is still closing must not turn a result into a cleanup error on Windows.
+    keep_errors = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
+    with tempfile.TemporaryDirectory(prefix="dist-servers-", **keep_errors) as root:
+        ports = _free_ports(count)
+        cluster = ComfyCluster([
+            ComfyServer("master" if index == 0 else f"worker w{index}", source_root,
+                        Path(root) / f"server{index}", port, extra_args.get(index, ()))
+            for index, port in enumerate(ports)
+        ])
+        workers = [{"id": worker_id, "name": worker_id, "type": "remote", "host": "127.0.0.1",
+                    "port": server.port, "enabled": True}
+                   for worker_id, server in zip(cluster.worker_ids, cluster.workers)]
+        try:
+            for index, server in enumerate(cluster.servers):
+                server.prepare({"master": {"host": ""}, "workers": workers if index == 0 else [],
+                                "settings": {"debug": True, **((settings or {}) if index == 0 else {})}})
+                server.start()
+            for server in cluster.servers:
+                server.wait_ready()
+            yield cluster
+        except BaseException:
+            print(cluster.logs())  # pytest shows it with the failure
+            raise
+        finally:
+            cluster.stop()

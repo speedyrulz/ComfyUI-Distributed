@@ -7,6 +7,7 @@ import asyncio
 import atexit
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -17,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 _REPO = Path(__file__).resolve().parents[2]
 _PACKAGE = "dist_request_guard_testpkg"
+_ROUTE_MODULES = ("config_routes", "worker_routes", "tunnel_routes", "serverless_routes",
+                  "job_routes", "usdu_routes", "image_list_routes")
 
 
 class _RecordingRoutes:
@@ -35,6 +38,15 @@ class _RecordingRoutes:
     def post(self, path):
         return self._add("POST", path)
 
+    def put(self, path):
+        return self._add("PUT", path)
+
+    def delete(self, path):
+        return self._add("DELETE", path)
+
+    def patch(self, path):
+        return self._add("PATCH", path)
+
 
 def _load_modules():
     for name in list(sys.modules):
@@ -43,7 +55,7 @@ def _load_modules():
     package = types.ModuleType(_PACKAGE)
     package.__path__ = [str(_REPO)]
     sys.modules[_PACKAGE] = package
-    # Skip api/__init__.py: it imports every route module, not only the ones tested here.
+    # Skip api/__init__.py so that each route module is loaded by name below.
     api_package = types.ModuleType(f"{_PACKAGE}.api")
     api_package.__path__ = [str(_REPO / "api")]
     sys.modules[api_package.__name__] = api_package
@@ -69,7 +81,7 @@ def _load_modules():
         config.invalidate_config_cache()
         modules = {
             name: __import__(f"{_PACKAGE}.api.{name}", fromlist=["*"])
-            for name in ("config_routes", "worker_routes", "tunnel_routes", "serverless_routes")
+            for name in _ROUTE_MODULES
         }
         guard = __import__(f"{_PACKAGE}.api.request_guard", fromlist=["*"])
     finally:
@@ -92,11 +104,30 @@ SAME_SITE = {"Sec-Fetch-Site": "same-site", "Host": "localhost:8189", "Origin": 
 OLD_BROWSER_CROSS_ORIGIN = {"Host": "localhost:8189", "Origin": "http://evil.example"}
 SAME_ORIGIN = {"Sec-Fetch-Site": "same-origin", "Host": "localhost:8189", "Origin": "http://localhost:8189"}
 
-# Routes that stay open on purpose: the master reads system_info server-side
-# (harmless), and queue_status is worker <-> master job traffic.
+# Routes that are open today. A new one must be added here with its reason.
 UNGUARDED = {
+    # The master reads it server-side; harmless.
     ("GET", "/distributed/system_info"),
+    # Worker <-> master job traffic.
     ("GET", "/distributed/queue_status/{job_id}"),
+    ("POST", "/distributed/job_complete"),
+    ("POST", "/distributed/heartbeat"),
+    ("POST", "/distributed/submit_tiles"),
+    ("POST", "/distributed/submit_image"),
+    ("POST", "/distributed/request_image"),
+    ("GET", "/distributed/job_status"),
+    ("POST", "/distributed/image-list/result"),
+    # Master -> worker calls.
+    ("POST", "/distributed/check_file"),
+    ("GET", "/distributed/image-list/capabilities"),
+    ("POST", "/distributed/image-list/item"),
+    ("DELETE", "/distributed/image-list/item/{token}"),
+    # Public API for external tools.
+    ("POST", "/distributed/queue"),
+    # Called by the panel, also on workers it reaches from another origin.
+    ("POST", "/distributed/prepare_job"),
+    ("POST", "/distributed/clear_memory"),
+    ("POST", "/distributed/load_image"),
 }
 GUARDED = {
     ("GET", "/distributed/config"),
@@ -105,6 +136,9 @@ GUARDED = {
     ("POST", "/distributed/config/delete_worker"),
     ("POST", "/distributed/config/update_setting"),
     ("POST", "/distributed/config/update_master"),
+    ("POST", "/distributed/config/save_group"),
+    ("POST", "/distributed/config/delete_group"),
+    ("POST", "/distributed/config/apply_group"),
     ("POST", "/distributed/serverless/test"),
     ("GET", "/distributed/serverless/status/{worker_id}"),
     ("POST", "/distributed/serverless/cancel"),
@@ -228,6 +262,9 @@ class GuardedRouteTests(_RouteTestCase):
             (config_routes.delete_worker_endpoint, {"worker_id": "w1"}),
             (config_routes.update_setting_endpoint, {"key": "debug", "value": True}),
             (config_routes.update_master_endpoint, {"host": "evil.example"}),
+            (config_routes.save_group_endpoint, {"name": "x", "worker_ids": []}),
+            (config_routes.delete_group_endpoint, {"group_id": "g"}),
+            (config_routes.apply_group_endpoint, {"group_id": "g"}),
         ]
         for handler, payload in attacks:
             for headers in (CROSS_SITE, SAME_SITE, OLD_BROWSER_CROSS_ORIGIN):
@@ -323,7 +360,23 @@ class GuardedRouteTests(_RouteTestCase):
 class EveryRouteIsGuardedTests(unittest.IsolatedAsyncioTestCase):
     def test_the_expected_routes_are_registered(self):
         registered = {(method, path) for method, path, _handler in recorded_routes.registered}
-        self.assertLessEqual(GUARDED | UNGUARDED, registered)
+        self.assertEqual(registered, GUARDED | UNGUARDED)
+        self.assertFalse(GUARDED & UNGUARDED)
+
+    def test_every_file_that_registers_routes_is_loaded(self):
+        pattern = re.compile(r"\broutes\s*\.\s*(get|post|put|delete|patch|head|route|view|static)\s*\(|\.router\.add_")
+        found = set()
+        for directory, names, files in os.walk(_REPO):
+            here = Path(directory)
+            # Not ours: a ComfyUI checkout (CI has one inside the repository) or a venv.
+            names[:] = [name for name in names
+                        if not name.startswith(".") and name not in ("node_modules", "__pycache__")
+                        and not (here == _REPO and name == "tests")
+                        and not any((here / name / marker).exists() for marker in ("comfyui_version.py", "pyvenv.cfg"))]
+            for name in files:
+                if name.endswith(".py") and pattern.search((here / name).read_text(encoding="utf-8", errors="replace")):
+                    found.add((here / name).relative_to(_REPO).as_posix())
+        self.assertEqual(found, {f"api/{name}.py" for name in _ROUTE_MODULES})
 
     async def test_every_registered_route_refuses_a_cross_site_request(self):
         # A route added later must opt out explicitly (UNGUARDED), never by omission.

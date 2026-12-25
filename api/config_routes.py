@@ -1,4 +1,5 @@
 import json
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlsplit
@@ -25,12 +26,13 @@ except ImportError:
         if json.dumps(config, sort_keys=True) != original_snapshot:
             save_config(config)
 from ..utils.logging import debug_log, log
-from ..utils.network import handle_api_error, normalize_host
+from ..utils.network import build_worker_url, handle_api_error, normalize_host
 from ..utils.secret_fields import is_secret_field_name
 from ..utils.serverless_config import (
     SecretStoreError,
     ServerlessSecretChanges,
     public_config,
+    secret_store_supported,
     validate_serverless_worker,
 )
 from .request_guard import same_origin_only
@@ -38,6 +40,37 @@ from .request_guard import same_origin_only
 
 def _positive_int(value):
     return value > 0
+
+
+MAX_WORKER_GROUPS = 32
+MAX_GROUP_NAME_LENGTH = 60
+
+
+def _is_group_name(value):
+    return isinstance(value, str) and 0 < len(value.strip()) <= MAX_GROUP_NAME_LENGTH
+
+
+def _is_worker_group_list(value):
+    """Shape check only: members may name workers that no longer exist."""
+    if not isinstance(value, list) or len(value) > MAX_WORKER_GROUPS:
+        return False
+    ids, names = set(), set()
+    for group in value:
+        if not isinstance(group, dict):
+            return False
+        group_id, name, members = group.get("id"), group.get("name"), group.get("worker_ids")
+        if not (isinstance(group_id, str) and group_id.strip() and _is_group_name(name)
+                and isinstance(members, list) and all(isinstance(member, str) for member in members)):
+            return False
+        ids.add(group_id)
+        names.add(name.strip().casefold())
+    return len(ids) == len(names) == len(value)
+
+
+def _worker_groups(config):
+    """The stored worker groups; none when the key is absent or malformed."""
+    groups = config.get("worker_groups")
+    return groups if _is_worker_group_list(groups) else []
 
 
 CONFIG_SCHEMA = {
@@ -53,6 +86,7 @@ CONFIG_SCHEMA = {
     "model_preflight": (str, lambda value: value in ("skip", "fail", "off")),
     "speculative_tile_reruns": (bool, None),
     "has_auto_populated_workers": (bool, None),
+    "worker_groups": (list, _is_worker_group_list),
 }
 
 # State the server owns (PIDs it may later kill, tunnel process and log paths).
@@ -258,6 +292,28 @@ def _bulk_worker_errors(workers):
     return errors
 
 
+def _worker_address_error(worker):
+    """A message when the host being saved cannot be used to reach the worker."""
+    if not worker.get("host") or worker.get("type") == "serverless":
+        return None
+    try:
+        build_worker_url(worker)
+    except ValueError as exc:
+        return f"Worker {worker.get('name') or worker.get('id')}: {exc}"
+    return None
+
+
+def _bulk_address_error(old_workers, new_workers):
+    # Only new or changed hosts, so a config with an old bad one can still be saved back.
+    old_hosts = {str(w.get("id")): w.get("host") for w in old_workers if isinstance(w, dict)}
+    for worker in new_workers:
+        if worker.get("host") != old_hosts.get(str(worker.get("id"))):
+            error = _worker_address_error(worker)
+            if error:
+                return error
+    return None
+
+
 def _validate_bulk_workers(workers):
     validated = []
     for worker in workers:
@@ -315,7 +371,11 @@ def _bulk_serverless_changes(old_workers, new_workers):
 async def get_config_endpoint(request):
     try:
         config = load_config()
-        return web.json_response(public_config(config, _serverless_secret_store()))
+        result = public_config(config, _serverless_secret_store())
+        # Malformed means no groups, and must not make a saved-back copy fail.
+        if not _is_worker_group_list(result.get("worker_groups", [])):
+            del result["worker_groups"]
+        return web.json_response(result)
     except Exception:
         return _error_response("Unable to read config", 500)
 
@@ -396,6 +456,9 @@ async def update_config_endpoint(request):
                     validated_root["workers"] = _clean_bulk_type_conversions(
                         old_workers, validated_root["workers"]
                     )
+                    address_error = _bulk_address_error(old_workers, validated_root["workers"])
+                    if address_error:
+                        return _error_response(address_error, 400)
                     changed_ids = _bulk_serverless_changes(old_workers, validated_root["workers"])
                     for worker in validated_root["workers"]:
                         if isinstance(worker, dict) and worker.get("type") == "serverless" and worker.get("enabled", False):
@@ -561,6 +624,12 @@ async def _update_worker_endpoint(request, secret_changes):
                 result = {"status": "success", "api_key_configured": next_secret is not None}
 
             elif existing is not None:
+                if "host" in data:
+                    candidate = dict(existing)
+                    _apply_field_patch(candidate, data, _WORKER_FIELDS)
+                    address_error = _worker_address_error(candidate)
+                    if address_error:
+                        return _error_response(address_error, 400)
                 cleaned_existing = _strip_sensitive_fields(existing)
                 existing.clear()
                 existing.update(cleaned_existing)
@@ -591,6 +660,10 @@ async def _update_worker_endpoint(request, secret_changes):
                     "extra_args": data.get("extra_args", ""),
                     "type": data.get("type", "local")
                 }
+                if "host" in data:
+                    address_error = _worker_address_error(new_worker)
+                    if address_error:
+                        return _error_response(address_error, 400)
                 workers.append(new_worker)
                 result = {"status": "success"}
             else:
@@ -643,6 +716,9 @@ async def _delete_worker_endpoint(request, secret_changes):
                 if prior_secret is not None:
                     secret_changes.delete(store, secret_worker_id)
             workers.remove(removed)
+            removed_id = str(removed.get("id"))
+            for group in _worker_groups(config):
+                group["worker_ids"] = [member for member in group["worker_ids"] if member != removed_id]
             result = {
                 "status": "success",
                 "message": "Worker deleted" if _worker_type(removed) == "serverless"
@@ -656,6 +732,133 @@ async def _delete_worker_endpoint(request, secret_changes):
         return _error_response(str(e), 400)
     except Exception:
         return _error_response("Unable to delete worker", 500)
+
+async def _request_object(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _configured_workers(config):
+    return [w for w in config.get("workers", []) if isinstance(w, dict) and w.get("id") is not None]
+
+
+@server.PromptServer.instance.routes.post("/distributed/config/save_group")
+@same_origin_only
+async def save_group_endpoint(request):
+    """Create a worker group, or update the given fields of an existing one."""
+    data = await _request_object(request)
+    if data is None:
+        return _error_response("Invalid JSON payload", 400)
+    group_id, name, worker_ids = data.get("group_id"), data.get("name"), data.get("worker_ids")
+
+    if name is not None and not _is_group_name(name):
+        return _error_response(f"Group name must be 1 to {MAX_GROUP_NAME_LENGTH} characters", 400)
+    if group_id is None and name is None:
+        return _error_response("A new group needs a name", 400)
+    if worker_ids is not None:
+        if not isinstance(worker_ids, list) or any(_worker_id_error(item) for item in worker_ids):
+            return _error_response("worker_ids must be a list of worker ids", 400)
+        worker_ids = list(dict.fromkeys(str(item) for item in worker_ids))
+
+    try:
+        async with config_transaction() as config:
+            groups = _worker_groups(config)
+            group = next((g for g in groups if g["id"] == group_id), None)
+            if group_id is not None and group is None:
+                return _error_response("Group not found", 404)
+            if group is None and len(groups) >= MAX_WORKER_GROUPS:
+                return _error_response(f"At most {MAX_WORKER_GROUPS} groups can be saved", 400)
+            if name is not None:
+                name = name.strip()
+                if any(g is not group and g["name"].strip().casefold() == name.casefold() for g in groups):
+                    return _error_response("A group with this name already exists", 400)
+            if worker_ids is not None:
+                configured = {str(w["id"]) for w in _configured_workers(config)}
+                if not configured.issuperset(worker_ids):
+                    return _error_response("worker_ids names a worker that is not configured", 400)
+
+            if group is None:
+                if worker_ids is None:
+                    worker_ids = [str(w["id"]) for w in _configured_workers(config) if w.get("enabled")]
+                group = {"id": uuid.uuid4().hex, "name": name, "worker_ids": worker_ids}
+                config["worker_groups"] = groups + [group]
+            else:
+                if name is not None:
+                    group["name"] = name
+                if worker_ids is not None:
+                    group["worker_ids"] = worker_ids
+            result = dict(group)
+        return web.json_response({"status": "success", "group": result})
+    except Exception:
+        return _error_response("Unable to save group", 500)
+
+
+@server.PromptServer.instance.routes.post("/distributed/config/delete_group")
+@same_origin_only
+async def delete_group_endpoint(request):
+    data = await _request_object(request)
+    if data is None:
+        return _error_response("Invalid JSON payload", 400)
+    try:
+        async with config_transaction() as config:
+            groups = _worker_groups(config)
+            remaining = [g for g in groups if g["id"] != data.get("group_id")]
+            if len(remaining) == len(groups):
+                return _error_response("Group not found", 404)
+            config["worker_groups"] = remaining
+        return web.json_response({"status": "success"})
+    except Exception:
+        return _error_response("Unable to delete group", 500)
+
+
+def _serverless_enable_refusal(worker):
+    """Why this serverless worker may not be switched on, or None."""
+    try:
+        validate_serverless_worker(_clean_serverless_worker({**worker, "enabled": True}))
+    except (TypeError, ValueError):
+        return "Its serverless configuration is invalid"
+    if not secret_store_supported():
+        return "API keys cannot be stored on this platform"
+    if not _serverless_secret_store().has(str(worker.get("id"))):
+        return "No API key is saved"
+    return None
+
+
+@server.PromptServer.instance.routes.post("/distributed/config/apply_group")
+@same_origin_only
+async def apply_group_endpoint(request):
+    """Enable exactly the group's workers in one save; no process is started or stopped."""
+    data = await _request_object(request)
+    if data is None:
+        return _error_response("Invalid JSON payload", 400)
+    try:
+        enabled_ids, skipped = [], []
+        async with config_transaction() as config:
+            group = next((g for g in _worker_groups(config) if g["id"] == data.get("group_id")), None)
+            if group is None:
+                return _error_response("Group not found", 404)
+            members = set(group["worker_ids"])
+            for worker in _configured_workers(config):
+                worker_id = str(worker["id"])
+                enabled = worker_id in members
+                if enabled and _worker_type(worker) == "serverless":
+                    reason = _serverless_enable_refusal(worker)
+                    if reason:
+                        enabled = False
+                        skipped.append({"id": worker_id, "name": worker.get("name") or worker_id,
+                                        "reason": reason})
+                worker["enabled"] = enabled
+                if enabled:
+                    enabled_ids.append(worker_id)
+        return web.json_response({"status": "success", "enabled_ids": enabled_ids, "skipped": skipped})
+    except SecretStoreError as e:
+        return _error_response(str(e), 400)
+    except Exception:
+        return _error_response("Unable to apply group", 500)
+
 
 @server.PromptServer.instance.routes.post("/distributed/config/update_setting")
 @same_origin_only

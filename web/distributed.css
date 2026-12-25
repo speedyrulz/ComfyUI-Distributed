@@ -296,6 +296,51 @@
     font-weight: 600;
 }
 
+/* ---- Worker groups ---- */
+
+.dist-groups {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+    /* Room for focus rings: the scrolling Workers section would clip them. */
+    padding: 4px;
+}
+
+.dist-group-button {
+    max-width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* The mark and ring show the matching group without relying on colour. */
+.dist-group-button[aria-pressed="true"] {
+    box-shadow: inset 0 0 0 2px var(--dist-card-title);
+}
+
+.dist-group-button[aria-pressed="true"]::before {
+    content: "\2713  ";
+    content: "\2713  " / "";
+}
+
+.dist-groups__delete {
+    display: contents;
+}
+
+.dist-groups__form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex-basis: 100%;
+}
+
+.dist-groups__form label,
+.dist-groups__form input {
+    flex-basis: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+}
+
 /* ---- Nodes 2.0 Theme ---- */
 /* Dark surfaces: the light theme keeps its own, so its dark text stays readable. */
 

@@ -115,16 +115,29 @@ async def _raise_worker_http_error(resp):
     )
 
 
+def _usable_worker_url(worker, *endpoint):
+    """The worker's URL, or None (logged) for a saved address that cannot be used."""
+    try:
+        return build_worker_url(worker, *endpoint)
+    except ValueError as exc:
+        log(f"[Distributed] Worker {worker.get('id')} treated as offline: {exc}")
+        return None
+
+
 async def worker_is_active(worker):
     """Ping worker's /prompt endpoint to confirm it's reachable."""
-    url = build_worker_url(worker)
+    url = _usable_worker_url(worker)
+    if url is None:
+        return False
     return await probe_worker(url, timeout=3.0) is not None
 
 
 async def worker_ws_is_active(worker):
     """Ping worker's websocket endpoint to confirm it's reachable."""
+    url = _usable_worker_url(worker, "/distributed/worker_ws")
+    if url is None:
+        return False
     session = await get_client_session()
-    url = build_worker_url(worker, "/distributed/worker_ws")
     try:
         # ws_connect's own timeout only covers closing; connecting falls back
         # to the session defaults (30 s connect, 300 s total), which would stall
@@ -159,7 +172,8 @@ async def _probe_worker_active(worker, use_websocket, semaphore, depth_cache=Non
         if depth_cache is not None:
             # One HTTP probe answers both questions: is it reachable, and how
             # busy is it. (A websocket connect carries no queue depth.)
-            payload = await probe_worker(build_worker_url(worker), timeout=3.0)
+            url = _usable_worker_url(worker)
+            payload = None if url is None else await probe_worker(url, timeout=3.0)
             if payload is not None:
                 depth_cache[str(worker.get("id"))] = _extract_queue_remaining(payload)
             return worker, payload is not None
@@ -355,9 +369,11 @@ async def preflight_image_list_workers(workers, require_idle=True, timeout=3.0, 
     async def inspect(worker):
         worker_id = str(worker.get("id") or "unknown")
         check = "capability"
+        cap_url = _usable_worker_url(worker, "/distributed/image-list/capabilities")
+        if cap_url is None:
+            return worker_id, None
         try:
             async with semaphore:
-                cap_url = build_worker_url(worker, "/distributed/image-list/capabilities")
                 async with session.get(cap_url, timeout=aiohttp.ClientTimeout(total=timeout)) as response:
                     if response.status != 200:
                         raise RuntimeError(
@@ -516,7 +532,9 @@ async def _probe_worker_queue(worker, semaphore, probe_timeout):
             from .serverless_runtime import get_manager
             status = await get_manager().health(worker)
             return {"worker": worker, "queue_remaining": status["queueRemaining"]}
-        worker_url = build_worker_url(worker)
+        worker_url = _usable_worker_url(worker)
+        if worker_url is None:
+            return None
         payload = await probe_worker(worker_url, timeout=probe_timeout)
         if payload is None:
             return None

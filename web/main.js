@@ -11,6 +11,7 @@ import { PULSE_ANIMATION_CSS, TIMEOUTS, STATUS_COLORS } from './constants.js';
 import { updateTunnelUIElements, refreshTunnelStatus, handleTunnelToggle } from './tunnelManager.js';
 import { checkAllWorkerStatuses, checkWorkerStatus, installVisibilityPolling, loadManagedWorkers } from './workerLifecycle.js';
 import { detectMasterIP } from './masterDetection.js';
+import { updateGroupsRow } from './sidebar/groupsRow.js';
 import { parseHostInput, getMasterUrl as buildMasterUrl } from './urlUtils.js';
 
 const WORKERS_CHANGED_EVENT = "distributed:workers-changed";
@@ -183,6 +184,8 @@ export class DistributedExtension {
         window.dispatchEvent(new CustomEvent(WORKERS_CHANGED_EVENT, {
             detail: { workers: this.config?.workers || [] },
         }));
+        // A manual toggle redraws only cards; keep the pressed group right too.
+        updateGroupsRow(this);
     }
 
     _applyMasterHost(host) {

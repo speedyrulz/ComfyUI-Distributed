@@ -71,6 +71,7 @@ def _load_config_routes_module():
 
     network_module.handle_api_error = _handle_api_error
     network_module.normalize_host = lambda value: value
+    network_module.build_worker_url = lambda worker, endpoint="": endpoint
     sys.modules[f"{package_name}.utils.network"] = network_module
 
     default_config = {
