@@ -3,6 +3,7 @@ import { isBlockedByCsp } from './apiClient.js';
 import { applyProbeResultToWorkerDot, findNodesByClass } from './workerUtils.js';
 import { TIMEOUTS, NODE_CLASSES, generateUUID } from './constants.js';
 import { checkAllWorkerStatuses } from './workerLifecycle.js';
+import { announceSkippedWorkers, dismissWorkerNotice } from './ui/workerNotice.js';
 
 // "Run selected output nodes" runs only the targets and what feeds them.
 function pruneToTargets(output, targets) {
@@ -61,6 +62,8 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         
         // Pre-flight health check on all enabled workers
         const activeWorkers = await performPreflightCheck(extension, enabledWorkers);
+        enabledWorkers.filter((worker) => !activeWorkers.includes(worker))
+            .forEach((worker) => dismissWorkerNotice(extension, worker));
         
         if (hasImageList && activeWorkers.length === 0 && extension.config?.settings?.master_delegate_only) {
             throw new Error("Distributed Image List in orchestrator-only mode requires an active direct worker.");
@@ -69,6 +72,7 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         // Case: Enabled workers but all offline
         if (!hasImageList && activeWorkers.length === 0 && enabledWorkers.length > 0) {
             extension.log("No active workers found. All enabled workers are offline.");
+            extension.skippedWorkersKey = null;
             if (extension.ui?.showToast) {
                 extension.ui.showToast(extension.app, "warn", "All workers offline",
                     "No worker answered, so this run goes to the master alone. Check the workers before the next run.", 5000);
@@ -129,6 +133,12 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
                 `[exec:${traceExecutionId}] Distributed queue accepted by backend (prompt_id=${queueResponse.prompt_id}, workers=${queueResponse.worker_count ?? activeWorkers.length})`,
                 "debug"
             );
+            try {
+                announceSkippedWorkers(extension, queueResponse);
+            } catch (error) {
+                // The run is queued: a failed message must not turn it into an error.
+                extension.log(`Could not report skipped workers: ${error.message}`, "debug");
+            }
             return queueResponse;
         }
         throw new Error(

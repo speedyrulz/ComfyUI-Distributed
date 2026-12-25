@@ -38,6 +38,7 @@ This is a fork of [robertvoy/ComfyUI-Distributed](https://github.com/robertvoy/C
 - Auto-setup local workers; easily add remote/cloud ones
 - Convert any workflow to distributed with 2 nodes
 - Worker groups: save which workers are on, then switch between sets with one click
+- When a run leaves out or loses a worker, its card says why and lists any missing model files
 - JSON configuration with UI controls
 
 ---

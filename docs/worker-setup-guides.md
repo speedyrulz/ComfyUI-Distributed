@@ -34,6 +34,8 @@ The panel only talks to the master's ComfyUI, and the master talks to the worker
 - **No host set** means a remote or cloud worker has no address yet.
 - **Not checked** means ComfyUI-Distributed was updated on the master but ComfyUI was not restarted. Restart it.
 
+When a run leaves out or loses a worker, its card says why, with the time (**Skipped at …** or **Failed at …**), and a message names the workers a run was queued without. For missing models, open **Missing files** to see each file, its folder and whether the master has it. The line goes away at the next run, or when the master restarts.
+
 ### When `--enable-cors-header` is still needed
 
 Workers do not need it. The master needs it in one case: its host is a `*.trycloudflare.com` or `*.cloudflare.dev` address and you open its UI on a different address, such as `http://127.0.0.1:8188`. Before a run the page then checks that the tunnel is up, and without the flag the run stops with "cloudflare tunnel may be down" (with `--offline` or `--disable-api-nodes` the page cannot check and the run goes on). Either open the UI through the tunnel address, or add `--enable-cors-header http://<address you open the UI with>` to the master. The bare flag works too, but lets any website use that ComfyUI's own routes.
