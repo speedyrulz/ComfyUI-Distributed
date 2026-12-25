@@ -1,5 +1,6 @@
 """A real master and worker on the CPU; opt in with COMFYUI_SOURCE_ROOT."""
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,55 @@ def test_collector_returns_master_then_worker(servers):
     assert cluster.master.read_seeds(entry) == [40, 41], cluster.logs()
 
 
+def _worker_status(cluster, fresh=True):
+    path = "/distributed/worker_status" + ("?fresh=1" if fresh else "")
+    return cluster.master.json(path)["workers"]["w1"]
+
+
+def _wait_until(cluster, condition, what, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting: {what}\n{cluster.logs()}")
+
+
+def test_status_and_interrupt_go_through_the_master(servers):
+    cluster = servers[0]
+    worker = cluster.workers[0]
+    # The worker has no --enable-cors-header and the master has --disable-api-nodes.
+    assert _worker_status(cluster)["state"] == "online"
+
+    # A new seed, so that the sleeping node is not answered from the cache.
+    prompt = {"1": {"class_type": "DistTestImage", "inputs": {"seed": 7001, "sleep_seconds": 60.0}},
+              "2": {"class_type": "SaveImage", "inputs": {"images": ["1", 0], "filename_prefix": "sleeper"}}}
+    prompt_id = worker.json("/prompt", {"prompt": prompt})["prompt_id"]
+    # queue_remaining also counts a waiting prompt, which an interrupt does not reach.
+    _wait_until(cluster, lambda: any(item[1] == prompt_id for item in worker.json("/queue")["queue_running"]),
+                "the worker runs the prompt")
+    assert _worker_status(cluster)["queue_remaining"] == 1
+
+    def interrupted():
+        # ComfyUI clears the flag as a prompt starts, so one request can be lost.
+        answer = cluster.master.json("/distributed/worker/interrupt", {"worker_id": "w1"})
+        assert answer == {"status": "success"}
+        return prompt_id in worker.json(f"/history/{prompt_id}")
+
+    _wait_until(cluster, interrupted, "the interrupted prompt ends", timeout=20)
+    entry = worker.wait_history(prompt_id, timeout=20, check=False)
+    messages = [message[0] for message in entry["status"]["messages"]]
+    assert "execution_interrupted" in messages, cluster.logs()
+
+
+def test_clear_memory_goes_through_the_master(servers):
+    cluster = servers[0]
+
+    answer = cluster.master.json("/distributed/worker/clear_memory", {"worker_id": "w1"})
+
+    assert answer == {"status": "success"}
+
+
 # Kills the shared worker: tests that need it go above.
 def test_killed_worker_leaves_the_master_result(servers):
     cluster = servers[0]
@@ -53,6 +103,7 @@ def test_killed_worker_leaves_the_master_result(servers):
     entry = cluster.master.run(seed_prompt(90), cluster.worker_ids)
 
     assert cluster.master.read_seeds(entry) == [90], cluster.logs()
+    assert _worker_status(cluster)["state"] == "offline"
 
 
 def test_nothing_written_to_the_repository_or_comfyui(servers):

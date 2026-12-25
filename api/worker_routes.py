@@ -26,6 +26,7 @@ from ..workers import get_worker_manager
 from ..workers.ports import allocate_worker_ports
 from .schemas import require_fields, validate_worker_id
 from .request_guard import same_origin_only
+from .orchestration.worker_status import WorkerStatusCache, is_unconfigured
 from ..workers.detection import (
     get_machine_id,
     is_docker_environment,
@@ -44,6 +45,8 @@ except ImportError:
 
 
 WORKER_WS_MAX_MSG_SIZE = 100 * 1024 * 1024
+# Total time for an Interrupt or Clear VRAM request the master sends to a worker.
+WORKER_COMMAND_TIMEOUT = 4.0
 
 
 @server.PromptServer.instance.routes.get("/distributed/worker_ws")
@@ -560,6 +563,7 @@ async def launch_worker_endpoint(request):
         try:
             loop = asyncio.get_running_loop()
             pid = await loop.run_in_executor(None, wm.launch_worker, worker)
+            _worker_status_cache.forget(worker_id_str)
             log_file = wm.processes[worker_id_str].get('log_file')
             return web.json_response({
                 "status": "success",
@@ -595,6 +599,7 @@ async def stop_worker_endpoint(request):
         # Waiting for the process tree to exit can take seconds; keep the loop free.
         loop = asyncio.get_running_loop()
         success, message = await loop.run_in_executor(None, wm.stop_worker, worker_id)
+        _worker_status_cache.forget(worker_id)
         
         if success:
             return web.json_response({"status": "success", "message": message})
@@ -688,6 +693,107 @@ async def get_local_worker_status_endpoint(request):
     except Exception as e:
         debug_log(f"Error checking local worker status: {e}")
         return await handle_api_error(request, e, 500)
+
+
+# The panel talks only to this server; these routes reach the workers for it.
+_worker_status_cache = WorkerStatusCache(
+    # The same probe and time limit as dispatch.
+    probe=lambda url: probe_worker(url, timeout=3.0),
+    build_url=lambda worker: build_worker_url(worker),
+)
+
+
+@server.PromptServer.instance.routes.get("/distributed/worker_status")
+@same_origin_only
+async def get_worker_status_endpoint(request):
+    """State and queue length of each enabled or launching direct worker."""
+    try:
+        from ..utils.constants import ORCHESTRATION_WORKER_PROBE_CONCURRENCY
+        from .schemas import parse_positive_int
+
+        config = load_config()
+        concurrency = parse_positive_int(
+            (config.get("settings") or {}).get("worker_probe_concurrency"),
+            ORCHESTRATION_WORKER_PROBE_CONCURRENCY,
+        )
+        workers = await _worker_status_cache.collect(
+            config.get("workers", []),
+            get_worker_manager().processes,
+            concurrency,
+            fresh=request.query.get("fresh") == "1",
+        )
+        return web.json_response({"status": "success", "workers": workers})
+    except Exception as e:
+        return await handle_api_error(request, e, 500)
+
+
+async def _send_worker_command(request, path, missing_message=None):
+    """POST an empty object to a fixed path on the configured worker named in the body.
+
+    Only the id comes from the caller, and nothing the worker answers is passed back.
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        return await handle_api_error(request, "Invalid JSON payload", 400)
+    worker_id = data.get("worker_id") if isinstance(data, dict) else None
+    if isinstance(worker_id, bool) or not isinstance(worker_id, (str, int)) or not str(worker_id).strip():
+        return await handle_api_error(request, "Missing required field(s): worker_id", 400)
+
+    try:
+        worker = _find_worker_by_id(load_config(), worker_id)
+        if not worker:
+            return await handle_api_error(request, f"Worker {str(worker_id).strip()} not found", 404)
+        if worker.get("type") == "serverless":
+            return await handle_api_error(request, "Serverless workers have no ComfyUI worker URL", 400)
+        if is_unconfigured(worker):
+            return await handle_api_error(request, "This worker has no host set", 400)
+        try:
+            url = build_worker_url(worker, path)
+        except ValueError:
+            return await handle_api_error(request, "This worker's saved address cannot be used", 400)
+    except Exception as e:
+        return await handle_api_error(request, e, 500)
+
+    try:
+        session = await get_client_session()
+        async with session.post(
+            url,
+            json={},
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=WORKER_COMMAND_TIMEOUT),
+        ) as response:
+            status = response.status
+    except Exception as e:
+        # The exception text can quote the address, which may hold credentials.
+        debug_log(f"Worker {worker.get('id')} did not answer {path}: {type(e).__name__}")
+        message = "The worker did not answer. Check that the master can reach it."
+    else:
+        if 200 <= status < 300:
+            return web.json_response({"status": "success"})
+        if status == 404 and missing_message:
+            message = missing_message
+        else:
+            message = f"The worker refused the request (HTTP {status})."
+    return web.json_response({"status": "error", "message": message}, status=502)
+
+
+@server.PromptServer.instance.routes.post("/distributed/worker/interrupt")
+@same_origin_only
+async def interrupt_worker_endpoint(request):
+    """Interrupt whatever a configured worker is running."""
+    return await _send_worker_command(request, "/interrupt")
+
+
+@server.PromptServer.instance.routes.post("/distributed/worker/clear_memory")
+@same_origin_only
+async def clear_worker_memory_endpoint(request):
+    """Ask a configured worker to unload its models and free VRAM."""
+    return await _send_worker_command(
+        request,
+        "/distributed/clear_memory",
+        "ComfyUI-Distributed on this worker needs an update: it cannot clear memory.",
+    )
 
 
 @server.PromptServer.instance.routes.get("/distributed/worker_log/{worker_id}")
