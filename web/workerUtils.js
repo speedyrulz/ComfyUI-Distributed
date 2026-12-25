@@ -1,4 +1,5 @@
 import { TIMEOUTS, ENDPOINTS } from './constants.js';
+import { isBlockedByCsp } from './apiClient.js';
 import { checkAllWorkerStatuses, getWorkerUrl } from './workerLifecycle.js';
 import { setStatusLabel } from './ui/statusLabel.js';
 
@@ -8,6 +9,8 @@ export async function handleWorkerOperation(extension, button, operation, succes
     if (button.disabled) {
         return;
     }
+    // Disabling a focused button drops keyboard focus to the page; give it back.
+    const hadFocus = globalThis.document?.activeElement === button;
     const originalText = button.textContent;
     const originalStyle = button.style.cssText;
     const originalClasses = Array.from(button.classList);
@@ -25,6 +28,7 @@ export async function handleWorkerOperation(extension, button, operation, succes
         button.classList.remove(...stateClasses);
         button.classList.add(...originalClasses);
         button.disabled = false;
+        if (hadFocus && document.activeElement === document.body) button.focus();
     }, TIMEOUTS.BUTTON_RESET);
 
     button.textContent = operation.loadingText;
@@ -63,7 +67,11 @@ export async function handleWorkerOperation(extension, button, operation, succes
                 signal: controller.signal,
             })
                 .then(response => ({ ok: response.ok, name: target.name }))
-                .catch(() => ({ ok: false, name: target.name }))
+                .catch(async (error) => ({
+                    ok: false,
+                    name: target.name,
+                    blocked: error?.name === "TypeError" && await isBlockedByCsp(target.url),
+                }))
                 .finally(() => clearTimeout(timeoutId));
         });
 
@@ -82,7 +90,9 @@ export async function handleWorkerOperation(extension, button, operation, succes
             extension.app?.extensionManager?.toast?.add({
                 severity: "error",
                 summary: operation.failureSummary,
-                detail: `Failed on ${names}. Check that ${failures.length === 1 ? "this worker is" : "these workers are"} running and reachable from this browser, then try again.`,
+                detail: failures.every((failure) => failure.blocked)
+                    ? `Failed on ${names}. ComfyUI was started with --offline or --disable-api-nodes, so this page cannot reach workers. Open each worker's own ComfyUI page, or restart the master without that option.`
+                    : `Failed on ${names}. Check that ${failures.length === 1 ? "this worker is" : "these workers are"} running and reachable from this browser, then try again.`,
                 life: 8000,
             });
         }

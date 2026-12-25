@@ -12,6 +12,8 @@ let _statusCheckRequested = false;
 // Per worker: the timer that ends the launch grace period, and launches in flight.
 const launchTimers = new Map();
 const launchesInFlight = new Set();
+const stopsInFlight = new Set();
+const serverlessChecksInFlight = new Set();
 
 function setStatusDotClass(dot, statusClass) {
     if (!dot) {
@@ -162,8 +164,15 @@ export async function checkAllWorkerStatuses(extension) {
         if (extension.config?.workers) {
             await Promise.all(
                 extension.config.workers.map(async (worker) => {
-                    if (worker.enabled || extension.state.isWorkerLaunching(worker.id)) {
+                    if (!worker.enabled && !extension.state.isWorkerLaunching(worker.id)) return;
+                    if (worker.type !== "serverless") {
                         await checkWorkerStatus(extension, worker);
+                    } else if (!serverlessChecksInFlight.has(worker.id)) {
+                        // Runpod can take minutes to answer; the other dots must not wait.
+                        serverlessChecksInFlight.add(worker.id);
+                        checkWorkerStatus(extension, worker)
+                            .catch((error) => extension.log(`Serverless status update failed: ${error.message}`, "debug"))
+                            .finally(() => serverlessChecksInFlight.delete(worker.id));
                     }
                 })
             );
@@ -251,6 +260,17 @@ export function getWorkerUrl(extension, worker, endpoint = "") {
     return buildWorkerUrl(worker, endpoint, window.location);
 }
 
+function showNotChecked(workerId) {
+    const dot = document.getElementById(`status-${workerId}`);
+    if (!dot) return;
+    dot.classList.remove("status-pulsing");
+    setStatusDotClass(dot, "worker-status--unknown");
+    setStatusLabel(dot, "Not checked");
+    dot.title = "Not checked: ComfyUI was started with --offline or --disable-api-nodes, "
+        + "so this page cannot reach workers. Runs still use the workers ComfyUI can reach.";
+    dot.setAttribute?.("aria-label", dot.title);
+}
+
 export async function checkWorkerStatus(extension, worker) {
     // Assume caller ensured enabled; proceed with check
     if (worker.type === "serverless") {
@@ -308,27 +328,37 @@ export async function checkWorkerStatus(extension, worker) {
             TIMEOUTS.STATUS_CHECK,
             signal,
         );
-        if (!probeResult.ok) {
+        if (probeResult.blocked) {
+            extension.state.setWorkerStatus(worker.id, {
+                online: false, processing: false, queueCount: 0, blocked: true,
+            });
+            showNotChecked(worker.id);
+            // A launch restored after a reload has no timer, and no probe can end it.
+            if (extension.state.isWorkerLaunching(worker.id) && !launchTimers.has(worker.id)) {
+                extension.state.setWorkerLaunching(worker.id, false);
+                clearLaunchingFlag(extension, worker.id);
+            }
+        } else if (!probeResult.ok) {
             throw new Error(`HTTP ${probeResult.status}`);
-        }
+        } else {
+            const queueRemaining = probeResult.queueRemaining || 0;
+            const isProcessing = queueRemaining > 0;
 
-        const queueRemaining = probeResult.queueRemaining || 0;
-        const isProcessing = queueRemaining > 0;
+            // Update status
+            extension.state.setWorkerStatus(worker.id, {
+                online: true,
+                processing: isProcessing,
+                queueCount: queueRemaining,
+            });
 
-        // Update status
-        extension.state.setWorkerStatus(worker.id, {
-            online: true,
-            processing: isProcessing,
-            queueCount: queueRemaining,
-        });
+            // Update status dot based on probe result
+            applyProbeResultToWorkerDot(worker.id, probeResult);
 
-        // Update status dot based on probe result
-        applyProbeResultToWorkerDot(worker.id, probeResult);
-
-        // Clear launching state since worker is now online
-        if (extension.state.isWorkerLaunching(worker.id)) {
-            extension.state.setWorkerLaunching(worker.id, false);
-            clearLaunchingFlag(extension, worker.id);
+            // Clear launching state since worker is now online
+            if (extension.state.isWorkerLaunching(worker.id)) {
+                extension.state.setWorkerLaunching(worker.id, false);
+                clearLaunchingFlag(extension, worker.id);
+            }
         }
     } catch (error) {
         // Don't process aborted requests
@@ -460,9 +490,11 @@ function clearLaunching(extension, workerId) {
 
 export async function stopWorker(extension, workerId) {
     const worker = extension.config.workers.find((w) => w.id === workerId);
-    if (!worker || worker.type === "serverless") {
+    // A second press while the first stop request is out does nothing.
+    if (!worker || worker.type === "serverless" || stopsInFlight.has(workerId)) {
         return;
     }
+    stopsInFlight.add(workerId);
     const stopBtn = document.getElementById(`stop-${workerId}`);
 
     // Provide immediate feedback
@@ -531,6 +563,8 @@ export async function stopWorker(extension, workerId) {
                 updateWorkerControls(extension, workerId);
             }, TIMEOUTS.FLASH_MEDIUM);
         }
+    } finally {
+        stopsInFlight.delete(workerId);
     }
 }
 
@@ -559,6 +593,19 @@ export async function loadManagedWorkers(extension) {
             if (info.launching) {
                 extension.state.setWorkerLaunching(workerId, true);
                 extension.log(`Worker ${workerId} is in launching state`, "debug");
+            }
+        }
+
+        // The backend leaves out workers whose process has exited; forget them here too.
+        for (const worker of extension.config?.workers || []) {
+            const id = String(worker.id);
+            if (worker.type === "serverless" || Object.hasOwn(result.managed_workers, id)
+                || launchesInFlight.has(worker.id)) {
+                continue;
+            }
+            if (extension.state.getWorker(id).managed) {
+                extension.state.setWorkerManaged(id, null);
+                clearLaunching(extension, worker.id);
             }
         }
 
@@ -627,9 +674,11 @@ export function updateWorkerControls(extension, workerId) {
         if (managedInfo) {
             // Only show stop button if we manage this worker
             setButtonVisibility(stopBtn, true);
-            stopBtn.disabled = false;
-            stopBtn.textContent = "Stop";
-            setButtonClass(stopBtn, "btn--stop");
+            // A status poll during a slow stop must not offer Stop again.
+            const stopping = stopsInFlight.has(workerId);
+            stopBtn.disabled = stopping;
+            stopBtn.textContent = stopping ? "Stopping…" : "Stop";
+            setButtonClass(stopBtn, stopping ? "btn--working" : "btn--stop");
         } else {
             // Hide stop button for workers launched outside UI
             setButtonVisibility(stopBtn, false);
@@ -657,6 +706,8 @@ export async function viewWorkerLog(extension, workerId, isRemote = false) {
     }
 
     const logBtn = document.getElementById(`log-${workerId}`);
+    // Disabling drops keyboard focus, and the dialog returns focus to what has it.
+    const hadFocus = Boolean(logBtn) && document.activeElement === logBtn;
 
     // Provide immediate feedback
     if (logBtn) {
@@ -671,15 +722,16 @@ export async function viewWorkerLog(extension, workerId, isRemote = false) {
             : async () => extension.api.getWorkerLog(workerId, 1000);
         const data = await fetchLog();
 
-        // Create modal dialog
-        extension.ui.showLogModal(extension, workerId, data, fetchLog);
-
-        // Restore button
+        // Restore the button first, so the dialog can give focus back to it
         if (logBtn) {
             logBtn.disabled = false;
             logBtn.textContent = "View log";
             setButtonClass(logBtn, "btn--log");
+            if (hadFocus) logBtn.focus();
         }
+
+        // Create modal dialog
+        extension.ui.showLogModal(extension, workerId, data, fetchLog);
     } catch (error) {
         extension.log("Error viewing log: " + error.message, "error");
         extension.app?.extensionManager?.toast?.add({

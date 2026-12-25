@@ -39,7 +39,7 @@ export function updateWorkerCard(extension, workerId, newStatus = {}) {
         extension.ui.updateStatusDot(workerId, STATUS_COLORS.PROCESSING_YELLOW, `Busy (${queue} queued)`, false);
     } else if (newStatus.online) {
         extension.ui.updateStatusDot(workerId, STATUS_COLORS.ONLINE_GREEN, "Online", false);
-    } else if (worker.enabled) {
+    } else if (worker.enabled && !newStatus.blocked) {
         extension.ui.updateStatusDot(workerId, STATUS_COLORS.OFFLINE_RED, "Offline", false);
     }
 

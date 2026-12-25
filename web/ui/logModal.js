@@ -25,9 +25,16 @@ export function createLogModal() {
 
         const shouldAutoScroll =
             _logContentEl.scrollTop + _logContentEl.clientHeight >= _logContentEl.scrollHeight - 50;
-        _logContentEl.textContent = logData.content || '';
-        if (shouldAutoScroll) {
-            _logContentEl.scrollTop = _logContentEl.scrollHeight;
+        // Replacing the text drops a selection, so leave it while one is being copied.
+        const text = logData.content || '';
+        const selection = globalThis.getSelection?.();
+        const selecting = Boolean(selection && !selection.isCollapsed
+            && (_logContentEl.contains(selection.anchorNode) || _logContentEl.contains(selection.focusNode)));
+        if (_logContentEl.textContent !== text && !selecting) {
+            _logContentEl.textContent = text;
+            if (shouldAutoScroll) {
+                _logContentEl.scrollTop = _logContentEl.scrollHeight;
+            }
         }
 
         let statusText;

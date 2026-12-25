@@ -1,6 +1,8 @@
 import { generateUUID } from './constants.js';
 
 export async function detectMasterIP(extension) {
+    // Without the saved config, saving from here would add to or overwrite it.
+    if (extension.configLoadError) return;
     try {
         const isRunpod = window.location.hostname.endsWith('.proxy.runpod.net');
         if (isRunpod) {
