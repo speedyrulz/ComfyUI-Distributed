@@ -103,7 +103,7 @@ Needs: no other custom node packs.
 1. Open your ComfyUI workflow
 2. Add **Distributed Seed** → connect to sampler's seed
 3. Add **Distributed Collector** → after VAE Decode
-4. Optional: enable `load_balance` on Distributed Collector to run each queued workflow on one free participant; while all GPUs are busy, queued runs wait and go to whichever GPU frees up next
+4. Optional: enable `load_balance` on Distributed Collector to run each queued workflow on one free participant; while all GPUs are busy, queued runs wait and go to whichever GPU frees up next. A finished result goes back to its run's original place in the master's queue, so it is saved before the runs still waiting behind that place
 5. Enable workers in the UI
 6. Run the workflow!
 
@@ -260,7 +260,7 @@ A run is refused with an error if a node after the Collector needs a sampler's o
 <details>
 <summary>Do "Run selected output" and queue-to-front work?</summary>
 
-**Run selected output** works in distributed runs. Queue-to-front does not: a distributed run joins the end of the queue.
+Yes, both work in distributed runs. **Queue Prompt (Front)** puts a run ahead of the waiting runs on the master and its workers, and never interrupts what is running. Distributed upscales, image lists and Runpod jobs move ahead on the master only, so busy workers join them later or not at all. A run is queued in its normal position, with a message, when a worker it needs is tied to an upscale that is still waiting. In orchestrator-only mode, the same goes for an image list whose workers still have earlier runs to do.
 
 </details>
 
