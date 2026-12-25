@@ -241,6 +241,17 @@ describe("settings section", () => {
         expect(again.querySelector('[role="button"]').getAttribute("aria-expanded")).toBe("true");
         expect(again.children[2].style.visibility).toBe("visible");
     });
+
+    it.each([[{}, true], [{ retry_failed_work: true }, true], [{ retry_failed_work: false }, false]])(
+        "shows retrying failed work from %o as %s and saves a change",
+        (settings, checked) => {
+            const extension = { config: { settings }, _updateSetting: vi.fn() };
+            const box = renderSettingsSection(extension).querySelector("#setting-retry-failed-work");
+            expect(box.checked).toBe(checked);
+            box.onchange({ target: { checked: !checked } });
+            expect(extension._updateSetting).toHaveBeenCalledWith("retry_failed_work", !checked);
+        }
+    );
 });
 
 function cssVariables(selector) {

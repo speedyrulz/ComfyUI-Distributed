@@ -112,12 +112,21 @@ export function renderSettingsSection(extension) {
             (event) => extension._updateSetting("stop_workers_on_master_exit", event.target.checked)
         )
     );
+    settingsDiv.appendChild(
+        createCheckboxSetting(
+            "setting-retry-failed-work",
+            "Retry failed work on another GPU",
+            "Only after a worker crashes or its connection is lost, not after an error it reports. Only normal Collector runs with at least two workers.",
+            extension.config?.settings?.retry_failed_work !== false,
+            (event) => extension._updateSetting("retry_failed_work", event.target.checked)
+        )
+    );
     settingsDiv.appendChild(timeoutsLabel);
     settingsDiv.appendChild(
         createNumberSetting(
             "setting-worker-timeout",
             "Worker timeout",
-            "Maximum result-wait and heartbeat inactivity period before recovery begins. Busy workers may receive additional grace. Default: 60 seconds.",
+            "Maximum result-wait and heartbeat inactivity period before recovery begins. A worker that answers and still has the run is waited for. Default: 60 seconds.",
             extension.config?.settings?.worker_timeout_seconds ?? 60,
             10,
             1,

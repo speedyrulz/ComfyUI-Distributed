@@ -39,6 +39,7 @@ This is a fork of [robertvoy/ComfyUI-Distributed](https://github.com/robertvoy/C
 - Convert any workflow to distributed with 2 nodes
 - Worker groups: save which workers are on, then switch between sets with one click
 - When a run leaves out or loses a worker, its card says why and lists any missing model files
+- If a worker crashes or disconnects during a Collector run, another worker of the run renders its images again
 - JSON configuration with UI controls
 
 ---
@@ -268,6 +269,13 @@ Yes, both work in distributed runs. **Queue Prompt (Front)** puts a run ahead of
 <summary>Why does an online worker take no part in a run?</summary>
 
 By default, a worker that is missing a model the workflow names is left out, and the master's log says so. See [settings without a panel control](/docs/comfyui-distributed-api.md#settings-without-a-panel-control).
+
+</details>
+
+<details>
+<summary>What happens if a worker crashes during a run?</summary>
+
+In a normal Collector run, another worker of that run renders its share again, once, with the same seeds. This needs at least two workers, and does not happen for errors a worker reports, such as out of memory. A worker that does not answer for the whole **Worker timeout** is given up, even while others are busy. Turn **Retry failed work on another GPU** off in the panel's settings to stop the retry. See [what is and is not retried](/docs/comfyui-distributed-api.md#retrying-a-lost-workers-images).
 
 </details>
 

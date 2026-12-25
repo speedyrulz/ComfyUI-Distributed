@@ -69,6 +69,69 @@ def entry(prompt_id):
     return [0, prompt_id, {}, {}, []]
 
 
+class StateSession:
+    """Answers GETs from ``answers`` (endpoint -> payload, status, exception) and remembers their order."""
+
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+
+    def get(self, url, **_):
+        endpoint = "/" + url.split("/", 3)[3]
+        self.asked.append(endpoint)
+        answer = self.answers[endpoint]
+        if isinstance(answer, Exception):
+            raise answer
+        return Response(*answer) if isinstance(answer, tuple) else Response(answer)
+
+
+class NotJson(Response):
+    async def json(self):
+        raise ValueError("an HTML page")
+
+
+class PromptStateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.holder = {}
+        self.wr = load(self.holder)
+
+    async def state(self, queue, history=None):
+        session = self.holder["session"] = StateSession({"/queue": queue, "/history/mine": history})
+        return await self.wr.prompt_state({"id": "w1"}, "mine"), session.asked
+
+    async def test_a_queued_prompt_is_found_without_the_history(self):
+        other, mine = entry("other"), entry("mine")
+        self.assertEqual(await self.state({"queue_running": [other], "queue_pending": [mine]}), ("pending", ["/queue"]))
+        self.assertEqual(await self.state({"queue_running": [mine], "queue_pending": []}), ("running", ["/queue"]))
+
+    async def test_a_prompt_behind_a_running_upscale_is_parked(self):
+        upscale = [0, "up", {"4": {"class_type": "UltimateSDUpscaleDistributed", "inputs": {"multi_job_id": "job"}}}]
+        alone = [0, "up", {"4": {"class_type": "UltimateSDUpscaleDistributed", "inputs": {"multi_job_id": ""}}}]
+        self.assertEqual((await self.state({"queue_running": [upscale], "queue_pending": [entry("mine")]}))[0], "parked")
+        self.assertEqual((await self.state({"queue_running": [alone], "queue_pending": [entry("mine")]}))[0], "pending")
+
+    async def test_an_ended_prompt_is_read_from_the_history_after_the_queue(self):
+        empty = {"queue_running": [], "queue_pending": []}
+        for history, expected in (
+                ({"mine": {"status": {"status_str": "success"}}}, "success"),
+                ({"mine": {"status": None}}, "success"),
+                ({"mine": {"status": {"status_str": "error"}}}, "error"),
+                ({}, "gone")):
+            with self.subTest(history=history):
+                self.assertEqual(await self.state(empty, history), (expected, ["/queue", "/history/mine"]))
+
+    async def test_no_usable_answer_is_never_taken_for_a_missing_prompt(self):
+        empty = {"queue_running": [], "queue_pending": []}
+        failures = (OSError("Multiple exceptions: refused"), asyncio.TimeoutError(), ({}, 502), ["a", "list"],
+                    ({"queue_running": [], "queue_pending": []}, 404))
+        for failure in failures:
+            with self.subTest(failure=repr(failure)):
+                self.assertIsNone((await self.state(failure))[0])
+                self.assertIsNone((await self.state(empty, failure))[0])
+        self.assertIsNone((await self.state({"error": "tunnel"}))[0])
+        self.holder["session"] = types.SimpleNamespace(get=lambda *_a, **_k: NotJson())
+        self.assertIsNone(await self.wr.prompt_state({"id": "w1"}, "mine"))
+
+
 class CancelTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.holder = {}
@@ -131,6 +194,107 @@ class TrackerTests(unittest.IsolatedAsyncioTestCase):
         await wr.cancel_job_workers("job-b", tracker)
         self.assertEqual(seen, [[({"id": "w1"}, "p1")], [], []])
         self.assertEqual(len(tracker), 0)
+
+    async def test_the_run_is_shared_by_its_jobs_and_take_returns_every_attempt(self):
+        wr = load({})
+        tracker = wr.WorkerRunTracker()
+        tracker.register(["job-a", "job-b"], [({"id": "w1"}, "p1")], resend=object())
+        run = tracker.run("job-a")
+        self.assertIs(run, tracker.run("job-b"))
+        self.assertIsNotNone(tracker.forget("job-a"))
+        self.assertEqual((run.closed, run.finished_jobs), (False, {"job-a"}))
+        run.attempts.append(wr.Attempt("w1~retry", "w1", {"id": "w2"}, "p2"))
+        self.assertEqual(tracker.take("job-b"), [({"id": "w1"}, "p1"), ({"id": "w2"}, "p2")])
+        # The closure holds the run's prompt, so it goes with the run.
+        self.assertEqual((run.closed, run.resend, tracker.run("job-b"), tracker.started_at("job-b")),
+                         (True, None, None, None))
+
+    async def test_the_last_collector_closes_the_run(self):
+        wr = load({})
+        tracker = wr.WorkerRunTracker()
+        tracker.register(["a", "b"], [({"id": "w1"}, "p1")], resend=object())
+        run = tracker.run("a")
+        tracker.forget("a")
+        tracker.forget("b")
+        self.assertEqual((run.closed, run.resend, len(tracker)), (True, None, 0))
+
+    async def test_silence_is_counted_across_runs_until_the_worker_answers(self):
+        wr = load({})
+        now = [100.0]
+        wr.time = types.SimpleNamespace(monotonic=lambda: now[0])
+        tracker, worker = wr.WorkerRunTracker(), {"id": "w1"}
+        self.assertEqual(tracker.silent_seconds(worker), 0.0)
+        now[0] = 130.0
+        self.assertEqual(tracker.silent_seconds(worker), 30.0)
+        tracker.answered(worker)
+        self.assertEqual(tracker.silent_seconds(worker), 0.0)
+        now[0] = 140.0
+        tracker.register(["job"], [(worker, "p1")])  # it just accepted a prompt
+        self.assertEqual(tracker.silent_seconds(worker), 0.0)
+
+
+class WatchTests(unittest.IsolatedAsyncioTestCase):
+    """A Collector's checks on one worker (timeout 60 s, a check every 10 s), on a fake clock."""
+
+    def setUp(self):
+        self.now = 0.0
+        self.session = StateSession({"/prompt": OSError("no answer")})
+        self.wr = load({"session": self.session})
+        self.wr.time = types.SimpleNamespace(monotonic=lambda: self.now)
+        self.tracker = self.wr.get_tracker()
+
+    def watch(self, job_id):
+        return self.wr.JobWatch(job_id, {"w1"}, lambda *_notice: None)
+
+    async def step(self, watch, now):
+        self.now = now
+        watch.step({"w1"}, 60, 10, True)
+        if watch._check is not None:
+            await watch._check
+        return watch.step({"w1"}, 60, 10, True)
+
+    async def test_the_next_collector_asks_a_lost_worker_again(self):
+        for back in (True, False):
+            with self.subTest(back=back):
+                self.now = 0.0
+                self.session.answers["/prompt"] = OSError("no answer")
+                self.tracker.register(["a", "b"], [({"id": "w1"}, "p1")])
+                first = self.watch("a")
+                for now in (0, 10, 20, 70):
+                    given_up = await self.step(first, now)
+                self.assertEqual(given_up, {"w1"})
+                first.finish(set())
+                if back:
+                    self.session.answers.update({
+                        "/prompt": {"exec_info": {"queue_remaining": 1}},
+                        "/queue": {"queue_running": [entry("p1")], "queue_pending": []}})
+                second = self.watch("b")
+                self.assertEqual(await self.step(second, 100), set())
+                # Still silent: no second full wait.
+                self.assertEqual(await self.step(second, 110), set() if back else {"w1"})
+                self.tracker.take("b")
+
+    async def test_a_missed_check_of_a_cancelled_run_does_not_count_for_the_next(self):
+        self.tracker.register(["run1"], [({"id": "w1"}, "p1")])
+        self.tracker.register(["run2"], [({"id": "w1"}, "p2")])
+        first = self.watch("run1")
+        for now in (0, 10):
+            await self.step(first, now)
+        first.stop()
+        self.tracker.take("run1")
+        second = self.watch("run2")
+        for now in (900, 910):
+            self.assertEqual(await self.step(second, now), set())
+
+    async def test_a_check_that_misses_after_the_share_arrived_leaves_no_trace(self):
+        self.tracker.register(["job"], [({"id": "w1"}, "p1")])
+        watch = self.watch("job")
+        await self.step(watch, 0)
+        attempt = watch.attempt("w1")
+        watch.completed(attempt, 5.0)
+        await watch._check_one(attempt, 60)
+        self.now = 100.0
+        self.assertEqual(self.tracker.silent_seconds(attempt.worker), 0.0)
 
 
 if __name__ == "__main__":

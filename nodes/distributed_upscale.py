@@ -209,6 +209,19 @@ class UltimateSDUpscaleDistributed(
             # Normal when another GPU re-ran this worker's last tile and delivered it first.
             log(f"USDU Dist Worker[{worker_id[:8]}]: the master has finished or cancelled this job; stopping")
             return (upscaled_image,)
+        except BaseException:  # ComfyUI's interrupt is not an Exception
+            self._report_worker_stopped(multi_job_id, master_url, worker_id)
+            raise
+
+    def _report_worker_stopped(self, multi_job_id, master_url, worker_id):
+        """Tell the master this worker is done, so its unfinished tiles do not wait for the heartbeat timeout."""
+        try:
+            run_async_in_server_loop(
+                self._send_tiles_completion_signal(multi_job_id, master_url, worker_id),
+                timeout=5.0
+            )
+        except Exception as e:  # never hides the error that stopped the worker
+            debug_log(f"Worker[{worker_id[:8]}] could not tell the master that it stopped: {e}")
 
     def process_master(self, upscaled_image, model, positive, negative, vae,
                       seed, steps, cfg, sampler_name, scheduler, denoise,

@@ -5,7 +5,7 @@ from typing import List, Optional
 
 import server
 
-from ..utils.logging import debug_log
+from ..utils.logging import debug_log, log
 from .job_models import BaseJobState, ImageJobState, TileJobState
 
 # Configure maximum payload size (50MB default, configurable via environment variable)
@@ -119,8 +119,36 @@ async def init_static_job_batched(
     )
 
 
+def _requeue_undelivered_tasks(job_data, worker_id):
+    """Put back what ``worker_id`` was given and did not deliver. Returns those task ids.
+
+    Call it with the jobs lock held. It never awaits, so nobody sees the queue while it is emptied.
+    """
+    completed = job_data.completed_tasks
+    if job_data.batched_static:
+        per_image, batch = int(job_data.num_tiles_per_image or 1), int(job_data.batch_size or 1)
+        done = lambda task: all(b * per_image + task in completed for b in range(batch))
+    else:
+        done = lambda task: task in completed
+    undelivered = [task for task in job_data.assigned_to_workers.get(worker_id, []) if not done(task)]
+    if worker_id in job_data.assigned_to_workers:
+        job_data.assigned_to_workers[worker_id] = []
+    if not undelivered:
+        return []
+
+    pending = job_data.pending_tasks
+    queued = [pending.get_nowait() for _ in range(pending.qsize())]
+    undelivered = [task for task in dict.fromkeys(undelivered) if task not in queued]
+    for task in queued + undelivered:
+        pending.put_nowait(task)
+    return undelivered
+
+
 async def _drain_results_queue(multi_job_id):
-    """Drain pending results from queue and update completed_tasks. Returns count drained."""
+    """Drain pending results from queue and update completed_tasks. Returns count drained.
+
+    Tasks that a finished (or failed) worker did not deliver go back to the pending queue.
+    """
     prompt_server = ensure_tile_jobs_initialized()
     async with prompt_server.distributed_tile_jobs_lock:
         job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
@@ -130,6 +158,7 @@ async def _drain_results_queue(multi_job_id):
         completed_tasks = job_data.completed_tasks
 
         collected = 0
+        finished_workers = []
         while True:
             try:
                 result = q.get_nowait()
@@ -153,6 +182,13 @@ async def _drain_results_queue(multi_job_id):
             if is_last:
                 if worker_id in job_data.worker_status:
                     del job_data.worker_status[worker_id]
+                finished_workers.append(worker_id)
+
+        # Only now: tiles that arrived behind the completion signal count as delivered.
+        for worker_id in finished_workers:
+            requeued = _requeue_undelivered_tasks(job_data, worker_id)
+            if requeued:
+                log(f"USDU Dist: Worker {worker_id} stopped without delivering tasks {requeued}; queued them again")
 
         return collected
 

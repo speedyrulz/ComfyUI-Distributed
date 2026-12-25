@@ -267,8 +267,12 @@ async def dispatch_worker_prompt(
     *,
     partial_execution_targets=None,
     front=False,
+    prompt_id=None,
 ):
-    """Send the prepared prompt to a worker ComfyUI instance."""
+    """Send the prepared prompt to a worker ComfyUI instance.
+
+    ``prompt_id`` asks for that id, a lowercase UUID. Only sent over HTTP, so pass ``front`` as well.
+    """
     worker_url = build_worker_url(worker)
     url = build_worker_url(worker, "/prompt")
     payload = {"prompt": prompt_obj}
@@ -290,6 +294,8 @@ async def dispatch_worker_prompt(
         # Distributed's websocket handler would ignore it and queue the prompt last.
         payload["front"] = True
         use_websocket = False
+    if prompt_id:
+        payload["prompt_id"] = prompt_id
 
     if use_websocket:
         try:

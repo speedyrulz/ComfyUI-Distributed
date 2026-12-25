@@ -309,8 +309,12 @@ async def _prepare_worker_payload(
     worker_prep_semaphore,
     media_sync_semaphore,
     media_sync_timeout_seconds,
+    participant_id=None,
 ):
-    """Prepare one worker prompt payload with bounded concurrency and media-sync timeout."""
+    """Prepare one worker prompt payload with bounded concurrency and media-sync timeout.
+
+    With ``participant_id`` a direct worker gets that participant's share instead of its own.
+    """
     async with worker_prep_semaphore:
         _validate_media_workers([worker], prompt_index)
         worker_prompt = prompt_index.copy_prompt()
@@ -375,7 +379,7 @@ async def _prepare_worker_payload(
         worker_prompt = prune_prompt_for_worker(worker_prompt, use_worker_sink=use_worker_sink)
         worker_prompt = apply_participant_overrides(
             worker_prompt,
-            worker["id"],
+            worker["id"] if participant_id is None else participant_id,
             enabled_ids,
             job_id_map,
             worker_master_url,
@@ -401,6 +405,59 @@ async def _prepare_worker_payload(
                     )
 
         return worker, worker_prompt
+
+
+def _make_resend(prompt_index, enabled_ids, job_id_map, *, master_url, config, delegate_master, workflow_meta,
+                 client_id, media_sync_timeout_seconds, execution_trace_id):
+    """Return the function that sends one participant's share of this run again, to another of its workers."""
+
+    async def resend(worker, slot, attempt_id, prompt_id, finished_jobs):
+        """Prepare ``slot``'s share for ``worker`` and queue it there in front.
+
+        Its Collectors report as ``attempt_id``. Returns the prompt id the worker acknowledged. Raises
+        ``AmbiguousDispatchError`` when it may be running there, anything else when it was not accepted.
+        """
+        from .orchestration.dispatch import AmbiguousDispatchError
+        _, worker_prompt = await _prepare_worker_payload(
+            worker,
+            prompt_index,
+            enabled_ids,
+            job_id_map,
+            master_url,
+            config,
+            delegate_master,
+            execution_trace_id,
+            asyncio.Semaphore(1),
+            asyncio.Semaphore(1),
+            media_sync_timeout_seconds,
+            participant_id=slot,
+        )
+        for node_id in find_nodes_by_class(worker_prompt, "DistributedCollector"):
+            inputs = worker_prompt[node_id]["inputs"]
+            inputs["worker_id"] = attempt_id
+            if inputs["multi_job_id"] in finished_jobs:
+                # The master no longer takes this Collector's images; sending them would fail the prompt.
+                inputs["pass_through"] = True
+        try:
+            return await dispatch_worker_prompt(
+                worker,
+                worker_prompt,
+                workflow_meta,
+                client_id,
+                trace_execution_id=execution_trace_id,
+                return_prompt_id=True,
+                front=True,
+                prompt_id=prompt_id,
+            )
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            if isinstance(status, int) and status >= 500:
+                # A tunnel or proxy can answer this for a prompt the worker did accept.
+                raise AmbiguousDispatchError(
+                    f"Worker /prompt answered HTTP {status}; submission status is ambiguous") from exc
+            raise
+
+    return resend
 
 
 def _register_waiting_run(prompt_index, job_id_map, candidates, *, master_may_run, master_url, config,
@@ -1126,7 +1183,22 @@ async def _orchestrate(
         raise
     prompt_id = queue_result["prompt_id"]
     if dispatched_runs and collector_queues_created:
-        get_tracker().register(job_id_map.values(), dispatched_runs)
+        resend = None
+        if (config.get("settings", {}).get("retry_failed_work", True)
+                and not has_upscale and not load_balance_requested):
+            resend = _make_resend(
+                prompt_index,
+                enabled_ids,
+                job_id_map,
+                master_url=master_url,
+                config=config,
+                delegate_master=delegate_master,
+                workflow_meta=workflow_meta,
+                client_id=client_id,
+                media_sync_timeout_seconds=media_sync_timeout_seconds,
+                execution_trace_id=execution_trace_id,
+            )
+        get_tracker().register(job_id_map.values(), dispatched_runs, **({"resend": resend} if resend else {}))
     if wait_for_free_participant:
         _waiting_run_queued(prompt_id, queue_result["number"])
     elif collector_queues_created:

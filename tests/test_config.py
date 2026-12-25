@@ -133,6 +133,8 @@ class LoadConfigTests(unittest.TestCase):
             self.assertTrue(cfg["settings"]["debug"])
             # auto_launch_workers is a default key and should be present
             self.assertIn("auto_launch_workers", cfg["settings"])
+            # A config saved before the setting existed has it on.
+            self.assertIs(cfg["settings"]["retry_failed_work"], True)
         finally:
             os.unlink(tmp_path)
 

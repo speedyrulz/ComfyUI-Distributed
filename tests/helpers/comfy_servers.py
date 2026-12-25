@@ -36,7 +36,9 @@ _NOT_COPIED = {".git", "node_modules", "tests", "__pycache__", ".pytest_cache", 
 
 # Test-only nodes. The image is flat gray holding seed % 256, so a test can read
 # back which seed made it; sleep_seconds keeps a run busy and honours interrupts,
-# and ends early once a file named by "gate" is in the input folder (open_gate).
+# and ends early once a file named by "gate" is in the input folder (open_gate);
+# until then "<gate>.waiting" says that it is there (at_gate). "after" only gives
+# the node something to wait for.
 # DistTestUpscaleInputs lets the real Ultimate SD Upscale Distributed run without
 # models: only its sampling of a tile is replaced, by the unchanged tile.
 _TEST_NODES = '''
@@ -71,16 +73,18 @@ class DistTestImage:
         return {"required": {
             "seed": ("INT", {"default": 0, "min": 0, "max": 2 ** 62}),
             "sleep_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 600.0}),
-        }, "optional": {"gate": ("STRING", {"default": ""})}}
+        }, "optional": {"gate": ("STRING", {"default": ""}), "after": ("IMAGE",)}}
 
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "make"
     CATEGORY = "testing"
 
-    def make(self, seed, sleep_seconds, gate=""):
+    def make(self, seed, sleep_seconds, gate="", after=None):
         end = time.monotonic() + sleep_seconds
-        while time.monotonic() < end and not (
-                gate and os.path.exists(os.path.join(folder_paths.get_input_directory(), gate))):
+        gate = gate and os.path.join(folder_paths.get_input_directory(), gate)
+        if gate and not os.path.exists(gate):
+            open(gate + ".waiting", "w").close()
+        while time.monotonic() < end and not (gate and os.path.exists(gate)):
             comfy.model_management.throw_exception_if_processing_interrupted()
             time.sleep(0.05)
         # +0.25 survives both truncation and rounding to 8 bits.
@@ -254,6 +258,15 @@ class ComfyServer:
     def open_gate(self, name):
         """Let every DistTestImage on this server that waits for ``name`` go on."""
         (self.base / "input" / name).touch()
+
+    def at_gate(self, name):
+        """A DistTestImage here has reached the gate since the last close_gate."""
+        return (self.base / "input" / f"{name}.waiting").exists()
+
+    def close_gate(self, name):
+        """Make the next DistTestImage on this server wait for ``name`` again."""
+        for file in (name, f"{name}.waiting"):
+            (self.base / "input" / file).unlink()
 
     def queued_ids(self, state):
         """Prompt ids "running" or "pending" here, in the order they (will) run."""
