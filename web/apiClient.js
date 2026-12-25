@@ -161,6 +161,28 @@ export function createApiClient(baseUrl) {
                 body: JSON.stringify({ worker_id: workerId })
             }, { retry: false });
         },
+
+        // Worker groups
+        async saveGroup(data) {
+            return request('/distributed/config/save_group', {
+                method: 'POST',
+                body: JSON.stringify(data)
+            }, { retry: false });
+        },
+
+        async deleteGroup(groupId) {
+            return request('/distributed/config/delete_group', {
+                method: 'POST',
+                body: JSON.stringify({ group_id: groupId })
+            }, { retry: false });
+        },
+
+        async applyGroup(groupId) {
+            return request('/distributed/config/apply_group', {
+                method: 'POST',
+                body: JSON.stringify({ group_id: groupId })
+            }, { retry: false });
+        },
         
         async updateSetting(key, value) {
             return request('/distributed/config/update_setting', {

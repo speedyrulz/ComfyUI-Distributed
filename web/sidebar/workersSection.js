@@ -1,4 +1,5 @@
 import { addNewWorker } from "../workerSettings.js";
+import { renderGroupsRow } from "./groupsRow.js";
 
 export function renderWorkersSection(extension) {
     const workersSection = document.createElement("div");
@@ -21,6 +22,9 @@ export function renderWorkersSection(extension) {
         workersList.appendChild(workerCard);
     });
 
+    if (workers.length > 0) {
+        workersSection.appendChild(renderGroupsRow(extension));
+    }
     workersSection.appendChild(workersList);
 
     if (workers.length > 0) {

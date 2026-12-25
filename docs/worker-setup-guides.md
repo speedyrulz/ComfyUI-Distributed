@@ -15,6 +15,10 @@ The master can either contribute GPU work or stay in **orchestrator-only** mode:
 - **Fallback**: If orchestrator-only is enabled but no workers remain selected, the master automatically re-enables execution to guarantee the workflow still runs. The UI shows a green *“Master fallback execution active”* badge so you know work is executing locally again.
 - **Refused runs**: An orchestrator-only master does not sample. If a node after the Collector needs a sampler's output from before it, the run is refused with an error. Send that result through a Distributed Collector, or let the master take part.
 
+### Worker groups
+
+**Save group** in the panel's Workers section stores the workers that are on now; clicking a saved group turns exactly those workers on. Saving under an existing name replaces that group, and **Delete group** appears for the group you just clicked and for any group that matches the workers that are on. Groups do not launch or stop worker processes, and a serverless worker without a saved API key stays off.
+
 ### Types of Workers
 
 - **Local workers**: Additional GPUs on the same machine as the master
