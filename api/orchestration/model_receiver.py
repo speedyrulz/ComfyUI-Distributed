@@ -33,6 +33,7 @@ RESERVE_BYTES = 1 << 30
 HASH_STEP = 64 << 20
 RENAME_SECONDS = 5
 CLEAN_DELAY_SECONDS = 30
+CLEAN_EVERY_SECONDS = 6 * 3600
 LOG_SECONDS = 60
 MAX_NUMBER = 2 ** 63 - 1
 MAX_SENDER_CHARS = 100
@@ -120,7 +121,7 @@ def _receiving():
 
 
 def start_receiving():
-    """At start-up: say whether models are accepted, make the key, and later delete old parts."""
+    """At start-up: say whether models are accepted, make the key, and from then on delete old parts."""
     if not os.environ.get(mt.ACCEPT_VARIABLE, "").strip():
         return
 
@@ -132,7 +133,12 @@ def start_receiving():
         log("Receiving models is on" + (
             "." if accept is True else f", only for a master that uses the address {accept} for this computer."))
         time.sleep(CLEAN_DELAY_SECONDS)  # by then every custom node has added its model folders
-        clean_old_parts()
+        while True:
+            try:
+                clean_old_parts()
+            except Exception:  # the next round may work
+                _log_sometimes("clean", "Could not look for unfinished models", exc_info=True)
+            time.sleep(CLEAN_EVERY_SECONDS)
 
     threading.Thread(target=run, name="distributed-model-receiver", daemon=True).start()
 
@@ -413,7 +419,10 @@ def _show_in_lists(transfer):
 
 
 def _clean(directory, names):
-    limit, running = time.time() - PART_SECONDS, {t.part for t in list(_transfers.values()) if t.state in RUNNING}
+    limit, silent = time.time() - PART_SECONDS, time.monotonic() - PART_SECONDS
+    # A master can stop without saying so; its transfer then stays "receiving" until another one starts.
+    running = {t.part for t in list(_transfers.values())
+               if t.state == "checking" or (t.state == "receiving" and t.seen > silent)}
     for name in names:
         path = os.path.join(directory, name)
         if _PART.fullmatch(name) and path not in running:
