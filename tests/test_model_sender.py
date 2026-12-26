@@ -667,7 +667,7 @@ class SendTests(SenderCase):
         def start(answer):
             def hook(*_):
                 nonlocal now
-                now += 100
+                now += 110  # never exactly 600 s in all, where rounding would decide
                 return answer() if callable(answer) else answer
             return hook
 
@@ -678,7 +678,7 @@ class SendTests(SenderCase):
                 self.worker.hooks["start"] = start(answer)
                 await self.send()
                 self.assertIn(text, (await self.ended())["message"])
-                self.assertEqual(self.worker.operations().count("start"), 7)  # the first one past 600 s
+                self.assertEqual(self.worker.operations().count("start"), 6)  # the first one past 600 s
 
     async def test_a_final_check_that_hangs_is_given_up(self):
         self.worker.hooks["finish"] = lambda session, meta, body: self.worker.report("checking", session, checked=7)
