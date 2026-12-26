@@ -51,7 +51,10 @@ class PartialSyncRewriteTests(unittest.IsolatedAsyncioTestCase):
         async def worker_has(worker, normalized, file_hash, *args, **kwargs):
             return normalized.endswith("a.png")  # the worker already holds the output image
 
+        uploading = asyncio.Event()
+
         async def slow_upload(*args, **kwargs):
+            uploading.set()
             await asyncio.sleep(30)  # a large video over a slow link
             return True, "big.mp4"
 
@@ -61,9 +64,11 @@ class PartialSyncRewriteTests(unittest.IsolatedAsyncioTestCase):
         }
         with patch.object(self.ms, "_worker_has_media", worker_has), \
                 patch.object(self.ms, "_upload_media_to_worker", slow_upload):
-            with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    self.ms.sync_worker_media({"id": "w"}, prompt, budget_seconds=0.3), timeout=0.3)
+            sync = asyncio.ensure_future(self.ms.sync_worker_media({"id": "w"}, prompt, budget_seconds=30))
+            await asyncio.wait_for(uploading.wait(), 30)
+            sync.cancel()  # what the caller's wait_for() does when its time is up
+            with self.assertRaises(asyncio.CancelledError):
+                await sync
 
         file_hash = self.ms._md5_file_cached(str(self.root / "output" / "a.png"))
         expected = self.ms._worker_media_target("a.png [output]", file_hash)
