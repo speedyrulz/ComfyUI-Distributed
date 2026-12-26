@@ -27,7 +27,7 @@ if os.environ.get("_DISTRIBUTED_VIDEO_CODEC_CORE_TEST") != "1":
         env["TMPDIR"] = str(scratch)
         for name in ("PYTHONPATH", "COMFYUI_SOURCE_ROOT"):
             env.pop(name, None)
-        env.update(CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="",
+        env.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1",
                    _DISTRIBUTED_VIDEO_CODEC_CORE_TEST="1", PYTHONDONTWRITEBYTECODE="1")
         bootstrap = """
 import sys
@@ -57,6 +57,7 @@ raise SystemExit(pytest.main([sys.argv[2], '-q', '-p', 'no:cacheprovider']))
         print(result.stdout)
         assert result.returncode == 0, result.stdout + result.stderr
 else:
+    from helpers.platform_support import symlink_or_skip
     import copy
     from fractions import Fraction
     import importlib
@@ -68,6 +69,10 @@ else:
     import av
     import numpy as np
     import torch
+
+    needs_posix_paths = pytest.mark.skipif(
+        not hasattr(os, "O_DIRECTORY"),
+        reason="Serverless needs a POSIX master: media files are read through directory descriptors")
     from comfy_api.latest._input import VideoInput
     from comfy_api.latest._input_impl.video_types import (
         VideoFromComponents, VideoFromFile, VideoFromList,
@@ -237,6 +242,7 @@ else:
         assert vars(decoded.videos[0])["_VideoFromFile__start_time"] == -2
         assert vars(decoded.videos[1])["_VideoFromFile__crop"] == (1, 2, 3, 4)
 
+    @needs_posix_paths
     def test_path_roots_symlinks_and_no_path_in_wire(tmp_path, monkeypatch):
         allowed = tmp_path / "allowed"
         allowed.mkdir()
@@ -246,13 +252,10 @@ else:
         sibling.mkdir()
         secret = sibling / "secret.mkv"
         secret.write_bytes(b"private")
-        (allowed / "escape.mkv").symlink_to(secret)
-        (allowed / "inside.mkv").symlink_to(media)
         descriptor, payload = codec.encode_video(VideoFromFile(str(media)), allowed_roots=[allowed])
         assert payload == b"media bytes"
         assert "private-name" not in json.dumps(descriptor)
-        assert codec.encode_video(VideoFromFile(str(allowed / "inside.mkv")), allowed_roots=[allowed])[1] == payload
-        for path in (secret, allowed / "escape.mkv", allowed, allowed / "missing"):
+        for path in (secret, allowed, allowed / "missing"):
             with pytest.raises(ValueError):
                 codec.encode_video(VideoFromFile(str(path)), allowed_roots=[allowed])
         with pytest.raises(ValueError):
@@ -267,11 +270,31 @@ else:
         media.unlink()
         assert vars(result)["_VideoFromFile__file"].getvalue() == b"media bytes"
 
-    def test_path_special_files_and_symlink_swap_are_rejected(tmp_path, monkeypatch):
+    @needs_posix_paths
+    def test_path_links_stay_inside_allowed_roots(tmp_path):
+        allowed = tmp_path / "allowed"
+        allowed.mkdir()
+        media = allowed / "clip.mkv"
+        media.write_bytes(b"media bytes")
+        secret = tmp_path / "secret.mkv"
+        secret.write_bytes(b"private")
+        symlink_or_skip(secret, allowed / "escape.mkv")
+        symlink_or_skip(media, allowed / "inside.mkv")
+        assert codec.encode_video(VideoFromFile(str(allowed / "inside.mkv")),
+                                  allowed_roots=[allowed])[1] == b"media bytes"
+        with pytest.raises(ValueError):
+            codec.encode_video(VideoFromFile(str(allowed / "escape.mkv")), allowed_roots=[allowed])
+
+    @needs_posix_paths
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Windows has no FIFO files")
+    def test_path_special_files_are_rejected(tmp_path):
         fifo = tmp_path / "fifo"
         os.mkfifo(fifo)
         with pytest.raises(ValueError):
             codec.encode_video(VideoFromFile(str(fifo)), allowed_roots=[tmp_path])
+
+    @needs_posix_paths
+    def test_path_symlink_swap_is_rejected(tmp_path, monkeypatch):
         allowed = tmp_path / "allowed"
         allowed.mkdir()
         actual = allowed / "subdir"
@@ -290,7 +313,7 @@ else:
             if path == media and not swapped:
                 swapped = True
                 actual.rename(allowed / "old")
-                actual.symlink_to(outside, target_is_directory=True)
+                symlink_or_skip(outside, actual, target_is_directory=True)
             return resolved
 
         monkeypatch.setattr(codec.Path, "resolve", swap_after_resolution)
@@ -298,6 +321,7 @@ else:
             codec.encode_video(VideoFromFile(str(media)), allowed_roots=[allowed])
         assert swapped
 
+    @needs_posix_paths
     def test_file_size_budget_checked_before_read(tmp_path, monkeypatch):
         path = tmp_path / "large.mkv"
         path.write_bytes(b"12345")

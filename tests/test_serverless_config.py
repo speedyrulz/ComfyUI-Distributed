@@ -38,6 +38,10 @@ def _load_serverless_config_module(*, without_fcntl=False):
 
 serverless_config = _load_serverless_config_module()
 
+# os.name rather than secret_store_supported(), so a regression there cannot skip these on Linux.
+HAS_SECRET_STORE = os.name == "posix"
+needs_secret_store = unittest.skipUnless(HAS_SECRET_STORE, "the secret store needs a POSIX master")
+
 
 class ValidateServerlessWorkerTests(unittest.TestCase):
     def test_returns_copy_with_runpod_defaults(self):
@@ -198,6 +202,7 @@ class SecretStoreTests(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
+    @needs_secret_store
     def test_set_get_has_delete_and_persists_as_json_mapping(self):
         store = serverless_config.SecretStore(self.path)
         store.set("worker-1", "secret-value")
@@ -213,6 +218,7 @@ class SecretStoreTests(unittest.TestCase):
         self.assertIsNone(store.get("worker-1"))
         self.assertFalse(store.has("worker-1"))
 
+    @needs_secret_store
     def test_rejects_api_keys_with_newlines_or_over_4096_characters(self):
         store = serverless_config.SecretStore(self.path)
         for key in ("key\nwith-line-feed", "key\rwith-carriage-return", "k" * 4097):
@@ -222,6 +228,7 @@ class SecretStoreTests(unittest.TestCase):
         store.set("worker-1", "k" * 4096)
         self.assertEqual(store.get("worker-1"), "k" * 4096)
 
+    @needs_secret_store
     def test_new_secret_file_and_directory_have_restrictive_modes(self):
         store = serverless_config.SecretStore(self.path)
         store.set("worker-1", "secret-value")
@@ -229,6 +236,7 @@ class SecretStoreTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
 
+    @needs_secret_store
     def test_missing_store_reads_as_empty_without_creating_files(self):
         store = serverless_config.SecretStore(self.path)
 
@@ -263,6 +271,7 @@ class SecretStoreTests(unittest.TestCase):
                     serverless_config.SecretStore(self.path).get("worker")
                 self.assertNotIn("opaque-stored-value", str(raised.exception))
 
+    @needs_secret_store
     def test_rejects_symlink_file_and_preserves_link_target(self):
         target = self.root / "target.json"
         target.write_text('{"worker-1": "target-secret"}', encoding="utf-8")
@@ -276,6 +285,7 @@ class SecretStoreTests(unittest.TestCase):
             store.set("worker-1", "replacement-secret")
         self.assertEqual(target.read_text(encoding="utf-8"), '{"worker-1": "target-secret"}')
 
+    @needs_secret_store
     def test_rejects_symlinked_parent_directory(self):
         real_dir = self.root / "real"
         real_dir.mkdir()
@@ -294,6 +304,7 @@ class SecretStoreTests(unittest.TestCase):
             store.set("worker-1", "secret-value")
         self.assertFalse((self.root / "secrets.json").exists())
 
+    @needs_secret_store
     def test_threaded_updates_from_independent_instances_are_not_lost(self):
         workers = 12
         barrier = threading.Barrier(workers)
@@ -322,7 +333,8 @@ class PublicConfigTests(unittest.TestCase):
     def test_redacts_credentials_preserves_other_fields_and_marks_only_serverless(self):
         with tempfile.TemporaryDirectory() as tempdir:
             store = serverless_config.SecretStore(Path(tempdir) / "private" / "keys.json")
-            store.set("serverless-1", "stored-api-key")
+            if HAS_SECRET_STORE:  # redaction is checked on every OS
+                store.set("serverless-1", "stored-api-key")
             config = {
                 "workers": [
                     {
@@ -347,7 +359,7 @@ class PublicConfigTests(unittest.TestCase):
             result = serverless_config.public_config(config, store)
 
         first, second, local = result["workers"]
-        self.assertEqual(first["api_key_configured"], True)
+        self.assertEqual(first["api_key_configured"], HAS_SECRET_STORE)
         self.assertEqual(second["api_key_configured"], False)
         self.assertNotIn("api_key_configured", local)
         self.assertNotIn("api_key", first)

@@ -167,7 +167,7 @@ def test_real_comfyui_video_keeps_its_audio():
     if not core:
         pytest.skip("Set COMFYUI_SOURCE_ROOT for CPU-only real-framework validation")
     helper = Path(__file__).parent / "helpers" / "delegate_master_optional_check.py"
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1")
     env.pop("PYTHONPATH", None)
     result = subprocess.run([sys.executable, str(helper), core], env=env,
                             text=True, capture_output=True, timeout=120)

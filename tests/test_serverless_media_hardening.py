@@ -113,6 +113,7 @@ def test_exact_tensors_are_budgeted_by_their_wire_bytes():
 
 
 # D6: the operator's temp_dir may sit under a symlink (e.g. /workspace -> /runpod-volume).
+@pytest.mark.skipif(os.name != "posix", reason="_OwnedExports walks directories with openat/O_NOFOLLOW (POSIX only)")
 def test_owned_exports_follow_a_symlinked_trusted_root_but_not_links_below_it(tmp_path):
     real = tmp_path / "runpod-volume"
     (real / "temp").mkdir(parents=True)

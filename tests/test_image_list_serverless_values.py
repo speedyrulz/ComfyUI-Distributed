@@ -17,8 +17,10 @@ from test_image_list_serverless import adapter, codec, contract, handler, item, 
 
 
 @pytest.mark.skipif(not os.environ.get('COMFYUI_SOURCE_ROOT'), reason='set COMFYUI_SOURCE_ROOT for real CPU executor')
+@pytest.mark.skipif(not hasattr(os, 'O_DIRECTORY'),
+                    reason='runs the Linux endpoint bridge, which stages files through directory descriptors')
 def test_real_cpu_standalone_bridge_calculated_overrides(tmp_path):
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', HIP_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='',
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='-1', HIP_VISIBLE_DEVICES='-1', ROCR_VISIBLE_DEVICES='',
                PYTHONDONTWRITEBYTECODE='1')
     env.pop('PYTHONPATH', None)
     helper = Path(__file__).parent / 'helpers' / 'image_list_serverless_values_check.py'

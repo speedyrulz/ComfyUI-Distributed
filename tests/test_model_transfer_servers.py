@@ -246,7 +246,8 @@ def _wait_held(cluster):
 
 def test_the_next_run_uses_a_worker_that_got_its_models(servers):
     master, w1 = servers.master, servers.workers[0]
-    names = ["first.safetensors", "sub/second.safetensors"]
+    # Spelled as this system's ComfyUI lists it: a prompt with the other separator is refused.
+    names = ["first.safetensors", os.path.join("sub", "second.safetensors")]
     hashes = [_make_model(master, name, size) for name, size in zip(names, (20 * MB, 3 * MB))]
 
     plan = _plan(servers, 10, *names)
@@ -262,7 +263,7 @@ def test_the_next_run_uses_a_worker_that_got_its_models(servers):
     transfer = _wait_end(servers)
 
     assert (transfer["state"], transfer["index"], transfer["count"]) == ("done", 2, 2), servers.logs()
-    assert _files(w1) == [f"checkpoints/{name}" for name in names]
+    assert _files(w1) == [f"checkpoints/{Path(name).as_posix()}" for name in names]
     assert [_hash(_checkpoint(w1, name)) for name in names] == hashes
     assert "notice" not in _status(servers)
     # Neither ComfyUI was restarted.

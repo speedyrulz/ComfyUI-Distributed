@@ -5,6 +5,10 @@ import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+# Preload before the shared integration loader snapshots sys.modules: torch cannot
+# be imported a second time after a test context has removed it.
+import torch  # noqa: F401
+
 from test_serverless_integration import PKG, load_modules
 
 

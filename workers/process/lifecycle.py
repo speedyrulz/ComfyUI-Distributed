@@ -38,7 +38,8 @@ def cuda_visible_devices(value):
     """Return the CUDA_VISIBLE_DEVICES value for a worker's ``cuda_device`` setting.
 
     Accepts a non-negative integer or a comma list of indexes or GPU/MIG UUIDs
-    (an empty string hides every GPU). Raises ValueError for anything else,
+    (an empty string hides every GPU: as "-1", because an empty
+    value hides none on Windows). Raises ValueError for anything else,
     so a typo is reported instead of silently starting on no GPU or a wrong one.
     """
     if value is None:
@@ -52,7 +53,7 @@ def cuda_visible_devices(value):
     if isinstance(value, str):
         text = value.strip()
         if text == "":
-            return ""
+            return "-1"
         tokens = [token.strip() for token in text.split(",")]
         if all(_CUDA_DEVICE_TOKEN.match(token) for token in tokens):
             return ",".join(tokens)

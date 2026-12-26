@@ -120,11 +120,13 @@ async def check():
                 alpha=torch.full((2,2,3,1),0.123456789,dtype=torch.float64,device='cpu'),
                 audio=examples['audio'], metadata={'title':'雪', 'nested':[True,None,-4,0.125]}),
                 bit_depth=10,color_space='HDR PQ')
-            videos = [component_video,
-                      VideoFromFile(str(sources[0]),start_time=-0.0,duration=0,crop=(0,0,2,2)),
-                      VideoFromList([VideoFromFile(str(sources[1]),start_time=-1.25,duration=-2.5,crop=(-3,5,7,-9)),
-                                     VideoFromFile(str(sources[2]),start_time=0,duration=0)],
-                                    complete_audio=examples['audio'])]
+            videos = [component_video]
+            # A path-backed VIDEO is read through POSIX directory descriptors.
+            if hasattr(os, 'O_DIRECTORY'):
+                videos += [VideoFromFile(str(sources[0]),start_time=-0.0,duration=0,crop=(0,0,2,2)),
+                           VideoFromList([VideoFromFile(str(sources[1]),start_time=-1.25,duration=-2.5,crop=(-3,5,7,-9)),
+                                          VideoFromFile(str(sources[2]),start_time=0,duration=0)],
+                                         complete_audio=examples['audio'])]
             for socket,value in [*examples.items(), *[('video',v) for v in videos]]:
                 kind = SOCKET_KINDS[socket]
                 expected_wire = encode_video(value) if kind == 'VIDEO' else None
@@ -190,9 +192,11 @@ asyncio.run(check())
     env.pop("COMFYUI_SOURCE_ROOT", None)
     scratch = Path(os.environ.get("TMPDIR", str(Path.home() / ".hermes/cache/scratch")))
     scratch.mkdir(parents=True, exist_ok=True)
-    env.update(CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1",
+    env.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", PYTHONDONTWRITEBYTECODE="1",
                TMPDIR=str(scratch))
     result = subprocess.run([sys.executable, "-c", probe, str(Path(core).resolve()), str(ROOT)],
                             capture_output=True, text=True, timeout=90, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MEDIA_BRIDGE_CPU_OK" in result.stdout
+    if not hasattr(os, "O_DIRECTORY"):
+        pytest.skip("Everything else passed; path-backed VIDEO export needs POSIX directory descriptors")

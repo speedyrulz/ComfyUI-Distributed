@@ -406,7 +406,7 @@ class WorkerPidIdentityTests(unittest.TestCase):
 
 class CudaDeviceValidationTests(unittest.TestCase):
     def test_accepted_values(self):
-        cases = {None: "0", 0: "0", 3: "3", "1": "1", " 0, 1 ": "0,1", "": "",
+        cases = {None: "0", 0: "0", 3: "3", "1": "1", " 0, 1 ": "0,1", "": "-1",
                  "GPU-8f2a1c3e-0000-1111": "GPU-8f2a1c3e-0000-1111"}
         for value, expected in cases.items():
             with self.subTest(value=value):

@@ -18,6 +18,8 @@ from unittest import mock
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from helpers.platform_support import symlink_or_skip
+
 ROOT = Path(__file__).resolve().parents[1]
 PKG = "dist_model_sender_testpkg"
 SECRET = "correct-Horse_battery-staple-0123456789"
@@ -316,7 +318,8 @@ class PlanTests(SenderCase):
         self.file("nul.gguf", b"GGUF" + bytes(9))
         self.file(".hidden.safetensors")
         (self.here / "dir.safetensors").mkdir()
-        (self.here / "loop.safetensors").symlink_to(self.here / "nowhere")
+        with self.subTest("a link that leads nowhere"):
+            symlink_or_skip(self.here / "nowhere", self.here / "loop.safetensors")
         bad = ["../secret.safetensors", str(outside.resolve()), "pickle.safetensors", "page.gguf", "empty.gguf",
                "nul.gguf", ".hidden.safetensors", "dir.safetensors", "loop.safetensors", "unlisted.safetensors",
                "a:b.gguf", "a/../../secret.safetensors", "a\u202egguf.sft"]
@@ -331,7 +334,7 @@ class PlanTests(SenderCase):
     async def test_a_linked_file_is_sent_because_only_the_owner_can_place_it(self):
         target = self.file("../blobs/123", model_bytes(50))
         (self.here).mkdir(exist_ok=True)
-        (self.here / "hub.safetensors").symlink_to(target)
+        symlink_or_skip(target, self.here / "hub.safetensors")
         self.assertEqual(len((await self.plan("hub.safetensors"))["files"]), 1)
 
     async def test_without_a_usable_key_the_worker_is_not_even_asked(self):
@@ -657,14 +660,25 @@ class SendTests(SenderCase):
         self.assertEqual(sender.snapshot(), {})  # the next plan takes the failure away
 
     async def test_it_gives_up_after_ten_minutes_without_progress(self):
+        # The sender's clock moves only when the worker is asked, so a slow computer changes nothing.
+        now = time.monotonic()
+        clock = types.SimpleNamespace(monotonic=lambda: now)
+
+        def start(answer):
+            def hook(*_):
+                nonlocal now
+                now += 110  # never exactly 600 s in all, where rounding would decide
+                return answer() if callable(answer) else answer
+            return hook
+
         for answer, text in (({"state": "refused", "code": "busy"}, "another computer is sending this file"),
                              (status(502), "connection was lost")):
-            with self.subTest(text=text), mock.patch.object(sender, "GIVE_UP_SECONDS", 0.2):
+            with self.subTest(text=text), mock.patch.object(sender, "time", clock):
                 self.worker.requests.clear()
-                self.worker.hooks["start"] = lambda *_, answer=answer: answer() if callable(answer) else answer
+                self.worker.hooks["start"] = start(answer)
                 await self.send()
                 self.assertIn(text, (await self.ended())["message"])
-                self.assertGreater(self.worker.operations().count("start"), 2)
+                self.assertEqual(self.worker.operations().count("start"), 6)  # the first one past 600 s
 
     async def test_a_final_check_that_hangs_is_given_up(self):
         self.worker.hooks["finish"] = lambda session, meta, body: self.worker.report("checking", session, checked=7)
@@ -919,7 +933,7 @@ class RealWorkerTests(SenderCase):
         os.environ.pop("COMFYUI_IS_WORKER", None)
 
     def there_now(self):
-        return {str(path.relative_to(self.there)): path.read_bytes()
+        return {path.relative_to(self.there).as_posix(): path.read_bytes()
                 for path in self.there.rglob("*") if path.is_file()}
 
     async def test_files_land_in_place_and_a_second_plan_says_so(self):

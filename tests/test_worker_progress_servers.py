@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from helpers.comfy_servers import comfy_cluster, image_list_prompt, sampled_upscale_prompt, two_samplers_prompt
+from helpers.comfy_servers import (
+    comfy_cluster, image_list_prompt, local_prompt, sampled_upscale_prompt, two_samplers_prompt)
 from test_list_and_balance_retry_servers import _balance_to_w1
 from test_retry_servers import TIMEOUT, _setting, _wait_until, servers  # noqa: F401  a fixture
 
@@ -207,8 +208,12 @@ def test_images_of_a_list(servers):
     assert master.read_seeds(_finish(servers, run)) == list(range(8)), servers.logs()
 
 
-def test_results_count_for_the_worker_that_took_over(servers):
+def test_results_count_for_the_worker_that_took_over(servers, monkeypatch):
     master, (w1, w2, w3) = servers.master, servers.workers
+    # The master must stay busy until its gate is opened, also while w1 starts again, which alone
+    # can take longer than the 60 s the busy runs normally give up after.
+    monkeypatch.setitem(_balance_to_w1.__globals__, "local_prompt",
+                        lambda seed, _seconds, gate: local_prompt(seed, 300.0, gate))
     # The master is busy, so the run stays open after w2 has rendered what w1 was lost with.
     run = _balance_to_w1(servers, 30, "takeover", orchestrator_only=False)
     _hold(servers, "takeover", [w1])

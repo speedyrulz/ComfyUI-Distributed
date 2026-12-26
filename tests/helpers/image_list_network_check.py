@@ -8,6 +8,7 @@ import asyncio
 
 import comfy_compat
 from collections import Counter
+import contextlib
 import copy
 import importlib
 import json
@@ -343,6 +344,21 @@ def check_carried_values():
         assert actual['value_10'] == 200 + index
 
 
+@contextlib.asynccontextmanager
+async def worker_folder(scratch, processes, logs):
+    """A temporary folder for the workers. They end before it is deleted: Windows keeps files that are in use."""
+    with tempfile.TemporaryDirectory(prefix='image-list-network-', dir=scratch) as tmp:
+        try:
+            yield tmp
+        finally:
+            for proc in processes:
+                if proc.returncode is None:
+                    proc.terminate()
+            await asyncio.gather(*(proc.wait() for proc in processes))
+            for log in logs:
+                log.close()
+
+
 async def coordinator():
     global ALLOW_MASTER
     ps, assets, module, app = await setup()
@@ -377,7 +393,7 @@ async def coordinator():
     scratch = Path(os.environ.get('TMPDIR', Path.home() / '.hermes/cache/scratch'))
     scratch.mkdir(parents=True, exist_ok=True)
     try:
-        with tempfile.TemporaryDirectory(prefix='image-list-network-', dir=scratch) as tmp:
+        async with worker_folder(scratch, processes, stderr_files) as tmp:
             workers = []
             for name, delay in [('fast', 0.02), ('slow', 0.5)]:
                 err = open(Path(tmp) / f'{name}.log', 'w+')
@@ -702,12 +718,6 @@ async def coordinator():
                 'assignments': dict(zip(['fast', 'slow'], counts)), 'ordered_exact_outputs': True,
                 'master_branch_calls': len(BRANCH_CALLS), 'source_calls': len(SOURCE_CALLS)}))
     finally:
-        for proc in processes:
-            if proc.returncode is None:
-                proc.terminate()
-        await asyncio.gather(*(proc.wait() for proc in processes))
-        for err in stderr_files:
-            err.close()
         await runner.cleanup()
         network = importlib.import_module(module.__name__ + '.utils.network')
         session = await network.get_client_session()

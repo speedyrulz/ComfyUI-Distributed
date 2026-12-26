@@ -279,10 +279,18 @@ class ImageListGraphBoundaryTests(unittest.TestCase):
 class DynamicImageSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_workers_get_more_items_and_order_is_stable(self):
         assignments = {"fast": [], "slow": []}
+        all_assigned = asyncio.Event()
+        async def work(worker, index):
+            # The slow worker holds its item until every item is handed out, so the
+            # split does not depend on timer resolution (15.6 ms on Windows).
+            if worker == "slow":
+                await all_assigned.wait()
+            return index, f"result-{index}"
         async def dispatch(worker, index):
             assignments[worker].append(index)
-            delay = 0.002 if worker == "fast" else 0.025
-            task = asyncio.create_task(asyncio.sleep(delay, result=(index, f"result-{index}")))
+            if sum(map(len, assignments.values())) == 12:
+                all_assigned.set()
+            task = asyncio.create_task(work(worker, index))
             return {"index": index, "task": task}
         async def wait_next(inflight):
             done, _ = await asyncio.wait([h["task"] for h in inflight.values()], return_when=asyncio.FIRST_COMPLETED)
@@ -292,7 +300,9 @@ class DynamicImageSchedulingTests(unittest.IsolatedAsyncioTestCase):
             return worker, index, result
         async def cleanup(_worker, handle):
             handle["task"].cancel()
-        ordered = await dynamic_schedule(12, ["fast", "slow"], dispatch, wait_next, cleanup)
+        # A scheduler that waits for the slow worker before going on would hang here.
+        ordered = await asyncio.wait_for(
+            dynamic_schedule(12, ["fast", "slow"], dispatch, wait_next, cleanup), 10)
         self.assertEqual(ordered, [f"result-{i}" for i in range(12)])
         self.assertGreater(len(assignments["fast"]), len(assignments["slow"]))
         self.assertEqual(sorted(assignments["fast"] + assignments["slow"]), list(range(12)))
