@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from helpers.comfy_servers import comfy_cluster, seed_prompt, upscale_prompt
+from helpers.comfy_servers import comfy_cluster, sampled_upscale_prompt, seed_prompt, upscale_prompt
 
 TIMEOUT = 3  # worker_timeout_seconds: a dead worker is given up after about twice this
 
@@ -233,3 +233,63 @@ def test_nothing_is_sent_again_with_the_setting_off(servers):
     assert master.read_seeds(entry) == [80, 82], servers.logs()
     assert _shares(w2, 1) == [("w2", "success")]
     assert _notice(servers) == ("no_result", "sent no result in time, so the run stopped waiting for it")
+
+
+def _two_upscales(gate):
+    """Two upscales that do not feed each other: the master starts with "far", a worker with "near".
+
+    ComfyUI prefers what is close to an output. On the master, everything on the way to "far" is saved
+    and "near" is followed by resizes. A worker's prompt ends at the upscales, and "near" needs less.
+    """
+    prompt = sampled_upscale_prompt(192, 1, gate, 0)
+    prompt["2"]["inputs"]["color"] = 1  # not in the cache
+    prompt["near"], image = prompt.pop("3"), ["near", 0]
+    prompt["far"] = {**prompt["near"], "inputs": {**prompt["near"]["inputs"], "upscaled_image": ["scale2", 0]}}
+
+    def scale(name, source):
+        prompt[name] = {"class_type": "ImageScaleBy", "inputs": {
+            "image": source, "upscale_method": "bilinear", "scale_by": 1.0}}
+        return [name, 0]
+
+    def save(source):
+        prompt[f"save-{source[0]}"] = {"class_type": "SaveImage", "inputs": {
+            "images": source, "filename_prefix": "dist_test"}}
+
+    save(scale("scale1", ["2", 0]))
+    save(scale("scale2", ["scale1", 0]))
+    save(["far", 0])
+    for step in range(3):
+        image = scale(f"after{step}", image)
+    prompt["4"]["inputs"]["images"] = image
+    return prompt
+
+
+def test_lost_tile_is_rendered_while_the_workers_wait_for_another_upscale(servers):
+    """The workers wait for the master in one upscale, and must not be waited for in the other."""
+    master, workers = servers.master, servers.workers
+    _setting(servers, "speculative_tile_reruns", False)  # a copy of the tile would hide the wait
+    try:
+        run = master.queue(_two_upscales("order"), servers.worker_ids)
+        _wait_until(servers, lambda: master.at_gate("order"), "the master holds its first tile")
+
+        def job(worker, name):
+            (item,) = worker.json("/queue")["queue_running"]
+            return item[2][name]["inputs"]["multi_job_id"]
+
+        _wait_until(servers, lambda: all(worker.queued_ids("running") for worker in workers), "the workers have it")
+        far = job(workers[0], "far")
+        assert master.json(f"/distributed/job_status?multi_job_id={far}")["ready"], servers.logs()
+        # An older worker that takes a tile and is never heard of again.
+        lost = master.json("/distributed/request_image", {"worker_id": "lost", "multi_job_id": far})
+        assert lost["tile_idx"] is not None
+        for server in servers.servers:
+            for gate in ("order", "order-end"):
+                server.open_gate(gate)
+        entry = master.wait_history(run)
+    finally:
+        _setting(servers, "speculative_tile_reruns", True)
+
+    log = master.log_path.read_text(encoding="utf-8", errors="replace")
+    in_far = log[log.index(f"Assigned tile {lost['tile_idx']} to worker lost"):log.index(f"Job {far} complete")]
+    assert "to worker w" not in in_far, "the workers should have waited in the other upscale"
+    assert [master.read_images(entry, node)[0].size for node in ("4", "save-far")] == [(192, 192)] * 2

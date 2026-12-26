@@ -11,8 +11,9 @@ from ..upscale.job_store import MAX_PAYLOAD_SIZE, ensure_tile_jobs_initialized
 from ..upscale import speculative
 from ..upscale.payload_parsers import _parse_tiles_from_form
 from ..utils.config import load_config
-from ..utils.logging import debug_log
+from ..utils.logging import debug_log, log
 from ..utils.network import handle_api_error
+from .orchestration import run_notices
 
 
 def _decode_full_image_sync(file_field):
@@ -232,6 +233,18 @@ async def submit_image_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 
+def _wrong_size(expected, shape):
+    """Why a worker with an image of this [batch, height, width] must not render, or None.
+
+    Older workers send no size; an unusable one counts as none.
+    """
+    if (not expected or not isinstance(shape, list) or len(shape) != 3
+            or not all(type(value) is int and value > 0 for value in shape) or tuple(shape) == expected):
+        return None
+    describe = "{2}x{1}, batch of {0}".format
+    return f"its image to upscale is {describe(*shape)}, but the master's is {describe(*expected)}"
+
+
 @server.PromptServer.instance.routes.post("/distributed/request_image")
 async def request_image_endpoint(request):
     """Endpoint for workers to request tasks (images in dynamic mode, tiles in static mode)."""
@@ -257,6 +270,13 @@ async def request_image_endpoint(request):
                     pending_queue = job_data.pending_images
                 elif isinstance(job_data, TileJobState):
                     pending_queue = job_data.pending_tasks
+                    refused = _wrong_size(job_data.image_shape, data.get('image_shape'))
+                    if refused:
+                        log(f"USDU Dist: Worker {worker_id} gets no tiles: {refused}")
+                        job_data.worker_status.pop(worker_id, None)  # nothing to wait for
+                        if worker_id in job_data.assigned_to_workers:  # a worker of this run
+                            run_notices.note_job(multi_job_id, worker_id, "image_size", refused)
+                        return web.json_response({"tile_idx": None, "refused": refused})
                 else:
                     return await handle_api_error(request, "Invalid job configuration", 400)
 
