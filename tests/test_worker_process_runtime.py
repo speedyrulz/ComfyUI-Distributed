@@ -37,7 +37,7 @@ def _load_process_module(module_filename: str):
     sys.modules[f"{package_name}.workers.process"] = process_pkg
 
     utils_pkg = types.ModuleType(f"{package_name}.utils")
-    utils_pkg.__path__ = []
+    utils_pkg.__path__ = [str(module_path.parents[2] / "utils")]  # for modules without a stand-in below
     sys.modules[f"{package_name}.utils"] = utils_pkg
 
     logging_module = types.ModuleType(f"{package_name}.utils.logging")
@@ -535,6 +535,12 @@ class WorkerDeviceEnvironmentTests(unittest.TestCase):
         env = self.worker_env({})
         self.assertNotIn("HIP_VISIBLE_DEVICES", env)
         self.assertNotIn("ASCEND_RT_VISIBLE_DEVICES", env)
+
+    def test_worker_does_not_get_the_model_transfer_variables(self):
+        secrets = {"COMFYUI_DISTRIBUTED_MODEL_KEY": "k" * 40, "COMFYUI_DISTRIBUTED_ACCEPT_MODELS": "1"}
+        env = self.worker_env({**secrets, "COMFYUI_OTHER": "stays"})
+        self.assertFalse(set(secrets) & set(env))
+        self.assertEqual(env["COMFYUI_OTHER"], "stays")
 
 
 if __name__ == "__main__":

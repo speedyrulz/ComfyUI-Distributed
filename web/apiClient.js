@@ -99,6 +99,12 @@ export function createApiClient(baseUrl) {
         }
     };
 
+    // Not retried: each of these starts or stops something on the master.
+    const postModelAction = (action, body, timeoutMs, signal = null) => requestOnce(`/distributed/models/${action}`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+    }, timeoutMs, signal);
+
     const postWorkerAction = (endpoint, workerId) => requestOnce(endpoint, {
         method: 'POST',
         body: JSON.stringify({ worker_id: workerId }),
@@ -244,6 +250,19 @@ export function createApiClient(baseUrl) {
 
         async clearWorkerMemory(workerId) {
             return postWorkerAction(ENDPOINTS.CLEAR_MEMORY, workerId);
+        },
+
+        // Sending missing models. A plan waits for the master to ask the worker.
+        async planModelSend(workerId, noticeId, { signal = null } = {}) {
+            return postModelAction('plan', { worker_id: workerId, notice_id: noticeId }, 150000, signal);
+        },
+
+        async sendModels(workerId, planId) {
+            return postModelAction('send', { worker_id: workerId, plan_id: planId }, 30000);
+        },
+
+        async cancelModelSend(workerId) {
+            return postModelAction('cancel', { worker_id: workerId }, 45000); // the master asks the worker first
         },
 
         // For the master's own status dot.

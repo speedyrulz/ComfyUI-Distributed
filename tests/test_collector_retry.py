@@ -726,7 +726,7 @@ def test_a_worker_with_a_share_that_is_also_a_helper_is_tried_once(host):
 def test_a_collector_goes_on_from_what_the_watch_of_a_held_run_did(host, delivered):
     """A participating master queues the Collector of a load-balanced run only when nobody is awaited any more."""
     async def scenario():
-        cluster = Cluster(host, ("w1",), helpers=("w2", "w3"))
+        cluster = Cluster(host, ("w1",), helpers=("w2", "w3"), timeout=10)
         cluster.workers["w1"].restart()
         held = host.runs.JobWatch("job", {"w1"}, lambda *notice: host.notices.note_job("job", *notice))
         await until(lambda: held.step({"w1"}, TIMEOUT, 0.05, True) or cluster.sent)
@@ -741,7 +741,7 @@ def test_a_collector_goes_on_from_what_the_watch_of_a_held_run_did(host, deliver
             before = cluster.notice()
             started = time.monotonic()
             assert values(await cluster.collect()) == [0]
-            assert time.monotonic() - started < TIMEOUT  # it does not wait for them again
+            assert time.monotonic() - started < 5  # it does not wait for them again
             assert cluster.notice() == before == (
                 "no_result", "restarted, and the second try on GPU w2 failed too")
         assert len(cluster.sent) == 1

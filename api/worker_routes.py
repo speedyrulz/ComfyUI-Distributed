@@ -29,7 +29,7 @@ from ..workers.ports import allocate_worker_ports
 from .schemas import require_fields, validate_worker_id
 from .request_guard import same_origin_only
 from .orchestration.worker_status import WorkerStatusCache, is_unconfigured
-from .orchestration import run_notices, run_progress
+from .orchestration import model_sender, run_notices, run_progress
 from ..workers.detection import (
     get_machine_id,
     is_docker_environment,
@@ -729,6 +729,9 @@ async def get_worker_status_endpoint(request):
         for worker_id, notice in run_notices.snapshot().items():
             if worker_id in workers:
                 workers[worker_id]["notice"] = notice
+        for worker_id, transfer in model_sender.snapshot().items():
+            if worker_id in workers:
+                workers[worker_id]["transfer"] = transfer
         work = run_progress.snapshot()
         for worker_id, entry in workers.items():
             if worker_id in work and entry["state"] == "online":

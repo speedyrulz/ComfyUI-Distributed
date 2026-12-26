@@ -411,7 +411,7 @@ class ProgressRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(response.text), {**_answer(3), "node": {"name": "KSampler"}})
         self.assertEqual(looked, [prompt_server])
 
-    async def test_status_route_adds_the_counted_work(self):
+    async def test_status_route_adds_the_counted_work_and_model_transfers(self):
         workers = [_worker(), _worker("old", host="10.0.0.2"), _worker("gone", host="10.0.0.3"),
                    _worker("idle", host="10.0.0.4")]
 
@@ -425,9 +425,11 @@ class ProgressRouteTests(unittest.IsolatedAsyncioTestCase):
         counted = {"w1": tiles, "old": {"kind": "delivered"}, "gone": tiles, "master": tiles, "unlisted": tiles}
         cache = status.WorkerStatusCache(probe, network.build_worker_url, probe_progress=probe_progress)
         manager = types.SimpleNamespace(processes={})
+        transfers = {"gone": {"state": "retrying"}, "unlisted": {"state": "sending"}}
         with patch.object(routes, "load_config", lambda: {"workers": workers}), \
                 patch.object(routes, "get_worker_manager", return_value=manager), \
                 patch.object(routes, "_worker_status_cache", cache), \
+                patch.object(routes.model_sender, "snapshot", lambda: transfers), \
                 patch.object(routes.run_progress, "snapshot", lambda: counted):
             body = json.loads((await routes.get_worker_status_endpoint(_Request())).text)
 
@@ -436,6 +438,8 @@ class ProgressRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({key: entry.get("work") for key, entry in entries.items()},
                          {"w1": tiles, "old": {"kind": "delivered"}, "gone": None, "idle": None})
         self.assertEqual(entries["gone"]["state"], "offline")
+        self.assertEqual({key: entry["transfer"] for key, entry in entries.items() if "transfer" in entry},
+                         {"gone": {"state": "retrying"}})  # also of a worker that does not answer
         self.assertEqual({key: entry.get("node") for key, entry in entries.items() if "node" in entry},
                          {"w1": {"name": "KSampler"}})
 

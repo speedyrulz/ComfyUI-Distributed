@@ -73,6 +73,20 @@ class StoreTests(unittest.TestCase):
         notices.withdraw(first, "w1")
         self.assertEqual(notices.snapshot()["w1"]["message"], "second")
 
+    def test_a_settled_notice_is_dropped_but_not_a_newer_one(self):
+        run = _run("w1", "w2")
+        notices.note(run, "w1", "missing_models", "x", models=[], models_total=0)
+        notices.note(run, "w2", "offline", "offline")
+        first = notices.snapshot()["w1"]["id"]
+        notices.note(_run("w1"), "w1", "missing_models", "x", models=[], models_total=0)
+        notices.drop("w1", first)
+        second = notices.snapshot()["w1"]["id"]
+        self.assertNotEqual(second, first)
+        notices.drop("w1", second)
+        notices.drop("w1", second)
+        notices.drop(None, "x")
+        self.assertEqual(list(notices.snapshot()), ["w2"])
+
     def test_a_job_leads_back_to_its_run(self):
         first = _run("w1")
         notices.bind_jobs(first, ["job-a"])

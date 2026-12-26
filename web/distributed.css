@@ -669,3 +669,163 @@
         margin-left: 0;
     }
 }
+
+/* ---- Sending models: the card box, its button and the dialog ---- */
+
+.dist-send,
+.dist-transfer__cancel,
+.dist-dialog button {
+    background-color: var(--btn-working);
+    color: #fff;
+    border: none;
+    border-radius: 4px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.dist-send {
+    display: block;
+    margin-top: 6px;
+}
+
+.dist-transfer {
+    display: none;
+    min-width: 0;
+    margin: 0 12px 10px 42px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--dist-card-title);
+    overflow-wrap: anywhere;
+}
+
+.dist-transfer--shown {
+    display: block;
+}
+
+.dist-transfer--failed {
+    padding-left: 8px;
+    border-left: 3px solid var(--dist-focus-ring);
+}
+
+.dist-transfer__row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 2px 8px;
+}
+
+.dist-transfer__row > span {
+    min-width: 0;
+}
+
+.dist-transfer__detail {
+    font-variant-numeric: tabular-nums;
+}
+
+.dist-transfer .dist-worker-progress__bar {
+    margin: 4px 0;
+}
+
+.dist-transfer__cancel {
+    margin-left: auto;
+}
+
+.dist-dialog {
+    box-sizing: border-box;
+    width: min(440px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px);
+    margin: auto;
+    padding: 16px;
+    border: 1px solid var(--dist-log-modal-border);
+    border-radius: 8px;
+    background: var(--dist-log-modal-bg);
+    color: var(--dist-log-modal-title);
+    font-size: 13px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.dist-dialog--wide {
+    width: min(660px, calc(100vw - 24px));
+}
+
+/* The buttons stay in view; a long list scrolls above them. */
+.dist-dialog[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+.dist-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.6);
+}
+
+.dist-dialog__body {
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.dist-dialog h3 {
+    margin: 0 0 8px;
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.dist-dialog h4 {
+    margin: 12px 0 4px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.dist-dialog p {
+    margin: 8px 0;
+}
+
+.dist-dialog ul {
+    margin: 0;
+    padding-left: 18px;
+    list-style: disc;
+}
+
+.dist-dialog li {
+    margin-bottom: 4px;
+}
+
+.dist-dialog li small {
+    display: block;
+}
+
+.dist-dialog__label {
+    color: var(--dist-card-subtext);
+    font-size: 12px;
+}
+
+.dist-dialog p.dist-dialog__label {
+    margin: 6px 0 0;
+}
+
+.dist-dialog__note {
+    border-left: 3px solid var(--master-badge-delegate-text);
+    padding-left: 8px;
+}
+
+.dist-dialog pre {
+    margin: 4px 0;
+    padding: 8px;
+    border-radius: 4px;
+    background: var(--dist-log-modal-body-bg);
+    color: var(--dist-log-modal-body-text);
+    font-size: 11px;
+    white-space: pre-wrap;
+    user-select: all;
+}
+
+.dist-dialog__buttons {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+}

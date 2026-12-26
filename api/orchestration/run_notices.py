@@ -177,6 +177,17 @@ def withdraw(run, worker_id):
         LOGGER.debug("Run notice not withdrawn", exc_info=True)
 
 
+def drop(worker_id, notice_id):
+    """The notice is settled: what it was about has been put right."""
+    try:
+        with _lock:
+            known = _latest.get(_key(worker_id))
+            if known and known[2]["id"] == notice_id:
+                del _latest[_key(worker_id)]
+    except Exception:
+        LOGGER.debug("Run notice not dropped", exc_info=True)
+
+
 def _copy(notice):
     result = dict(notice)
     if "models" in result:

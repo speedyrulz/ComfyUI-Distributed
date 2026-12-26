@@ -36,6 +36,8 @@ The panel only talks to the master's ComfyUI, and the master talks to the worker
 
 When a run leaves out or loses a worker, its card says why, with the time (**Skipped at …** or **Failed at …**), and a message names the workers a run was queued without. For missing models, open **Missing files** to see each file, its folder and whether the master has it. The line goes away at the next run, or when the master restarts.
 
+For a remote or cloud worker, **Send models…** below that list can [send the missing files](#send-missing-models).
+
 ### When `--enable-cors-header` is still needed
 
 Workers do not need it. The master needs it in one case: its host is a `*.trycloudflare.com` or `*.cloudflare.dev` address and you open its UI on a different address, such as `http://127.0.0.1:8188`. Before a run the page then checks that the tunnel is up, and without the flag the run stops with "cloudflare tunnel may be down" (with `--offline` or `--disable-api-nodes` the page cannot check and the run goes on). Either open the UI through the tunnel address, or add `--enable-cors-header http://<address you open the UI with>` to the master. The bare flag works too, but lets any website use that ComfyUI's own routes.
@@ -91,6 +93,69 @@ A master that still runs an older ComfyUI-Distributed calls workers from the bro
    - **Port**: The port number used when launching ComfyUI on the remote master/worker (e.g., 8188).
 6. **Save** the remote worker configuration.
   
+## Send missing models
+
+When a run leaves out a remote or cloud worker because of missing models, the master can send it the files. This is off until you set it up. Both computers need this version of ComfyUI-Distributed.
+
+### Set it up once
+
+**1. Make a key.** Run this on either computer. If `python` is not found, use the Python that runs your ComfyUI, for example `python_embeded\python.exe` in the Windows portable version.
+
+```
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Do not make up your own phrase: it can be guessed. If the key starts with `-`, run it again, so that no command takes it for an option. If you click **Send models…** on a master without a key, the window also shows a new key, already inside the commands below.
+
+**2. Set the key on both computers.** Use the same key.
+
+| | Windows (Command Prompt) | Linux (the terminal that starts ComfyUI) |
+| --- | --- | --- |
+| Both computers | `setx COMFYUI_DISTRIBUTED_MODEL_KEY "your key"` | `export COMFYUI_DISTRIBUTED_MODEL_KEY="your key"` |
+| Only the worker | `setx COMFYUI_DISTRIBUTED_ACCEPT_MODELS 1` | `export COMFYUI_DISTRIBUTED_ACCEPT_MODELS=1` |
+
+- **Windows:** `setx` does not change windows that are already open. Close ComfyUI, then start it from a new window.
+- **Linux:** `export` lasts until you close that terminal. To keep it, put the lines in the script that starts ComfyUI.
+- **Runpod and other clouds:** set both variables as environment variables of the pod, the key as a secret if your cloud has those.
+
+**3. Restart both ComfyUIs.** The worker's log then says `Receiving models is on`, or that it is off and why.
+
+### Send the files
+
+1. Run your workflow. The card of the worker that was left out shows **Missing files** and **Send models…**.
+2. Click **Send models…**. Nothing is sent yet. Check the address, the name the other computer gives itself, the files and their folders.
+3. Click the **Send** button in that window. The card shows the progress. You can keep working and start runs, which go on without this worker until its files are complete.
+4. Run the workflow again. The worker takes part, without a restart.
+
+If the connection breaks or the worker restarts, sending goes on where it stopped. If the master restarts, run the workflow again and click **Send models…** again: it also goes on where it stopped. **Cancel** deletes the unfinished file. Switching the worker off does not stop sending, it only hides the progress: use **Cancel** first.
+
+### What is sent
+
+- Only `.safetensors`, `.sft` and `.gguf` files. Other types, such as `.ckpt`, `.pt` and `.pth`, can contain code, so you copy those yourself.
+- Only files the last run found missing, and only if the master has them.
+- A file that is already on the worker is never replaced.
+- Local workers use the master's folders, and Runpod Serverless workers cannot receive files.
+
+### Is it safe?
+
+- **One key is one circle of trust.** Everyone who has the key can put model files on every worker that accepts them. Use it only for your own computers, and never post it. To shut someone out, set a new key everywhere.
+- **`http://` does not hide the files.** On your home network the address starts with `http://`: others on the same network can read the files on their way. They cannot change them, and the key itself is never sent. An `https://` address hides them; a Cloudflare tunnel still shows them to Cloudflare.
+- **Check the address before you click Send.** A machine at a wrong address that passes everything on to your real worker would get a copy of the files. To rule that out, set `COMFYUI_DISTRIBUTED_ACCEPT_MODELS` on the worker to the address the window shows, for example `http://192.168.1.20:8188`, instead of `1`. The worker then only takes files from a master that uses exactly this address.
+- To turn it off, remove `COMFYUI_DISTRIBUTED_ACCEPT_MODELS` on the worker and restart its ComfyUI.
+
+### If it does not work
+
+| Message | What to do |
+| --- | --- |
+| Set a key on this computer first | The master has no usable key. It needs at least 32 characters. |
+| … does not accept models | Look at the worker's log for `Receiving models is off`. A typing error in either variable also turns it off. |
+| The key was not proven | The two keys differ, or the address is not your worker. |
+| … needs an update | Update ComfyUI-Distributed on the worker and restart it. |
+| … did not answer | Check that the worker's ComfyUI is running and can be reached. |
+| There is not enough space on that computer | 1 GB must stay free after the file. |
+
+If several ComfyUIs run on the worker's computer, send to the one you start yourself. Workers started from its Distributed panel do not receive files, but they use the same folders.
+
 ## Cloud workers
 
 <img align="right" width="200"  src="https://github.com/user-attachments/assets/a053f3ae-22f0-4e1c-8f2e-f26a1f660adf" />

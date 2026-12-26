@@ -352,13 +352,14 @@ def _free_ports(count):
 
 
 class ComfyServer:
-    def __init__(self, name, source_root, base, port, extra_args=()):
+    def __init__(self, name, source_root, base, port, extra_args=(), env=None):
         self.name = name
         self.source_root = Path(source_root).resolve()
         self.base = Path(base)
         self.port = port
         self.url = f"http://127.0.0.1:{port}"
         self.extra_args = list(extra_args)
+        self.env = dict(env or {})  # read at every start
         self.extension_dir = self.base / "custom_nodes" / "ComfyUI-Distributed"
         self.log_path = self.base / "server.log"
         self.process = None
@@ -390,6 +391,7 @@ class ComfyServer:
             # Small tensors: more threads only slow down a busy machine.
             OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
         )
+        env.update(self.env)
         command = [
             sys.executable, str(self.source_root / "main.py"), "--cpu",
             "--listen", "127.0.0.1", "--port", str(self.port),
@@ -538,21 +540,22 @@ class ComfyCluster:
 
 
 @contextlib.contextmanager
-def comfy_cluster(source_root, count=2, extra_args=None, settings=None, prepared=None):
+def comfy_cluster(source_root, count=2, extra_args=None, settings=None, prepared=None, env=None):
     """Run ``count`` ComfyUI servers.
 
-    ``extra_args`` maps a server index to extra command-line arguments;
+    ``extra_args`` maps a server index to extra command-line arguments, and
+    ``env`` to environment variables (the test's own COMFYUI_* are not passed on);
     ``settings`` adds to the master's gpu_config.json settings; ``prepared`` is
     called with each server before it starts, when its files are in place.
     """
-    extra_args = extra_args or {}
+    extra_args, env = extra_args or {}, env or {}
     # A process that is still closing must not turn a result into a cleanup error on Windows.
     keep_errors = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
     with tempfile.TemporaryDirectory(prefix="dist-servers-", **keep_errors) as root:
         ports = _free_ports(count)
         cluster = ComfyCluster([
             ComfyServer("master" if index == 0 else f"worker w{index}", source_root,
-                        Path(root) / f"server{index}", port, extra_args.get(index, ()))
+                        Path(root) / f"server{index}", port, extra_args.get(index, ()), env.get(index))
             for index, port in enumerate(ports)
         ])
         workers = [{"id": worker_id, "name": worker_id, "type": "remote", "host": "127.0.0.1",

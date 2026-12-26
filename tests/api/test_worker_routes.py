@@ -267,6 +267,9 @@ def _load_worker_routes_module():
     run_progress_module = types.ModuleType(f"{package_name}.api.orchestration.run_progress")
     run_progress_module.snapshot = lambda: {}
     sys.modules[run_progress_module.__name__] = run_progress_module
+    model_sender_module = types.ModuleType(f"{package_name}.api.orchestration.model_sender")
+    model_sender_module.snapshot = lambda: {}
+    sys.modules[model_sender_module.__name__] = model_sender_module
 
     spec = importlib.util.spec_from_file_location(f"{package_name}.api.worker_routes", module_path)
     module = importlib.util.module_from_spec(spec)

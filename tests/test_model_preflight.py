@@ -291,6 +291,23 @@ class PreflightTests(unittest.IsolatedAsyncioTestCase):
         await self.run_preflight()
         self.assertEqual(len(session.requests), 2)  # one per worker, second run served from cache
 
+    async def test_forget_asks_again_and_keeps_no_answer_from_before_it(self):
+        session = self.serve(w1={}, w2={})
+        await self.run_preflight()
+        self.pf.forget()  # a file was sent
+        original = session.get
+
+        def get(url, **options):  # the file arrives while this question is on its way
+            self.pf.forget()
+            return original(url, **options)
+
+        session.get = get
+        await self.run_preflight()
+        self.assertEqual(len(session.requests), 4)
+        session.get = original
+        await self.run_preflight()
+        self.assertEqual(len(session.requests), 6)
+
     async def test_serverless_pools_and_prompt_build_errors_are_not_checked(self):
         self.serve()
         self.workers = [{"id": "pool", "type": "serverless"}, {"id": "w1"}]

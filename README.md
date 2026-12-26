@@ -39,6 +39,7 @@ This is a fork of [robertvoy/ComfyUI-Distributed](https://github.com/robertvoy/C
 - Convert any workflow to distributed with 2 nodes
 - Worker groups: save which workers are on, then switch between sets with one click
 - When a run leaves out or loses a worker, its card says why and lists any missing model files
+- [Send missing models](/docs/worker-setup-guides.md#send-missing-models) from the master to a remote or cloud worker, once both computers have the same key
 - Each card shows the progress of a run: upscale tiles (counted per image) or list images done, or the node and step a worker is on. A time left is an estimate. A worker on an older version shows only what the master counts
 - If a worker crashes or disconnects during a Collector run or an image list, another GPU of the run renders its images again
 - JSON configuration with UI controls
@@ -269,7 +270,7 @@ Yes, both work in distributed runs. **Queue Prompt (Front)** puts a run ahead of
 <details>
 <summary>Why does an online worker take no part in a run?</summary>
 
-By default, a worker that is missing a model the workflow names is left out, and the master's log says so. See [settings without a panel control](/docs/comfyui-distributed-api.md#settings-without-a-panel-control).
+By default, a worker that is missing a model the workflow names is left out. Its card says so, and **Send models…** can [send it the files](/docs/worker-setup-guides.md#send-missing-models). See [settings without a panel control](/docs/comfyui-distributed-api.md#settings-without-a-panel-control).
 
 In an Ultimate SD Upscale, a worker whose image has another size or batch count than the master's renders no tiles, and its card says so. Look for what makes the image differ before the upscale: a Distributed Value or Distributed Collector, or another version of an upscale model or node on that worker. A worker with an older ComfyUI-Distributed is not checked, so update it too.
 
