@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from helpers.comfy_servers import ROOT, comfy_cluster, local_prompt, seed_prompt, upscale_prompt
+from helpers.comfy_servers import (
+    ROOT, comfy_cluster, local_prompt, sampled_upscale_prompt, seed_prompt, upscale_prompt)
 
 
 def _files(top, skip):
@@ -126,6 +127,63 @@ def test_worker_without_the_model_is_skipped_and_says_so(servers):
     answer, _ = _queue_run(cluster, seed_prompt(51))
     assert answer["skipped_workers"] == []
     assert "notice" not in _worker_status(cluster)
+
+
+def _tiles_for_worker(cluster, since):
+    return cluster.master.log_path.read_text(encoding="utf-8", errors="replace")[since:].count("to worker w1")
+
+
+def test_worker_with_an_image_of_another_size_renders_no_tiles(servers):
+    cluster = servers[0]
+    master, (worker,) = cluster.master, cluster.workers
+    prompt = sampled_upscale_prompt(384, 1, "size", 0)
+    prompt["6"] = {"class_type": "DistributedValue", "inputs": {
+        "default_value": "384", "worker_values": '{"1": "256", "_type": "INT"}'}}
+    prompt["2"]["inputs"].update(width=["6", 0], height=["6", 0])
+
+    start = master.log_path.stat().st_size
+    run = master.queue(prompt, cluster.worker_ids)
+    # The master holds its first tile, so the job stays open and has tiles left.
+    _wait_until(cluster, lambda: master.at_gate("size"), "the master renders")
+    _wait_until(cluster, lambda: worker.finished_seeds()[-1:] == [1], "the worker is done")
+    (entry,) = list(worker.json("/history").values())[-1:]
+    assert entry["status"]["status_str"] == "success", cluster.logs()
+    assert master.queued_ids("running") == [run]
+    notice = _worker_status(cluster)["notice"]
+    assert (notice["code"], notice["level"], notice["message"]) == (
+        "image_size", "failed",
+        "its image to upscale is 256x256, batch of 1, but the master's is 384x384, batch of 1")
+    for gate in ("size", "size-end"):
+        master.open_gate(gate)
+
+    (image,) = master.read_images(master.wait_history(run))
+    assert _tiles_for_worker(cluster, start) == 0, cluster.logs()
+    (alone,) = master.read_images(master.run(prompt))  # with the same model, still in the cache
+    assert (image.size, image.tobytes()) == ((384, 384), alone.tobytes())
+
+
+def test_list_of_batches_with_an_alpha_channel_is_not_refused(servers):
+    """Each item is a job with a batch count of its own: 2, then 1."""
+    cluster = servers[0]
+    master, (worker,) = cluster.master, cluster.workers
+    prompt = sampled_upscale_prompt(256, 1, "items", 0, step_seconds=0.02)
+    prompt["2"]["inputs"]["batch_size"] = 3
+    prompt["6"] = {"class_type": "SolidMask", "inputs": {"value": 0.5, "width": 256, "height": 256}}
+    prompt["7"] = {"class_type": "JoinImageWithAlpha", "inputs": {"image": ["2", 0], "alpha": ["6", 0]}}
+    prompt["8"] = {"class_type": "RebatchImages", "inputs": {"images": ["7", 0], "batch_size": 2}}
+    prompt["3"]["inputs"].update(upscaled_image=["8", 0], force_uniform_tiles=False)
+
+    start = master.log_path.stat().st_size
+    run = master.queue(prompt, cluster.worker_ids)
+    _wait_until(cluster, lambda: master.at_gate("items") and worker.at_gate("items"), "both render the first item")
+    for server in cluster.servers:
+        for gate in ("items", "items-end"):
+            server.open_gate(gate)
+
+    assert [image.size for image in master.read_images(master.wait_history(run))] == [(256, 256)] * 3
+    assert _tiles_for_worker(cluster, start) > 0, cluster.logs()
+    assert "notice" not in _worker_status(cluster), cluster.logs()
+    _wait_until(cluster, lambda: not worker.queued_ids("running"), "the worker is done too")
 
 
 def _queue(server, prompt, worker_ids=(), **fields):

@@ -62,6 +62,14 @@ def _load_usdu_routes_module():
     api_pkg.__path__ = []
     sys.modules[f"{package_name}.api"] = api_pkg
 
+    notices_spec = importlib.util.spec_from_file_location(
+        f"{package_name}.api.orchestration.run_notices",
+        Path(__file__).resolve().parents[2] / "api" / "orchestration" / "run_notices.py")
+    orchestration_pkg = types.ModuleType(f"{package_name}.api.orchestration")
+    orchestration_pkg.run_notices = importlib.util.module_from_spec(notices_spec)
+    notices_spec.loader.exec_module(orchestration_pkg.run_notices)
+    sys.modules[orchestration_pkg.__name__] = orchestration_pkg
+
     upscale_pkg = types.ModuleType(f"{package_name}.upscale")
     upscale_pkg.__path__ = []
     sys.modules[f"{package_name}.upscale"] = upscale_pkg
@@ -91,7 +99,7 @@ def _load_usdu_routes_module():
     sys.modules["server"] = server_module
 
     logging_module = types.ModuleType(f"{package_name}.utils.logging")
-    logging_module.debug_log = lambda *_args, **_kwargs: None
+    logging_module.debug_log = logging_module.log = lambda *_args, **_kwargs: None
     sys.modules[f"{package_name}.utils.logging"] = logging_module
 
     network_module = types.ModuleType(f"{package_name}.utils.network")
@@ -129,6 +137,7 @@ def _load_usdu_routes_module():
         durations: dict = field(default_factory=dict)
         speculated: set = field(default_factory=set)
         rendered_by: dict = field(default_factory=dict)
+        image_shape: tuple = ()
 
     @dataclass
     class ImageJobState(BaseJobState):
@@ -282,6 +291,56 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
         # the queue could never succeed; it only blocked every other tile route.
         self.assertLess(loop.time() - started, 0.05)
         self.assertFalse(prompt_server.distributed_tile_jobs_lock.locked())
+
+    async def _ask_with_size(self, image_shape, worker_id="w1", expected=(2, 256, 384)):
+        """The answer to w1, one of two workers of a job with one tile."""
+        job_data = self.sized_job = usdu_routes._TileJobState("job-size", image_shape=expected)
+        job_data.worker_status = {"w1": 1.0, "w2": 1.0}
+        job_data.assigned_to_workers = {"w1": [], "w2": []}
+        await job_data.pending_tasks.put(4)
+        usdu_routes._prompt_server_holder["value"].distributed_pending_tile_jobs["job-size"] = job_data
+        return await self._ask_again(worker_id, image_shape=image_shape)
+
+    async def _ask_again(self, worker_id="w1", **fields):
+        response = await usdu_routes.request_image_endpoint(
+            _FakeRequest(json_payload={"worker_id": worker_id, "multi_job_id": "job-size", **fields}))
+        self.assertEqual(response.status, 200)
+        return response.payload
+
+    async def test_a_worker_with_an_image_of_another_size_gets_no_tile(self):
+        usdu_routes.run_notices.reset()
+        self.addCleanup(usdu_routes.run_notices.reset)
+        for shape, size in (([2, 512, 768], "768x512, batch of 2"), ([2, 128, 192], "192x128, batch of 2"),
+                            ([2, 384, 256], "256x384, batch of 2"), ([1, 256, 384], "384x256, batch of 1")):
+            with self.subTest(shape=shape):
+                answer = await self._ask_with_size(shape)
+                reason = f"its image to upscale is {size}, but the master's is 384x256, batch of 2"
+                self.assertEqual(answer, {"tile_idx": None, "refused": reason})
+                job = self.sized_job
+                self.assertEqual((job.pending_tasks.qsize(), job.assigned_to_workers, job.last_request),
+                                 (1, {"w1": [], "w2": []}, {}))
+                self.assertEqual(list(job.worker_status), ["w2"])  # the master does not wait for it
+                notices = usdu_routes.run_notices.snapshot()
+                self.assertEqual(list(notices), ["w1"])
+                self.assertEqual([notices["w1"][key] for key in ("code", "level", "message")],
+                                 ["image_size", "failed", reason])
+                self.assertEqual((await self._ask_again("w2", image_shape=[2, 256, 384]))["tile_idx"], 4)
+
+    async def test_only_a_size_that_is_known_and_different_is_refused(self):
+        usdu_routes.run_notices.reset()
+        for shape in ([2, 256, 384], None, [], "2x256x384", {"height": 1}, [1, 1], [1, 1, 1, 3], ["1", "1", "1"],
+                      [1, 1, None], [1.5, 1, 1], [True, 1, 1], [0, 0, 0], [-1, 1, 1], [[1], 1, 1]):
+            with self.subTest(shape=shape):
+                self.assertEqual((await self._ask_with_size(shape))["tile_idx"], 4)
+        self.sized_job.pending_tasks.put_nowait(5)
+        self.assertEqual((await self._ask_again())["tile_idx"], 5)  # an older worker: no such field
+        self.assertEqual((await self._ask_with_size([1, 1, 1], expected=()))["tile_idx"], 4)
+        self.assertEqual(usdu_routes.run_notices.snapshot(), {})
+
+    async def test_a_refused_id_that_is_not_a_worker_of_the_job_is_not_noted(self):
+        usdu_routes.run_notices.reset()
+        self.assertIn("refused", await self._ask_with_size([1, 1, 1], worker_id="stranger"))
+        self.assertEqual(usdu_routes.run_notices.snapshot(), {})
 
     async def _slow_tile_job(self, job_id="job-spec"):
         prompt_server = usdu_routes._prompt_server_holder["value"]

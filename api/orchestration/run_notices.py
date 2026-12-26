@@ -128,8 +128,10 @@ def note(run, worker_id, code, message, *, level=None, models=None, models_total
 def note_job(job_id, worker_id, code, message):
     """``note`` for a caller that only knows the job (the Collector, a worker's report)."""
     try:
+        job_id = str(job_id)
         with _lock:
-            run = _jobs.get(str(job_id))
+            # An upscale opens a job per list item: "<job>_item<n>".
+            run = _jobs.get(job_id) or _jobs.get(job_id.rpartition("_item")[0])
     except Exception:
         run = None
     note(run, worker_id, code, message)

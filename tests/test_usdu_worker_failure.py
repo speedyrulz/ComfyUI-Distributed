@@ -298,9 +298,125 @@ class WorkerFailureTests(_FailureTest):
         self.assertEqual(sorted(tile for _, tile in rendered), list(range(TILES)))
         self._assert_every_tile_rendered(image)
 
+    def _run_idle_master(self, w2_asks=False):
+        """w1 takes a tile and fails; w2 is listed but renders nothing. Returns the image and the master's tiles."""
+        rendered, asked, outcome = [], [], []
+
+        def ask(worker_id):
+            async def body():
+                return {"worker_id": worker_id, "multi_job_id": JOB}
+            return json.loads(self.h.run(self.routes.request_image_endpoint(mock.Mock(json=body))).text)["tile_idx"]
+
+        def render(tiles, tile):
+            if not rendered:
+                self.lost = ask("w1")
+                self.h.run(self.job.queue.put({"worker_id": "w1", "is_last": True, "tiles": []}))
+            rendered.append(tile)
+            if w2_asks and len(rendered) == TILES - 1:
+                asked.append(ask("w2"))  # the queue is empty now
+            return torch.ones_like(tiles)
+
+        master = threading.Thread(
+            target=lambda: outcome.append(self._run_node(sampler=render, workers=("w1", "w2"))), daemon=True)
+        master.start()
+        master.join(8)
+        waits = master.is_alive()
+        if waits:
+            self.h.model_management.interrupted["value"] = True
+            master.join(5)
+        self.assertFalse(waits, "the master waits for w2")
+        self.assertEqual(asked, [None] if w2_asks else [])
+        return outcome[0], rendered
+
+    def test_the_master_renders_a_lost_tile_when_no_worker_does(self):
+        for w2_asks in (False, True):
+            with self.subTest(w2_asks=w2_asks):
+                image, rendered = self._run_idle_master(w2_asks)
+                self.assertEqual(rendered.count(self.lost), 1)
+                self.assertEqual(sorted(rendered), list(range(TILES)))
+                self._assert_every_tile_rendered(image)
+
+    def test_a_worker_that_takes_the_lost_tile_first_renders_it(self):
+        check, taken = self.static._has_abandoned_tile, []
+
+        def w2_is_faster(job):
+            abandoned = check(job)
+            if abandoned:
+                tile = job.pending_tasks.get_nowait()
+                taken.append(tile)
+                left = min(max(0, 32 * tile - 8), 32 * (TILES - 1) - 16)
+                job.queue.put_nowait({"worker_id": "w2", "is_last": True, "tiles": [{
+                    "tensor": torch.ones(1, 32, 48, 3), "tile_idx": tile, "global_idx": tile, "batch_idx": 0,
+                    "x": left, "y": 0, "extracted_width": 48, "extracted_height": 32, "padding": 8}]})
+            return abandoned
+
+        with mock.patch.object(self.static, "_has_abandoned_tile", w2_is_faster):
+            image, rendered = self._run_idle_master()
+        self.assertEqual(taken, [self.lost])
+        self.assertEqual(sorted(rendered + taken), list(range(TILES)))
+        self._assert_every_tile_rendered(image)
+
+    def test_a_worker_with_another_image_size_renders_nothing_and_ends_normally(self):
+        self._open_job(1, ("w1", "w2"))
+        self.job.image_shape = (1, 32, 32 * TILES)
+        image = self._run_node("w1", 2, self._failing_sampler(AssertionError("rendered")), ("w1", "w2"))
+        self.assertEqual(image.shape[0], 2)
+        self.assertEqual((self.rendered, self.submissions), ([], [("w1", 0, True)]))
+        self._drain()
+        self.assertEqual((self._pending(), list(self.job.worker_status)), (list(range(TILES)), ["w2"]))
+
+    def test_the_master_compares_with_its_own_image(self):
+        for batch in (1, 3):
+            shapes, w1_has_tile = [], threading.Event()
+
+            def master(tiles, _tile):
+                w1_has_tile.wait(10)
+                shapes.append(self.job.image_shape)
+                return tiles
+
+            def w1(tiles, _tile):
+                w1_has_tile.set()
+                return tiles
+
+            self._run_with_master(batch, ("w1",), {"w1": w1}, master)
+            self.assertTrue(w1_has_tile.is_set())
+            self.assertEqual(set(shapes), {(batch, 32, 32 * TILES)})
+
     def _assert_every_tile_rendered(self, image):
         for tile in range(TILES):  # the middle of each tile, away from the blended edges
             self.assertEqual(image[:, 12:20, 32 * tile + 12:32 * tile + 20].min().item(), 1.0)
+
+
+class AbandonedTileTests(_FailureTest):
+    """When the idle master renders a queued tile itself."""
+
+    def _check(self, queued, rendering=(), idle=(), listed=("w1", "w2"), completed=()):
+        async def body():
+            self.h.prompt_server.__dict__.pop("distributed_pending_tile_jobs", None)
+            await self.store.init_static_job_batched(JOB, 2, TILES, list(listed))
+            job = self.job
+            while not job.pending_tasks.empty():
+                job.pending_tasks.get_nowait()
+            for task in queued:
+                job.pending_tasks.put_nowait(task)
+            job.last_request = {**{name: (0.0, 5) for name in rendering}, **{name: (0.0, None) for name in idle}}
+            job.completed_tasks = dict.fromkeys(completed)
+            return self.static._has_abandoned_tile(job)
+        return self.h.run(body()), self._pending()
+
+    def test_only_a_queued_tile_that_no_listed_worker_will_take(self):
+        self.assertEqual(self._check([3]), (True, [3]))  # nobody asked yet
+        self.assertEqual(self._check([3, 1], idle=["w1", "master"]), (True, [3, 1]))
+        self.assertEqual(self._check([3], rendering=["w2"], idle=["w1"]), (False, [3]))
+        self.assertEqual(self._check([3], rendering=["w1", "master"], listed=["w2"]), (True, [3]))  # w1 was given up
+        # Every tile is handed out: the master waits, as for a worker that is still loading its model.
+        self.assertEqual(self._check([]), (False, []))
+        self.assertEqual(self._check([], idle=["w1", "w2"]), (False, []))
+
+    def test_a_tile_that_arrived_meanwhile_is_not_rendered_again(self):
+        done = [3, TILES + 3, 4]  # tile 4 only for the first of two images
+        self.assertEqual(self._check([3], completed=done), (False, []))
+        self.assertEqual(self._check([2, 3, 4], completed=done), (True, [2, 4]))
 
 
 class PutBackTests(_FailureTest):

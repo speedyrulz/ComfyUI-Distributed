@@ -80,6 +80,11 @@ class StoreTests(unittest.TestCase):
         notices.note_job("job-a", "w1", "worker_error", "crashed")  # first of a batch
         self.assertEqual(notices.snapshot()["w1"]["code"], "worker_error")
         self.assertEqual(notices.skipped(first)[0]["message"], "crashed")
+        # A list item's own job belongs to the same run, so the same news is told once.
+        notices.note_job("job-a_item1", "w1", "image_size", "too large")
+        first_id = notices.snapshot()["w1"]["id"]
+        notices.note_job("job-a_item12", "w1", "image_size", "too large")
+        self.assertEqual((notices.skipped(first)[0]["message"], notices.snapshot()["w1"]["id"]), ("too large", first_id))
         notices.note_job("never-bound", "w1", "no_result", "direct /prompt")
         self.assertEqual(notices.snapshot()["w1"]["code"], "no_result")
 

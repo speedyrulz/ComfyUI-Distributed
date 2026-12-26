@@ -51,6 +51,22 @@ def _intermediate_device():
     return get_device() if get_device is not None else torch.device("cpu")
 
 
+def _has_abandoned_tile(job_data):
+    """True when a tile was queued again and no listed worker is rendering, so maybe none will come for it.
+
+    A listed worker that has not asked for a tile can be waiting for this master in another job.
+    """
+    if any(job_data.last_request.get(str(worker_id), (0, None))[1] is not None
+           for worker_id in job_data.worker_status):
+        return False
+    pending = job_data.pending_tasks
+    for _ in range(pending.qsize()):  # drop tiles that arrived after they were queued again
+        task = pending.get_nowait()
+        if not speculative.task_is_complete(job_data, task):
+            pending.put_nowait(task)
+    return not pending.empty()
+
+
 async def _requeue_unfinished_tiles(multi_job_id):
     """Put back every tile id that is not done for the whole batch and not already queued.
 
@@ -312,7 +328,7 @@ class StaticModeMixin:
         while True:
             # Request a tile to process
             tile_idx, estimated_remaining, batched_static = run_async_in_server_loop(
-                self._request_tile_from_master(multi_job_id, master_url, worker_id),
+                self._request_tile_from_master(multi_job_id, master_url, worker_id, (batch_size, height, width)),
                 timeout=TILE_WAIT_TIMEOUT,
                 cancel_on_timeout=True,
             )
@@ -456,11 +472,14 @@ class StaticModeMixin:
             async with prompt_server.distributed_tile_jobs_lock:
                 job_data = prompt_server.distributed_pending_tile_jobs.get(multi_job_id)
                 no_active_workers = isinstance(job_data, TileJobState) and not job_data.worker_status
+                abandoned = isinstance(job_data, TileJobState) and _has_abandoned_tile(job_data)
             if no_active_workers:
                 lost = await _requeue_unfinished_tiles(multi_job_id)
                 if lost:
                     log(f"Requeued tiles {lost} that no worker delivered")
                 log(f"No active workers remaining with {expected_total - completed_count} tasks pending. Returning for local processing.")
+                break
+            if abandoned:
                 break
             
             if speculate_as is not None:
@@ -518,7 +537,8 @@ class StaticModeMixin:
         # in its queue.
         try:
             run_async_in_server_loop(
-                init_static_job_batched(multi_job_id, batch_size, num_tiles_per_image, enabled_workers),
+                init_static_job_batched(multi_job_id, batch_size, num_tiles_per_image, enabled_workers,
+                                        image_shape=(batch_size, height, width)),
                 timeout=10.0
             )
             debug_log(

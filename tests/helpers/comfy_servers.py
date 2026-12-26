@@ -178,6 +178,8 @@ class DistTestTinyModel:
 
         upscale = nodes.NODE_CLASS_MAPPINGS["UltimateSDUpscaleDistributed"]
         runtime = sys.modules[upscale.__module__]._UpscaleRuntime
+        if "process_tiles_batch" in vars(runtime):
+            del runtime.process_tiles_batch  # DistTestUpscaleInputs replaced the sampling
         if not hasattr(DistTestTinyModel, "cleanup"):
             DistTestTinyModel.cleanup = runtime._cleanup_static_job
 
