@@ -30,6 +30,7 @@ class TileJobState(BaseJobState):
     speculated: set = field(default_factory=set)
     # Task -> the participant that rendered it first, for the panel; without those queued again.
     rendered_by: dict = field(default_factory=dict)
+    image_shape: tuple = ()  # batch, height, width of the master's image
 
 
 @dataclass

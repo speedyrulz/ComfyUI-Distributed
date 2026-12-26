@@ -272,6 +272,8 @@ Yes, both work in distributed runs. **Queue Prompt (Front)** puts a run ahead of
 
 By default, a worker that is missing a model the workflow names is left out. Its card says so, and **Send models…** can [send it the files](/docs/worker-setup-guides.md#send-missing-models). See [settings without a panel control](/docs/comfyui-distributed-api.md#settings-without-a-panel-control).
 
+In an Ultimate SD Upscale, a worker whose image has another size or batch count than the master's renders no tiles, and its card says so. Look for what makes the image differ before the upscale: a Distributed Value or Distributed Collector, or another version of an upscale model or node on that worker. A worker with an older ComfyUI-Distributed is not checked, so update it too.
+
 </details>
 
 <details>

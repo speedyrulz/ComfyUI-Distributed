@@ -97,7 +97,10 @@ class UsduUploadRetryTests(unittest.IsolatedAsyncioTestCase):
         app.router.add_post("/distributed/submit_image", handler)
         self.work_replies = []
 
-        async def work_handler(_request):
+        self.work_requests = []
+
+        async def work_handler(request):
+            self.work_requests.append(await request.json())
             return self.work_replies.pop(0)
 
         app.router.add_post("/distributed/request_image", work_handler)
@@ -169,6 +172,17 @@ class UsduUploadRetryTests(unittest.IsolatedAsyncioTestCase):
                              web.json_response({"tile_idx": 4, "estimated_remaining": 1, "batched_static": True})]
         self.assertEqual(await self.comms._request_tile_from_master("job-1", self.master_url, "worker-abc"),
                          (4, 1, True))
+
+    async def test_the_image_size_is_sent_and_a_refusal_means_no_work(self):
+        self.work_replies = [web.json_response({"tile_idx": None, "refused": "too large"}),
+                             web.json_response({"tile_idx": None})]
+        with mock.patch.object(self.module, "log") as log:
+            self.assertEqual(await self.comms._request_tile_from_master("job-1", self.master_url, "w1", (2, 32, 64)),
+                             (None, 0, False))
+        self.assertIn("too large", log.call_args.args[0])
+        await self.comms._request_image_from_master("job-1", self.master_url, "w1")
+        common = {"worker_id": "w1", "multi_job_id": "job-1"}
+        self.assertEqual(self.work_requests, [{**common, "image_shape": [2, 32, 64]}, common])
 
     async def test_full_image_is_resent_after_a_failed_attempt(self):
         from PIL import Image

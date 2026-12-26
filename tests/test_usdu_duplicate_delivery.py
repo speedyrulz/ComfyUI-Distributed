@@ -76,6 +76,7 @@ def _build():
 
     pkg(PKG)
     pkg(f"{PKG}.api")
+    pkg(f"{PKG}.api.orchestration").run_notices = types.ModuleType("run_notices")
     pkg(f"{PKG}.upscale")
     pkg(f"{PKG}.utils")
 
