@@ -1,6 +1,7 @@
 import copy
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import types
@@ -112,6 +113,10 @@ def _load_modules():
 
 config_module, serverless_config, runtime_module, config_routes = _load_modules()
 
+# os.name rather than secret_store_supported(), so a regression there cannot skip these on Linux.
+HAS_SECRET_STORE = os.name == "posix"
+needs_secret_store = unittest.skipUnless(HAS_SECRET_STORE, "saving serverless API keys needs a POSIX master")
+
 
 class _RunningTask:
     def done(self):
@@ -138,10 +143,17 @@ class _ConfigRouteFixture(unittest.IsolatedAsyncioTestCase):
     def read_config_file(self):
         return json.loads(Path(config_module.CONFIG_FILE).read_text(encoding="utf-8"))
 
+    def assert_no_saved_key(self, worker_id):
+        if HAS_SECRET_STORE:
+            self.assertIsNone(self.secrets.get(worker_id))
+        else:
+            self.assertFalse(self.secrets.path.exists())
+
 
 class ServerlessConfigRouteTests(_ConfigRouteFixture):
     async def test_get_config_redacts_keys_and_reports_only_configured_boolean(self):
-        self.secrets.set("pool-1", "private-api-key")
+        if HAS_SECRET_STORE:  # redaction is checked on every OS
+            self.secrets.set("pool-1", "private-api-key")
         self.config["workers"] = [
             {"id": "pool-1", "type": "serverless", "provider": "runpod", "endpoint_id": "ep-1",
              "api_key": "inline-api-key", "name": "GPU"}
@@ -153,7 +165,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
 
         self.assertEqual(response.status, 200)
         worker = response.payload["workers"][0]
-        self.assertTrue(worker["api_key_configured"])
+        self.assertEqual(worker["api_key_configured"], HAS_SECRET_STORE)
         self.assertNotIn("api_key", worker)
         self.assertNotIn("private-api-key", json.dumps(response.payload))
         self.assertNotIn("inline-api-key", json.dumps(response.payload))
@@ -195,6 +207,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
                 self.assertNotIn(secret, json.dumps(response.payload))
         self.assertEqual(self.read_config_file()["workers"], [])
 
+    @needs_secret_store
     async def test_create_serverless_worker_without_local_fields_and_store_key_privately(self):
         secret = "runpod-secret-never-returned"
         payload = {
@@ -218,6 +231,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
             self.assertNotIn(obsolete, saved)
         self.assertEqual(self.secrets.get("pool-1"), secret)
 
+    @needs_secret_store
     async def test_media_profile_persists_and_is_public_without_changing_credentials(self):
         for profile in ("legacy-image-v1", "comfy-media-v1"):
             with self.subTest(profile=profile):
@@ -241,12 +255,13 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
                 worker = {"id": "pool-1", "type": "serverless", "endpoint_id": "ep-123", **stored}
                 self.config["workers"] = [worker]
                 self.assertTrue(config_module.save_config(self.config))
-                response = await config_routes.update_worker_endpoint(_FakeRequest({
-                    "worker_id": "pool-1", "name": "Old client save", "jobs_per_run": 2,
-                }))
-                self.assertEqual(response.status, 200)
-                saved = self.read_config_file()["workers"][0]
-                self.assertEqual({k: v for k, v in saved.items() if k == "media_profile"}, stored)
+                if HAS_SECRET_STORE:  # the single-worker route reads the saved key
+                    response = await config_routes.update_worker_endpoint(_FakeRequest({
+                        "worker_id": "pool-1", "name": "Old client save", "jobs_per_run": 2,
+                    }))
+                    self.assertEqual(response.status, 200)
+                    saved = self.read_config_file()["workers"][0]
+                    self.assertEqual({k: v for k, v in saved.items() if k == "media_profile"}, stored)
                 # The bulk route is also used by older clients with no profile field.
                 response = await config_routes.update_config_endpoint(_FakeRequest({"workers": [{
                     "id": "pool-1", "type": "serverless", "endpoint_id": "ep-123", "jobs_per_run": 3,
@@ -263,12 +278,13 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
                     "media_profile": profile, "api_key": "never-save",
                 }))
                 self.assertEqual(response.status, 400)
+                self.assertNotIn("POSIX", response.payload["message"])  # refused by validation
                 response = await config_routes.update_config_endpoint(_FakeRequest({"workers": [{
                     "id": "pool-1", "type": "serverless", "endpoint_id": "ep-123", "media_profile": profile,
                 }]}))
                 self.assertEqual(response.status, 400)
                 self.assertEqual(self.read_config_file()["workers"], [])
-                self.assertIsNone(self.secrets.get("pool-1"))
+                self.assert_no_saved_key("pool-1")
 
     async def test_active_pool_blocks_media_profile_changes_in_both_directions(self):
         for old_profile, new_profile in ((None, "comfy-media-v1"), ("comfy-media-v1", "legacy-image-v1")):
@@ -280,16 +296,18 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
                 self.assertTrue(config_module.save_config(self.config))
                 original = self.read_config_file()
                 with patch.object(config_routes, "_serverless_pool_is_active", return_value=True):
-                    response = await config_routes.update_worker_endpoint(_FakeRequest({
-                        "worker_id": "pool-1", "media_profile": new_profile,
-                    }))
-                    self.assertEqual(response.status, 409)
+                    if HAS_SECRET_STORE:  # the single-worker route reads the saved key
+                        response = await config_routes.update_worker_endpoint(_FakeRequest({
+                            "worker_id": "pool-1", "media_profile": new_profile,
+                        }))
+                        self.assertEqual(response.status, 409)
                     response = await config_routes.update_config_endpoint(_FakeRequest({
                         "workers": [dict(worker, media_profile=new_profile)],
                     }))
                     self.assertEqual(response.status, 409)
                 self.assertEqual(self.read_config_file(), original)
 
+    @needs_secret_store
     async def test_enable_only_update_preserves_serverless_settings_and_saved_key(self):
         self.secrets.set("pool-1", "saved-secret")
         self.config["workers"] = [{
@@ -320,9 +338,10 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         }))
 
         self.assertEqual(response.status, 400)
+        self.assertNotIn("POSIX", response.payload["message"])  # refused by validation
         self.assertNotIn(secret, json.dumps(response.payload))
         self.assertEqual(self.read_config_file()["workers"], [])
-        self.assertIsNone(self.secrets.get("pool-1"))
+        self.assert_no_saved_key("pool-1")
 
     async def test_json_decode_error_is_generic_and_does_not_echo_body(self):
         secret = "body-secret-value"
@@ -346,6 +365,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(self.read_config_file()["workers"], [])
         self.assertFalse(self.secrets.path.exists())
 
+    @needs_secret_store
     async def test_bulk_update_validates_and_returns_redacted_serverless_config(self):
         self.secrets.set("pool-1", "saved-secret")
         response = await config_routes.update_config_endpoint(_FakeRequest({
@@ -364,6 +384,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertNotIn("api_key", response.payload["config"]["workers"][0])
         self.assertEqual(self.secrets.get("pool-1"), "saved-secret")
 
+    @needs_secret_store
     async def test_bulk_type_conversion_clears_secret_and_serverless_fields(self):
         self.secrets.set("pool-1", "bulk-clear-key")
         self.config["workers"] = [{
@@ -397,6 +418,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(response.status, 400)
         self.assertEqual(self.read_config_file()["workers"], [existing])
 
+    @needs_secret_store
     async def test_delete_serverless_worker_clears_saved_key(self):
         self.secrets.set("pool-1", "delete-me")
         self.config["workers"] = [{
@@ -410,6 +432,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(self.read_config_file()["workers"], [])
         self.assertIsNone(self.secrets.get("pool-1"))
 
+    @needs_secret_store
     async def test_type_conversion_clears_secret_and_removes_serverless_fields(self):
         self.secrets.set("pool-1", "old-key")
         self.config["workers"] = [{
@@ -431,6 +454,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         for serverless_field in ("provider", "endpoint_id", "jobs_per_run", "concurrency", "timeout_seconds", "media_profile"):
             self.assertNotIn(serverless_field, worker)
 
+    @needs_secret_store
     async def test_enabled_toggle_allowed_during_active_run_but_endpoint_change_is_rejected(self):
         self.secrets.set("pool-1", "saved-key")
         self.config["workers"] = [{
@@ -455,6 +479,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(blocked.status, 409)
         self.assertEqual(self.read_config_file()["workers"][0]["endpoint_id"], "ep-123")
 
+    @needs_secret_store
     async def test_blank_api_key_keeps_saved_key_and_clear_api_key_deletes_it(self):
         self.secrets.set("pool-1", "saved-key")
         self.config["workers"] = [{
@@ -483,6 +508,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
             config["workers"] = [{"id": "pool-1", "type": "serverless", "endpoint_id": "bad/id"}]
             self.assertFalse(config_module.save_config(config))
 
+    @needs_secret_store
     async def test_active_pool_blocks_credential_changes_type_conversion_and_deletion(self):
         self.secrets.set("pool-1", "saved-key")
         self.config["workers"] = [{
@@ -509,6 +535,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(self.secrets.get("pool-1"), "saved-key")
         self.assertEqual(self.read_config_file()["workers"][0]["type"], "serverless")
 
+    @needs_secret_store
     async def test_secret_write_is_rolled_back_when_config_persistence_fails(self):
         secret = "write-then-rollback"
         with patch.object(config_module, "save_config", return_value=False):
@@ -522,6 +549,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(self.read_config_file()["workers"], [])
         self.assertEqual(config_module.load_config()["workers"], [])
 
+    @needs_secret_store
     async def test_bulk_secret_delete_is_rolled_back_when_config_persistence_fails(self):
         self.secrets.set("pool-1", "bulk-restore-key")
         self.config["workers"] = [{
@@ -538,6 +566,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(self.secrets.get("pool-1"), "bulk-restore-key")
         self.assertEqual(self.read_config_file()["workers"][0]["type"], "serverless")
 
+    @needs_secret_store
     async def test_secret_replacement_is_rolled_back_when_config_persistence_fails(self):
         self.secrets.set("pool-1", "prior-key")
         self.config["workers"] = [{
@@ -554,6 +583,7 @@ class ServerlessConfigRouteTests(_ConfigRouteFixture):
         self.assertEqual(self.secrets.get("pool-1"), "prior-key")
         self.assertEqual(self.read_config_file()["workers"][0]["type"], "serverless")
 
+    @needs_secret_store
     async def test_delete_secret_is_rolled_back_when_config_persistence_fails(self):
         self.secrets.set("pool-1", "delete-restore-key")
         self.config["workers"] = [{
@@ -639,6 +669,7 @@ class PersistedPoolGuardTests(_ConfigRouteFixture):
         self.config["workers"] = [{"id": "pool-1", "type": "serverless", "endpoint_id": "ep-123", "concurrency": 1}]
         self.assertTrue(config_module.save_config(self.config))
 
+    @needs_secret_store
     async def test_retained_jobs_block_destructive_changes_after_restart(self):
         original = self.read_config_file()
         for status in ("UNKNOWN", "CANCEL_REQUESTED", "IN_QUEUE", "IN_PROGRESS", "DOWNLOADING", "SUBMITTING"):
@@ -663,6 +694,7 @@ class PersistedPoolGuardTests(_ConfigRouteFixture):
                     self.assertEqual(self.secrets.get("pool-1"), "saved-key")
         self.session_factory.assert_not_awaited()
 
+    @needs_secret_store
     async def test_retained_jobs_allow_same_or_omitted_media_profile(self):
         self.manager.ledger.update("retained", worker_id="pool-1", endpoint_id="ep-123", status="UNKNOWN")
         for profile in ("legacy-image-v1", "comfy-media-v1"):
@@ -685,6 +717,7 @@ class PersistedPoolGuardTests(_ConfigRouteFixture):
                     self.assertEqual(self.read_config_file()["workers"][0]["media_profile"], profile)
         self.session_factory.assert_not_awaited()
 
+    @needs_secret_store
     async def test_retained_jobs_allow_images_per_run_and_legacy_concurrency_saves(self):
         # Upgrading from a config with concurrency=1 must not trip the busy guard,
         # and the image count stays editable while old jobs are unresolved.
@@ -700,6 +733,7 @@ class PersistedPoolGuardTests(_ConfigRouteFixture):
         self.assertEqual(response.status, 200)
         self.assertEqual(self.read_config_file()["workers"][0]["jobs_per_run"], 3)
 
+    @needs_secret_store
     async def test_retained_job_allows_disable_and_rename_but_not_key_clear(self):
         self.manager.ledger.update("retained", worker_id="pool-1", status="UNKNOWN")
         response = await config_routes.update_worker_endpoint(_FakeRequest({"worker_id": "pool-1", "enabled": False, "name": "Paused"}))
@@ -709,6 +743,7 @@ class PersistedPoolGuardTests(_ConfigRouteFixture):
         self.assertEqual(response.status, 409)
         self.assertEqual(self.secrets.get("pool-1"), "saved-key")
 
+    @needs_secret_store
     async def test_terminal_or_other_pool_records_do_not_block_deletion(self):
         self.manager.ledger.update("done", worker_id="pool-1", status="RESOLVED")
         self.manager.ledger.update("other", worker_id="other", status="UNKNOWN")

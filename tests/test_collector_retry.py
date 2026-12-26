@@ -922,7 +922,10 @@ def test_a_collector_that_starts_before_the_record_exists_finds_it_later(host):
         await until(cluster.queues["job"].empty)
         cluster.workers["w1"].failure = OSError("refused")
         cluster.register()
-        await until(lambda: cluster.sent)
+        # Until the retry is fully sent, not just begun: results that close the run
+        # during the send have the prompt cancelled, like a user's cancel.
+        run = host.runs.get_tracker().run("job")
+        await until(lambda: run.retries.get("w1") == "sent")
         cluster.deliver(cluster.sent[0].attempt, 1)
         assert values(await collect) == [0, 1, 2]
         await until(lambda: not host.runs._background_tasks)

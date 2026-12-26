@@ -484,8 +484,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await self.event.wait()
         async def cleanup(*_):
             pass
+        # Only a hang guard: with asyncio debug mode this takes several seconds on Windows.
         results = await asyncio.wait_for(runtime.dynamic_schedule(
-            len(self.state.items), ctl.slots, ctl.dispatch, next_result, cleanup), 10)
+            len(self.state.items), ctl.slots, ctl.dispatch, next_result, cleanup), 60)
         assert self.api.submit.await_count == len(self.state.items)
         assert [row["text"] for row in results] == [str(i) for i in range(len(self.state.items))]
         assert peak == 16

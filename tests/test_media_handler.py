@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib
 import json
+import os
 import sys
 import types
 from contextlib import asynccontextmanager
@@ -14,6 +15,8 @@ import aiohttp
 from aiohttp import web
 import pytest
 
+from helpers.platform_support import symlink_or_skip
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "media_handler_testpkg"
 package = types.ModuleType(PACKAGE)
@@ -21,6 +24,10 @@ package.__path__ = [str(ROOT / "serverless_bridge")]
 sys.modules[PACKAGE] = package
 handler = importlib.import_module(PACKAGE + ".handler")
 contract = importlib.import_module(PACKAGE + ".contract")
+
+# The handler runs only in the Linux endpoint container (serverless_bridge/README.md).
+posix_staging = pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"),
+                                   reason="media staging needs POSIX directory descriptors and O_NOFOLLOW")
 
 
 def request(kind="STRING", *, incoming=True):
@@ -164,6 +171,7 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@posix_staging
 @pytest.mark.parametrize("kind,index", [("IMAGE", 0), ("AUDIO", 1), ("MASK", 2), ("STRING", 3), ("VIDEO", 4)])
 def test_loopback_submit_poll_view_cleanup_and_caller_ownership(tmp_path, kind, index):
     async def check():
@@ -184,6 +192,7 @@ def test_loopback_submit_poll_view_cleanup_and_caller_ownership(tmp_path, kind, 
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("mode,match", [("corrupt", "checksum"), ("missing", "Missing"), ("error", "execution"), ("oversized", "length")])
 def test_terminal_failures_clean_only_after_terminal(tmp_path, mode, match):
     async def check():
@@ -228,6 +237,7 @@ def test_rejection_before_submit(tmp_path, mutation):
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("mutation", [
     lambda r: r.update(request_id="other"),
     lambda r: r["binding"].update(count=2),
@@ -250,6 +260,7 @@ def test_bad_result_manifest_rejected_before_any_file_read(tmp_path, mutation):
     run(check())
 
 
+@posix_staging
 def test_idempotent_history_retry_without_resubmission(tmp_path):
     async def check():
         comfy = Comfy(tmp_path)
@@ -261,6 +272,7 @@ def test_idempotent_history_retry_without_resubmission(tmp_path):
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("mode", ["queued"])
 def test_deadline_cancels_only_own_prompt_before_cleanup(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(handler, "POLL_INTERVAL_SECONDS", 0.005)
@@ -277,6 +289,7 @@ def test_deadline_cancels_only_own_prompt_before_cleanup(tmp_path, monkeypatch, 
     run(check())
 
 
+@posix_staging
 def test_unconfirmed_terminal_retains_files_and_never_interrupts_unrelated(tmp_path, monkeypatch):
     monkeypatch.setattr(handler, "POLL_INTERVAL_SECONDS", 0.005)
     monkeypatch.setattr(handler, "CANCEL_GRACE_SECONDS", 0.06)
@@ -293,6 +306,7 @@ def test_unconfirmed_terminal_retains_files_and_never_interrupts_unrelated(tmp_p
     run(check())
 
 
+@posix_staging
 def test_ambiguous_post_is_not_retried_and_own_queue_entry_is_reconciled(tmp_path):
     async def check():
         comfy = Comfy(tmp_path)
@@ -306,6 +320,7 @@ def test_ambiguous_post_is_not_retried_and_own_queue_entry_is_reconciled(tmp_pat
     run(check())
 
 
+@posix_staging
 def test_task_cancellation_fails_closed_and_preserves_caller_session(tmp_path):
     async def check():
         comfy = Comfy(tmp_path)
@@ -323,6 +338,7 @@ def test_task_cancellation_fails_closed_and_preserves_caller_session(tmp_path):
     run(check())
 
 
+@posix_staging
 def test_legacy_images_are_owned_and_rewritten_without_overwriting_user_files(tmp_path):
     async def check():
         data = request(incoming=False)
@@ -340,6 +356,7 @@ def test_legacy_images_are_owned_and_rewritten_without_overwriting_user_files(tm
     run(check())
 
 
+@posix_staging
 def test_packed_image_is_rewritten_for_every_loader_that_names_it(tmp_path):
     async def check():
         data = request(incoming=False)
@@ -369,6 +386,7 @@ def test_input_names_with_spaces_and_symbols_are_accepted_but_empty_ones_are_not
         handler._validate_request(data)
 
 
+@posix_staging
 def test_media_can_target_an_input_name_with_spaces(tmp_path):
     async def check():
         data = request()
@@ -381,12 +399,21 @@ def test_media_can_target_an_input_name_with_spaces(tmp_path):
         sent = comfy.submitted[0]["prompt"]
         source = sent[ref["node_id"]]["inputs"]["input \u2795"][0]
         assert sent[source]["class_type"] == "MediaImportV1"
-        ref["input_name"] = ["not text"]
-        with pytest.raises(ValueError):
-            handler._validate_request(data)
     run(check())
 
 
+def test_media_input_name_that_is_not_text_is_rejected():
+    data = request()
+    ref = {**data["media"]["inputs"][0], "input_name": "input \u2795"}
+    data["media"]["inputs"].append(ref)
+    data["workflow"][ref["node_id"]]["inputs"]["input \u2795"] = None
+    handler._validate_request(data)
+    ref["input_name"] = ["not text"]
+    with pytest.raises(ValueError):
+        handler._validate_request(data)
+
+
+@posix_staging
 def test_url_input_uses_bounded_injected_downloader(tmp_path):
     async def check():
         data = request()
@@ -402,6 +429,7 @@ def test_url_input_uses_bounded_injected_downloader(tmp_path):
     run(check())
 
 
+@posix_staging
 def test_large_result_requires_publisher_and_validates_returned_transport(tmp_path, monkeypatch):
     monkeypatch.setattr(handler, "MAX_RESPONSE_JSON_BYTES", 100_000)
     async def check():
@@ -447,7 +475,7 @@ def test_staging_rejects_symlink_without_writing_or_submit(tmp_path):
     async def check():
         outside = tmp_path / "unrelated"
         outside.mkdir()
-        (tmp_path / "distributed-media-v1").symlink_to(outside, target_is_directory=True)
+        symlink_or_skip(outside, tmp_path / "distributed-media-v1", target_is_directory=True)
         comfy = Comfy(tmp_path)
         async with serve(comfy) as url:
             with pytest.raises(ValueError, match="symlink"):
@@ -457,6 +485,7 @@ def test_staging_rejects_symlink_without_writing_or_submit(tmp_path):
     run(check())
 
 
+@posix_staging
 def test_cleanup_preserves_other_runs_in_same_request_namespace(tmp_path):
     async def check():
         directory = tmp_path / "distributed-media-v1" / hashlib.sha256(b"request:1").hexdigest()
@@ -494,6 +523,7 @@ def test_input_total_limit_checked_before_downloader_or_submit(tmp_path):
     run(check())
 
 
+@posix_staging
 def test_output_total_limit_checked_before_fetch(tmp_path):
     def excessive(record):
         first = record["artifacts"][0]
@@ -518,6 +548,7 @@ def test_output_total_limit_checked_before_fetch(tmp_path):
     run(check())
 
 
+@posix_staging
 def test_partial_target_acceptance_is_not_reported_as_success(tmp_path):
     async def check():
         comfy = Comfy(tmp_path)
@@ -539,6 +570,7 @@ def exporter_file(root, *, name="a" * 32 + ".bin", payload=b"result bytes"):
     return path
 
 
+@posix_staging
 @pytest.mark.parametrize("mode", ["success", "corrupt", "oversized", "error", "interrupted", "partial"])
 def test_owned_export_cleanup_after_terminal_success_or_failure(tmp_path, mode):
     async def check():
@@ -567,6 +599,7 @@ def test_owned_export_cleanup_after_terminal_success_or_failure(tmp_path, mode):
     run(check())
 
 
+@posix_staging
 def test_omitted_temp_root_leaves_exporter_lifecycle_ownership(tmp_path):
     async def check():
         owned = exporter_file(tmp_path / "temp")
@@ -577,6 +610,7 @@ def test_omitted_temp_root_leaves_exporter_lifecycle_ownership(tmp_path):
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("mode", ["running", "unrelated"])
 def test_uncertain_exports_and_inputs_retained_without_interrupt(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(handler, "POLL_INTERVAL_SECONDS", 0.005)
@@ -599,6 +633,7 @@ def test_uncertain_exports_and_inputs_retained_without_interrupt(tmp_path, monke
 
 # The trusted temp_dir root itself is resolved once (it may be a volume symlink);
 # see test_serverless_media_hardening.py. Nothing below it is followed.
+@posix_staging
 @pytest.mark.parametrize("component", ["namespace", "request", "file"])
 def test_export_cleanup_never_traverses_symlinks(tmp_path, component):
     async def check():
@@ -617,6 +652,7 @@ def test_export_cleanup_never_traverses_symlinks(tmp_path, component):
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("mutation", [
     lambda r: r.update(request_id="other"),
     lambda r: r["binding"].update(collector_id="other"),
@@ -637,6 +673,7 @@ def test_unidentified_exports_are_not_deleted(tmp_path, mutation):
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("failure", ["required", "publish"])
 def test_publication_failures_cleanup_identified_exports(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(handler, "MAX_RESPONSE_JSON_BYTES", 100_000)
@@ -655,6 +692,7 @@ def test_publication_failures_cleanup_identified_exports(tmp_path, monkeypatch, 
     run(check())
 
 
+@posix_staging
 def test_repeated_cancel_drains_collection_before_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(handler, "MAX_RESPONSE_JSON_BYTES", 100_000)
     async def check():
@@ -686,6 +724,7 @@ def test_repeated_cancel_drains_collection_before_cleanup(tmp_path, monkeypatch)
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("cancel_caller", [False, True])
 def test_stubborn_publisher_teardown_is_bounded_and_retains_files(tmp_path, monkeypatch, cancel_caller):
     monkeypatch.setattr(handler, "MAX_RESPONSE_JSON_BYTES", 100_000)
@@ -734,6 +773,7 @@ def test_stubborn_publisher_teardown_is_bounded_and_retains_files(tmp_path, monk
     run(check())
 
 
+@posix_staging
 def test_export_replaced_during_collection_is_preserved(tmp_path):
     async def check():
         temp = tmp_path / "temp"
@@ -753,6 +793,7 @@ def test_export_replaced_during_collection_is_preserved(tmp_path):
 
 
 
+@posix_staging
 @pytest.mark.parametrize("status", ["success", "error"])
 def test_partial_history_cleans_only_valid_identified_exporters(tmp_path, status):
     async def check():
@@ -775,6 +816,7 @@ def test_partial_history_cleans_only_valid_identified_exporters(tmp_path, status
     run(check())
 
 
+@posix_staging
 def test_missing_history_exports_remain_lifecycle_owned(tmp_path):
     async def check():
         temp = tmp_path / "temp"
@@ -789,6 +831,7 @@ def test_missing_history_exports_remain_lifecycle_owned(tmp_path):
     run(check())
 
 
+@posix_staging
 @pytest.mark.parametrize("replacement", ["symlink", "directory", "hardlink"])
 def test_nonregular_or_linked_export_files_are_preserved(tmp_path, replacement):
     async def check():
@@ -814,6 +857,7 @@ def test_nonregular_or_linked_export_files_are_preserved(tmp_path, replacement):
 
 
 
+@posix_staging
 @pytest.mark.parametrize("shared", [False, True])
 def test_direct_exporter_input_prunes_only_obsolete_loader_ancestors(tmp_path, shared):
     async def check():

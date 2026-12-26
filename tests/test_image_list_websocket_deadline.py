@@ -11,6 +11,10 @@ from unittest.mock import patch
 import aiohttp
 from aiohttp import web
 
+# Only a ceiling so that a broken dispatch cannot hang the run. A loopback
+# connect in asyncio debug mode takes a large part of a second on a busy machine.
+HANG_GUARD = 10.0
+
 
 def _load_dispatch_module():
     module_path = Path(__file__).resolve().parents[1] / "api" / "orchestration" / "dispatch.py"
@@ -68,6 +72,7 @@ class WebsocketDispatchDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.received_payload = None
         self.dispatch_received = asyncio.Event()
         self.peer_finished = asyncio.Event()
+        self.client_done = asyncio.Event()
         self.irrelevant_messages_sent = 0
 
         app = web.Application()
@@ -82,6 +87,7 @@ class WebsocketDispatchDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.session = aiohttp.ClientSession()
 
     async def asyncTearDown(self):
+        self.client_done.set()
         await self.session.close()
         await self.runner.cleanup()
 
@@ -111,7 +117,8 @@ class WebsocketDispatchDeadlineTests(unittest.IsolatedAsyncioTestCase):
                     "prompt_id": "prompt-123",
                 })
                 if self.mode == "slow-close":
-                    await asyncio.sleep(0.15)
+                    # Leave the close unanswered until dispatch has returned.
+                    await self.client_done.wait()
             elif self.mode == "rejection":
                 await ws.send_json({
                     "type": "dispatch_ack",
@@ -164,7 +171,7 @@ class WebsocketDispatchDeadlineTests(unittest.IsolatedAsyncioTestCase):
     async def test_returns_matching_acknowledgement_prompt_id(self):
         self.mode = "success"
 
-        prompt_id = await self._dispatch(timeout=0.5)
+        prompt_id = await self._dispatch(timeout=HANG_GUARD)
 
         self.assertEqual(prompt_id, "prompt-123")
         received_payload = self.received_payload
@@ -177,35 +184,37 @@ class WebsocketDispatchDeadlineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_acknowledged_prompt_id_survives_slow_close(self):
         self.mode = "slow-close"
-        self.assertEqual(await self._dispatch(timeout=0.03), "prompt-123")
+        # The peer never answers the close: dispatch must give up on it and keep the ID.
+        self.assertEqual(await self._dispatch(timeout=3.0), "prompt-123")
 
     async def test_matching_rejection_preserves_worker_error_details(self):
         self.mode = "rejection"
 
         with self.assertRaisesRegex(RuntimeError, "Invalid prompt.*validation_error=.*node_errors="):
-            await self._dispatch(timeout=0.5)
+            await self._dispatch(timeout=HANG_GUARD)
 
     async def test_repeated_irrelevant_messages_do_not_reset_ack_deadline(self):
         self.mode = "no-ack"
         started = asyncio.get_running_loop().time()
 
         with self.assertRaisesRegex(RuntimeError, "submission status is ambiguous"):
-            await asyncio.wait_for(self._dispatch(timeout=0.12), timeout=0.5)
+            await asyncio.wait_for(self._dispatch(timeout=2.0), timeout=8.0)
 
         elapsed = asyncio.get_running_loop().time() - started
-        self.assertLess(elapsed, 0.5)
+        self.assertLess(elapsed, 8.0)
         self.assertGreaterEqual(self.irrelevant_messages_sent, 4)
-        await asyncio.wait_for(self.peer_finished.wait(), timeout=0.5)
+        await asyncio.wait_for(self.peer_finished.wait(), timeout=HANG_GUARD)
 
     async def test_outer_cancellation_propagates_and_closes_peer(self):
         self.mode = "wait-for-cancel"
-        task = asyncio.create_task(self._dispatch(timeout=2.0))
-        await asyncio.wait_for(self.dispatch_received.wait(), timeout=0.5)
+        # Longer than the waits below, so only the cancellation can end it in time.
+        task = asyncio.create_task(self._dispatch(timeout=3 * HANG_GUARD))
+        await asyncio.wait_for(self.dispatch_received.wait(), timeout=HANG_GUARD)
 
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=0.5)
-        await asyncio.wait_for(self.peer_finished.wait(), timeout=0.5)
+            await asyncio.wait_for(task, timeout=HANG_GUARD)
+        await asyncio.wait_for(self.peer_finished.wait(), timeout=HANG_GUARD)
 
 
 if __name__ == "__main__":

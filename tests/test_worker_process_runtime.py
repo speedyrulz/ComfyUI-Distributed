@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import os
@@ -133,6 +134,23 @@ _PARSE_ARGS = (
 )
 
 
+@contextlib.contextmanager
+def _working_directory(path):
+    # A real chdir: Windows' abspath asks the OS for the cwd, not os.getcwd().
+    previous = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+def _database_path(url):
+    # The path as ComfyUI reads it: SQLAlchemy 2.1 writes a drive colon as %3A.
+    assert url.startswith("sqlite:///"), url
+    return make_url(url).database
+
+
 class LaunchCommandBuilderTests(unittest.TestCase):
     def build_command(self, root, worker=None, runtime=None):
         builder = launch_builder_module.LaunchCommandBuilder()
@@ -193,8 +211,8 @@ class LaunchCommandBuilderTests(unittest.TestCase):
             database = first[first.index("--database-url") + 1]
             self.assertEqual(database, renamed[renamed.index("--database-url") + 1])
             self.assertNotEqual(database, second[second.index("--database-url") + 1])
-            self.assertTrue(database.startswith("sqlite:///" + root.as_posix() + "/"))
-            self.assertTrue(Path(database.removeprefix("sqlite:///")).parent.is_dir())
+            self.assertTrue(_database_path(database).startswith(root.as_posix() + "/"))
+            self.assertTrue(Path(_database_path(database)).parent.is_dir())
             self.assertNotIn("--disable-assets", first)
 
     def test_database_uses_effective_user_or_base_directory(self):
@@ -210,21 +228,22 @@ class LaunchCommandBuilderTests(unittest.TestCase):
                         "id": "worker-a", "port": 8190, "extra_args": extra_args,
                     })
                     database = cmd[cmd.index("--database-url") + 1]
-                    self.assertTrue(database.startswith("sqlite:///" + expected.as_posix() + "/"))
+                    self.assertTrue(_database_path(database).startswith(expected.as_posix() + "/"))
             cmd = self.build_command(root, runtime=Namespace(
                 database_url="sqlite:///master.db", user_directory=str(root / "runtime user"),
             ))
             database = cmd[cmd.index("--database-url") + 1]
-            self.assertTrue(database.startswith("sqlite:///" + (root / "runtime user").as_posix() + "/"))
+            self.assertTrue(_database_path(database).startswith((root / "runtime user").as_posix() + "/"))
             self.assertNotEqual(database, "sqlite:///master.db")
 
     def test_relative_database_directories_use_the_cwd_they_were_given_for(self):
         # Inherited paths belong to the master's cwd, extra_args to the worker's.
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "ComfyUI"
+            directory = Path(directory).resolve()  # the cwd is reported resolved
+            root = directory / "ComfyUI"
             root.mkdir()
             (root / "main.py").touch()
-            launcher = Path(directory) / "launcher"
+            launcher = directory / "launcher"
             launcher.mkdir()
             cases = [
                 (Namespace(database_url=None, user_directory="profiles"), "", launcher / "profiles"),
@@ -233,8 +252,7 @@ class LaunchCommandBuilderTests(unittest.TestCase):
                 (Namespace(database_url=None), "--base-directory data", root / "data/user"),
             ]
             for runtime, extra, expected in cases:
-                with self.subTest(runtime=runtime, extra=extra), \
-                     patch.object(os, "getcwd", return_value=str(launcher)):
+                with self.subTest(runtime=runtime, extra=extra), _working_directory(launcher):
                     cmd = self.build_command(root, {
                         "id": "worker-a", "port": 8190, "extra_args": extra,
                     }, runtime)
@@ -244,15 +262,17 @@ class LaunchCommandBuilderTests(unittest.TestCase):
     def test_inherited_relative_paths_are_resolved_in_the_masters_cwd(self):
         directories = ["base", "temp", "input", "output", "user", "models"]
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "ComfyUI"
+            directory = Path(directory).resolve()  # the cwd is reported resolved
+            root = directory / "ComfyUI"
             root.mkdir()
             (root / "main.py").touch()
-            launcher = Path(directory) / "launcher"
+            launcher = directory / "launcher"
+            launcher.mkdir()
             runtime = Namespace(
                 front_end_root="web", extra_model_paths_config=[["a.yaml", "b.yaml"], ["c.yaml"]],
                 **{f"{name}_directory": f"my_{name}" for name in directories},
             )
-            with patch.object(os, "getcwd", return_value=str(launcher)):
+            with _working_directory(launcher):
                 cmd = self.build_command(root, {
                     "id": "worker-a", "port": 8190, "extra_args": "--output-directory own",
                 }, runtime)
@@ -271,6 +291,8 @@ class LaunchCommandBuilderTests(unittest.TestCase):
             (root / "main.py").touch()
             for name in ["user?profile", "user%3Fprofile"]:
                 with self.subTest(name=name):
+                    if os.name == "nt" and "?" in name:
+                        self.skipTest("Windows file names cannot contain '?'")
                     user = root / name
                     runtime = Namespace(database_url=None, user_directory=str(user))
                     # SQLAlchemy 2.0 cannot round-trip '?' in a filename. Fail
@@ -323,7 +345,7 @@ class LaunchCommandBuilderTests(unittest.TestCase):
             databases = []
             for worker_id in ["../outside", "a/b", "a_b"]:
                 cmd = self.build_command(root, {"id": worker_id, "port": 8190})
-                path = Path(cmd[cmd.index("--database-url") + 1].removeprefix("sqlite:///"))
+                path = Path(_database_path(cmd[cmd.index("--database-url") + 1]))
                 self.assertTrue(path.is_relative_to(root / "user"))
                 databases.append(path)
             self.assertEqual(len(set(databases)), 3)
@@ -378,8 +400,10 @@ class LaunchCommandBuilderTests(unittest.TestCase):
             "extra_args": "--preview-method auto",
         }
 
+        main_py = os.path.join("/desktop/ComfyUI", "main.py")
+
         def fake_exists(path):
-            return path == "/desktop/ComfyUI/main.py"
+            return path == main_py
 
         with patch.dict(
             sys.modules,
@@ -388,7 +412,7 @@ class LaunchCommandBuilderTests(unittest.TestCase):
         ), patch.object(launch_builder_module.os.path, "exists", side_effect=fake_exists):
             cmd = builder.build_launch_command(worker_config, "/desktop/ComfyUI")
 
-        self.assertEqual(cmd[:2], ["/usr/bin/test-python", "/desktop/ComfyUI/main.py"])
+        self.assertEqual(cmd[:2], ["/usr/bin/test-python", main_py])
         self.assertIn("--listen", cmd)
         self.assertIn("127.0.0.1", cmd)
         self.assertIn("--base-directory", cmd)

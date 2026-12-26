@@ -72,9 +72,19 @@ def harness(monkeypatch):
         handler = importlib.import_module(PKG + ".serverless_bridge.handler")
         def forbidden(*args, **kwargs):
             raise AssertionError("Offline queue tests must not access a network or GPU")
+        # Windows has no native socketpair: the stdlib builds one by connecting
+        # over loopback, and every asyncio event loop there needs one.
+        real_connect = socket.socket.connect
+        pair_code = getattr(socket.socketpair, "__code__", None)
+
+        def connect(sock, address):
+            if pair_code is not None and sys._getframe(1).f_code is pair_code:
+                return real_connect(sock, address)
+            forbidden()
+
         monkeypatch.setattr(aiohttp, "ClientSession", forbidden)
         monkeypatch.setattr(socket, "create_connection", forbidden)
-        monkeypatch.setattr(socket.socket, "connect", forbidden)
+        monkeypatch.setattr(socket.socket, "connect", connect)
         monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
         monkeypatch.setattr(torch.cuda, "init", forbidden)
         monkeypatch.setattr(torch.cuda, "current_device", forbidden)
@@ -483,6 +493,8 @@ def test_legacy_no_worker_delegate_fallback_is_preserved(harness):
 
 def test_native_audio_compile_pack_serialized_input_cpu(harness, media_paths):
     """Exercise real PyAV + core PCM conversion, not a mocked packing result."""
+    if not hasattr(os, "O_DIRECTORY"):
+        pytest.skip("Serverless needs a POSIX master: audio files are read through directory descriptors")
     if os.environ.get("_MEDIA_QUEUE_CORE_TEST") != "1":
         core = os.environ.get("COMFYUI_SOURCE_ROOT")
         if not core:
@@ -492,7 +504,7 @@ def test_native_audio_compile_pack_serialized_input_cpu(harness, media_paths):
         env.pop("COMFYUI_SOURCE_ROOT", None)
         scratch = Path.home() / ".hermes/cache/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
-        env.update(_MEDIA_QUEUE_CORE_TEST="1", CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="",
+        env.update(_MEDIA_QUEUE_CORE_TEST="1", CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1",
                    PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(scratch))
         bootstrap = """
 import sys

@@ -12,7 +12,7 @@ def test_native_local_cache_retention():
     if not core:
         pytest.skip('Set COMFYUI_SOURCE_ROOT for CPU-only real-framework validation')
     helper = Path(__file__).parent / 'helpers' / 'local_cache_retention_check.py'
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', HIP_VISIBLE_DEVICES='')
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='-1', HIP_VISIBLE_DEVICES='-1')
     env.pop('PYTHONPATH', None)
     result = subprocess.run([sys.executable, str(helper), core], env=env,
                             text=True, capture_output=True, timeout=90)

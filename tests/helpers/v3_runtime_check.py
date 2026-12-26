@@ -30,7 +30,7 @@ import nodes
 import server
 import torch
 
-BASELINE = json.loads((ROOT / 'tests/fixtures/v1_node_contracts.json').read_text())
+BASELINE = json.loads((ROOT / 'tests/fixtures/v1_node_contracts.json').read_text(encoding='utf-8'))
 import comfy.samplers
 LIVE_COMBO_OPTIONS = {'sampler_name': comfy.samplers.KSampler.SAMPLERS,
                       'scheduler': comfy.samplers.KSampler.SCHEDULERS}
@@ -90,7 +90,7 @@ def check_saved_workflows(mapping):
     checked = 0
     occurrences = 0
     for path in sorted((ROOT / 'workflows').glob('*.json')):
-        workflow = json.loads(path.read_text())
+        workflow = json.loads(path.read_text(encoding='utf-8'))
         local_nodes = {node['id']: node for node in workflow['nodes']}
         for saved in workflow['nodes']:
             if saved['type'] not in mapping:

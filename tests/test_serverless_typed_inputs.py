@@ -131,7 +131,7 @@ if os.environ.get("_DISTRIBUTED_TYPED_INPUT_CORE_TEST") != "1":
         scratch.mkdir(parents=True, exist_ok=True)
         env.pop("PYTHONPATH", None)
         env.pop("COMFYUI_SOURCE_ROOT", None)
-        env.update(TMPDIR=str(scratch), CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="",
+        env.update(TMPDIR=str(scratch), CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1",
                    PYTHONDONTWRITEBYTECODE="1", _DISTRIBUTED_TYPED_INPUT_CORE_TEST="1")
         bootstrap = """
 import sys
@@ -157,11 +157,16 @@ raise SystemExit(pytest.main([sys.argv[2], '-q', '-p', 'no:cacheprovider']))
         print(result.stdout)
         assert result.returncode == 0, result.stdout + result.stderr
 else:
+    from helpers.platform_support import symlink_or_skip
     import av
     import numpy as np
     import torch
     from comfy_extras import nodes_audio
     from comfy_api.latest._input_impl.video_types import VideoFromFile
+
+    needs_posix_paths = pytest.mark.skipif(
+        not hasattr(os, "O_DIRECTORY"),
+        reason="Serverless needs a POSIX master: media files are read through directory descriptors")
 
     def wav_bytes(channels=2, sample_width=2, rate=22050, variant=0):
         values = np.array([-32768, -12001 + variant, -1, 0, 1, 8193, 32767] * channels,
@@ -179,6 +184,7 @@ else:
         assert artifact["byte_length"] == len(payload)
         return payload
 
+    @needs_posix_paths
     @pytest.mark.parametrize("root", ["input", "output", "temp"])
     @pytest.mark.parametrize("channels,width", [(1, 2), (2, 2), (2, 4)])
     def test_exact_native_audio_and_every_consumer_ref(paths, root, channels, width):
@@ -201,6 +207,7 @@ else:
                         {"node_id": "export", "input_name": "audio", "artifact_id": artifact["id"]}]
         assert workflow == before
 
+    @needs_posix_paths
     @pytest.mark.parametrize("root", ["input", "output", "temp"])
     def test_exact_video_bytes_without_container_decode(paths, root, monkeypatch):
         payload = b"opaque native video bytes\x00\xff"
@@ -225,6 +232,7 @@ else:
         assert vars(native)["_VideoFromFile__file"].getvalue() == payload
         assert workflow == before
 
+    @needs_posix_paths
     def test_content_dedupe_kind_separation_and_mixed_images(paths):
         data = wav_bytes()
         (paths["input"] / "a.wav").write_bytes(data)
@@ -245,15 +253,12 @@ else:
         second = graph(filename="b.wav [output]")
         assert run(second)[1][0]["id"] == artifacts[0]["id"]
 
+    @needs_posix_paths
     @pytest.mark.parametrize("kind", ["LoadAudio", "LoadVideo"])
     def test_path_rejections_and_per_file_bounds(paths, tmp_path, monkeypatch, kind):
         outside = tmp_path / "outside.wav"
         outside.write_bytes(wav_bytes())
-        (paths["input"] / "escape.wav").symlink_to(outside)
-        (paths["input"] / "dirlink").symlink_to(tmp_path, target_is_directory=True)
-        os.mkfifo(paths["input"] / "fifo.wav")
-        values = ["../outside.wav", str(outside), "escape.wav", "dirlink/outside.wav", "fifo.wav",
-                  "absent.wav", "tone.wav [unknown]", "https://example.com/a.wav", "input [temp]", "C:\\a.wav"]
+        values = ["../outside.wav", str(outside), "absent.wav", "tone.wav [unknown]", "https://example.com/a.wav", "input [temp]", "C:\\a.wav"]
         for value in values:
             with pytest.raises(ValueError):
                 run(graph(kind, value))
@@ -262,6 +267,25 @@ else:
         with pytest.raises(ValueError, match="limit|size"):
             run(graph(kind, "large.wav"))
 
+    @needs_posix_paths
+    @pytest.mark.parametrize("kind", ["LoadAudio", "LoadVideo"])
+    def test_link_escapes_are_rejected(paths, tmp_path, kind):
+        outside = tmp_path / "outside.wav"
+        outside.write_bytes(wav_bytes())
+        symlink_or_skip(outside, paths["input"] / "escape.wav")
+        symlink_or_skip(tmp_path, paths["input"] / "dirlink", target_is_directory=True)
+        for value in ("escape.wav", "dirlink/outside.wav"):
+            with pytest.raises(ValueError):
+                run(graph(kind, value))
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="Windows has no FIFO files")
+    @pytest.mark.parametrize("kind", ["LoadAudio", "LoadVideo"])
+    def test_fifo_input_is_rejected(paths, kind):
+        os.mkfifo(paths["input"] / "fifo.wav")
+        with pytest.raises(ValueError):
+            run(graph(kind, "fifo.wav"))
+
+    @needs_posix_paths
     def test_aggregate_decoded_budget_and_duplicate_not_double_charged(paths, monkeypatch):
         payload = wav_bytes()
         (paths["input"] / "a.wav").write_bytes(payload)
@@ -311,6 +335,7 @@ else:
             packer._decode_audio(b"input", 799)
         frame.to_ndarray.assert_not_called()
 
+    @needs_posix_paths
     def test_audio_rejects_empty_invalid_and_channel_or_rate_drift(paths, monkeypatch):
         (paths["input"] / "bad.wav").write_bytes(b"not audio")
         with pytest.raises(ValueError):

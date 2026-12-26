@@ -15,6 +15,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+# The child drives serverless_bridge.handler, which runs only in the Linux endpoint container.
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"),
+                    reason="media staging needs POSIX directory descriptors and O_NOFOLLOW")
 def test_typed_media_end_to_end_cpu():
     configured = os.environ.get("COMFYUI_SOURCE_ROOT")
     if configured is None:
@@ -29,7 +32,7 @@ def test_typed_media_end_to_end_cpu():
     env = dict(os.environ)
     for name in ("PYTHONPATH", "COMFYUI_SOURCE_ROOT"):
         env.pop(name, None)
-    env.update(CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="",
+    env.update(CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1", ROCR_VISIBLE_DEVICES="",
                PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0", COMFYUI_IS_WORKER="1",
                OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with tempfile.TemporaryDirectory(prefix="media-e2e-", dir=scratch) as run_root:

@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 from aiohttp import ClientSession, web
 
+from helpers.platform_support import symlink_or_skip
+
 _REPO = Path(__file__).resolve().parents[1]
 _PACKAGE = "dist_model_receiver_testpkg"
 
@@ -96,7 +98,7 @@ class ReceiverTestCase(unittest.IsolatedAsyncioTestCase):
             known.clear()
 
     def folder(self, name):
-        path = os.path.join(self.base, name)
+        path = os.path.normpath(os.path.join(self.base, name))
         os.makedirs(path, exist_ok=True)
         return path
 
@@ -111,7 +113,8 @@ class ReceiverTestCase(unittest.IsolatedAsyncioTestCase):
             return file.read()
 
     def files(self, folder=None):
-        return sorted(os.path.relpath(os.path.join(directory, name), folder or self.base)
+        """Every file below a folder, written with "/" on every system."""
+        return sorted(os.path.relpath(os.path.join(directory, name), folder or self.base).replace(os.sep, "/")
                       for directory, _folders, names in os.walk(folder or self.base) for name in names)
 
     def advance(self, seconds):
@@ -496,22 +499,25 @@ class PlaceTests(ReceiverTestCase):
 
     async def test_nothing_goes_near_custom_nodes(self):
         inside = self.folder("custom_nodes/pack/models")
-        os.symlink(self.folder("custom_nodes/pack"), os.path.join(self.base, "alias"))
-        for root in (inside, self.base, self.folder("custom_nodes"), os.path.join(self.base, "alias")):
+        for root in (inside, self.base, self.folder("custom_nodes")):
             self.fp.folder_names_and_paths["x"] = ([root], set())
             with self.subTest(root):
                 self.assertEqual(await self.refusal(folder="x"), "folder")
+        with self.subTest("a link into custom_nodes"):
+            symlink_or_skip(self.folder("custom_nodes/pack"), os.path.join(self.base, "alias"))
+            self.fp.folder_names_and_paths["x"] = ([os.path.join(self.base, "alias")], set())
+            self.assertEqual(await self.refusal(folder="x"), "folder")
         self.fp.folder_names_and_paths["x"] = ([inside, self.root], set())
         self.assertEqual((await self.check(file_info(folder="x")))[0]["into"], self.root)
 
     async def test_links(self):
         outside = self.folder("outside")
-        os.symlink(outside, os.path.join(self.root, "sub"))
-        os.symlink(outside, os.path.join(self.second, "sub"))
+        symlink_or_skip(outside, os.path.join(self.root, "sub"))
+        symlink_or_skip(outside, os.path.join(self.second, "sub"))
         self.assertEqual(await self.refusal(name="sub/m.sft"), "link")
         self.assertEqual(await self.refusal(name="sub/new/m.sft"), "link")
         # A linked model folder is the user's own choice.
-        os.symlink(outside, os.path.join(self.base, "linked"))
+        symlink_or_skip(outside, os.path.join(self.base, "linked"))
         self.fp.folder_names_and_paths["x"] = ([os.path.join(self.base, "linked")], set())
         self.assertEqual((await self.send(model(), "new/m.sft", folder="x"))["state"], "done")
         self.assertEqual(self.files(outside), ["new/m.sft"])
@@ -519,12 +525,12 @@ class PlaceTests(ReceiverTestCase):
     async def test_a_link_placed_after_the_start(self):
         outside = self.folder("outside")
         session, _ = await self.start(file_info("sub/m.sft"))
-        os.symlink(outside, os.path.join(self.root, "sub"))
+        symlink_or_skip(outside, os.path.join(self.root, "sub"))
         self.assertRefused(await self.op(session, "piece", model()), "link")
         session, answer = await self.start(file_info("n.sft"))
         self.assertEqual(answer["state"], "receiving")
         victim = self.write(os.path.join(outside, "victim"), b"precious")
-        os.symlink(victim, session.transfer.part)
+        symlink_or_skip(victim, session.transfer.part)
         self.assertEqual((await self.op(session, "piece", model()))["received"], 300)  # the link itself is replaced
         self.assertEqual(self.files(outside), ["victim"])
         self.assertEqual(self.read(victim), b"precious")
@@ -532,13 +538,16 @@ class PlaceTests(ReceiverTestCase):
     async def test_existing_names(self):
         self.write(os.path.join(self.second, "same.sft"), model())
         self.write(os.path.join(self.second, "other.sft"), b"other")
-        os.symlink("nowhere", os.path.join(self.root, "dangling.sft"))
         os.makedirs(os.path.join(self.root, "folder.sft"))
-        found = await self.check(*(file_info(f"{name}.sft") for name in ("same", "other", "dangling", "folder", "new")))
-        self.assertEqual([f.get("code") for f in found],
-                         ["exists", "exists_different", "exists_different", "exists_different", None])
-        for name in ("other", "dangling", "folder"):
+        found = await self.check(*(file_info(f"{name}.sft") for name in ("same", "other", "folder", "new")))
+        self.assertEqual([f.get("code") for f in found], ["exists", "exists_different", "exists_different", None])
+        for name in ("other", "folder"):
             self.assertRefused((await self.start(file_info(f"{name}.sft")))[1], "exists_different")
+
+    async def test_a_dangling_link_is_an_existing_name(self):
+        symlink_or_skip("nowhere", os.path.join(self.root, "dangling.sft"))
+        self.assertEqual((await self.check(file_info("dangling.sft")))[0].get("code"), "exists_different")
+        self.assertRefused((await self.start(file_info("dangling.sft")))[1], "exists_different")
 
     async def test_the_first_folder_with_room_and_old_names_last(self):
         self.assertEqual((await self.check(file_info()))[0]["into"], self.root)
@@ -759,7 +768,7 @@ class NoOverwriteTests(ReceiverTestCase):
             self.write(path, b"mine")
 
         def dangling(path):
-            os.symlink("nowhere", path)
+            symlink_or_skip("nowhere", path)
 
         for links in (True, False):
             for appear in (file, dangling):
@@ -768,7 +777,9 @@ class NoOverwriteTests(ReceiverTestCase):
                     session, _ = await self.start()
                     await self.op(session, "piece", model())
                     appear(path)
-                    with patch.object(receiver.os, "link", os.link if links else self.no_links):
+                    # Without links means the other systems' way of naming, on Windows too.
+                    with patch.object(receiver, "_WINDOWS", receiver._WINDOWS and links), \
+                            patch.object(receiver.os, "link", os.link if links else self.no_links):
                         answer = await self.finish(session, model())
                     self.assertEqual((answer["state"], answer["code"]), ("failed", "exists_different"))
                     self.assertEqual(os.listdir(self.root), ["m.safetensors"])  # the part is gone
@@ -779,17 +790,21 @@ class NoOverwriteTests(ReceiverTestCase):
                     os.unlink(path)
 
     async def test_without_hard_links(self):
-        with patch.object(receiver.os, "link", self.no_links):
+        # Windows never links (see below), so its branch is switched off to reach this one.
+        with patch.object(receiver, "_WINDOWS", False), patch.object(receiver.os, "link", self.no_links):
             self.assertEqual((await self.send(model()))["state"], "done")
         self.assertEqual(self.read(self.root, "m.safetensors"), model())
         self.assertEqual(self.files(), ["models/checkpoints/m.safetensors"])
 
     async def test_a_rename_that_fails_leaves_no_empty_file(self):
-        with patch.object(receiver.os, "link", self.no_links), \
-                patch.object(receiver.os, "replace", side_effect=OSError(errno.EIO, "drive dropped")):
-            self.assertEqual((await self.send(model()))["code"], "write")
-        self.assertFalse(os.path.exists(os.path.join(self.root, "m.safetensors")))
-        self.assertEqual((await self.send(model()))["state"], "done")  # the part was kept
+        for windows, call in ((False, "replace"), (True, "rename")):
+            name = f"{call}.safetensors"
+            with self.subTest(call):
+                with patch.object(receiver, "_WINDOWS", windows), patch.object(receiver.os, "link", self.no_links), \
+                        patch.object(receiver.os, call, side_effect=OSError(errno.EIO, "drive dropped")):
+                    self.assertEqual((await self.send(model(), name))["code"], "write")
+                self.assertFalse(os.path.exists(os.path.join(self.root, name)))
+                self.assertEqual((await self.send(model(), name))["state"], "done")  # the part was kept
 
     async def test_a_rename_that_works_but_reports_an_error_loses_nothing(self):
         real = os.replace
@@ -798,7 +813,8 @@ class NoOverwriteTests(ReceiverTestCase):
             real(part, final)
             raise OSError(errno.EIO, "drive dropped")
 
-        with patch.object(receiver.os, "link", self.no_links), patch.object(receiver.os, "replace", late):
+        with patch.object(receiver, "_WINDOWS", False), patch.object(receiver.os, "link", self.no_links), \
+                patch.object(receiver.os, "replace", late):
             await self.send(model())
         self.assertEqual(self.read(self.root, "m.safetensors"), model())
 
@@ -890,15 +906,17 @@ class CancelTests(ReceiverTestCase):
             with self.subTest(where):
                 session, _ = await self.start()
                 await self.op(session, "piece", model())
-                hold = asyncio.Event()
+                hold, held = asyncio.Event(), asyncio.Event()
                 loop, real_compare, real_sync = asyncio.get_running_loop(), receiver._compare, os.fsync
 
                 async def compare(transfer):
+                    held.set()
                     await hold.wait()
                     await real_compare(transfer)
 
                 def sync(number):
-                    asyncio.run_coroutine_threadsafe(hold.wait(), loop).result(5)
+                    loop.call_soon_threadsafe(held.set)
+                    asyncio.run_coroutine_threadsafe(hold.wait(), loop).result(30)
                     real_sync(number)
 
                 small_steps = patch.object(receiver, "HASH_STEP", 100)
@@ -906,7 +924,7 @@ class CancelTests(ReceiverTestCase):
                     else patch.object(receiver.os, "fsync", sync)
                 with patcher, small_steps:
                     await self.op(session, "finish", {"sha256": sha(model())})
-                    await asyncio.sleep(0.05)
+                    await asyncio.wait_for(held.wait(), 30)  # the check has got as far as this case needs
                     self.assertEqual((await self.op(session, "cancel"))["state"], "checking")
                     self.assertRefused((await self.start())[1], "busy")
                     hold.set()
@@ -944,13 +962,18 @@ class CleanUpTests(ReceiverTestCase):
                 self.old(os.path.join(self.root, "a" * 32 + ".distributed-part")),
                 self.old(os.path.join(self.root, part + ".sft")), self.old(os.path.join(self.root, "m.sft")),
                 self.old(os.path.join(self.base, "custom_nodes", part))]
-        victim = self.old(os.path.join(self.base, "victim"))
-        link = os.path.join(self.root, f".{'c' * 32}.distributed-part")
-        os.symlink(victim, link)
-        os.utime(link, (0, 0), follow_symlinks=False)
         receiver.clean_old_parts()
         self.assertEqual([p for p in gone if os.path.exists(p)], [])
-        self.assertEqual([p for p in stay + [victim, link] if not os.path.exists(p)], [])
+        self.assertEqual([p for p in stay if not os.path.exists(p)], [])
+
+    async def test_a_link_with_the_name_of_a_part_stays(self):
+        victim = self.old(os.path.join(self.base, "victim"))
+        link = os.path.join(self.root, f".{'c' * 32}.distributed-part")
+        symlink_or_skip(victim, link)
+        if os.utime in os.supports_follow_symlinks:  # otherwise the link is new, and would stay anyway
+            os.utime(link, (0, 0), follow_symlinks=False)
+        receiver.clean_old_parts()
+        self.assertEqual([p for p in (victim, link) if not os.path.exists(p)], [])
 
     async def test_a_start_cleans_its_folder_but_not_its_own_part(self):
         data = model(3 * MB)

@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image
 
+from helpers.platform_support import symlink_or_skip
+
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "api" / "orchestration" / "serverless_media.py"
 
@@ -190,7 +192,7 @@ class ServerlessMediaInputTests(unittest.IsolatedAsyncioTestCase):
         outside = Path(self.tempdir.name).parent / "linked-outside.png"
         outside.write_bytes(png_bytes())
         self.addCleanup(lambda: outside.unlink(missing_ok=True))
-        (self.paths.input / "link.png").symlink_to(outside)
+        symlink_or_skip(outside, self.paths.input / "link.png")
         workflow = {"1": {"class_type": "LoadImage", "inputs": {"image": "link.png"}}}
 
         with self.assertRaises(media.ServerlessMediaError):

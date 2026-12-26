@@ -30,8 +30,8 @@ def bootstrap():
         raise SystemExit("Use test_media_end_to_end.py with explicit COMFYUI_SOURCE_ROOT")
     core, run_root = (Path(value).resolve() for value in sys.argv[1:])
     assert run_root.is_dir() and run_root != core and not run_root.is_relative_to(core)
-    for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
-        assert os.environ.get(name) == "", f"CPU isolation missing: {name}"
+    for name, hidden in (("CUDA_VISIBLE_DEVICES", "-1"), ("HIP_VISIBLE_DEVICES", "-1"), ("ROCR_VISIBLE_DEVICES", "")):
+        assert os.environ.get(name) == hidden, f"CPU isolation missing: {name}"
     assert not any(name in sys.modules for name in ("torch", "execution", "folder_paths"))
     sys.path.insert(0, str(core))
     import comfy.cli_args
