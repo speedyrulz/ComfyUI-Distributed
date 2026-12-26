@@ -965,18 +965,48 @@ class CleanUpTests(ReceiverTestCase):
         receiver.clean_old_parts()
         self.assertEqual(len(self.files()), 1)
 
+    async def test_a_part_goes_when_its_master_never_came_back(self):
+        data = model(3 * MB)
+        session, _ = await self.start(file_info(size=len(data)))
+        await self.op(session, "piece", data[:MB])
+        transfer = session.transfer
+        os.utime(transfer.part, (0, 0))
+        transfer.seen -= receiver.PART_SECONDS - 60
+        receiver.clean_old_parts()
+        self.assertTrue(os.path.exists(transfer.part))
+        transfer.seen -= 120
+        receiver.clean_old_parts()
+        self.assertFalse(os.path.exists(transfer.part))
+        self.assertEqual(transfer.state, "receiving")  # nothing else has cleared it away
+        # The same file can still be sent, from its beginning.
+        _, answer = await self.start(file_info(size=len(data)))
+        self.assertEqual((answer["state"], answer["received"]), ("receiving", 0))
+
 
 class StartUpTests(ReceiverTestCase):
-    def lines(self, environment):
+    def lines(self, environment, clean_result=None):
+        class Stop(Exception):
+            pass
+
         class Now:
             def __init__(self, target, **_options):
-                self.start = target
+                self.target = target
+
+            def start(self):
+                try:
+                    self.target()
+                except Stop:
+                    pass
         printed = []
         with patch.dict(os.environ, environment), patch.object(receiver, "log", printed.append), \
-                patch.object(receiver.threading, "Thread", Now), patch.object(receiver.time, "sleep"), \
-                patch.object(receiver, "clean_old_parts") as clean:
+                patch.object(receiver.threading, "Thread", Now), \
+                patch.object(receiver.time, "sleep", side_effect=[None, None, None, Stop]) as sleep, \
+                patch.object(receiver, "clean_old_parts", side_effect=clean_result) as clean:
             receiver.start_receiving()
         self.assertNotIn(SECRET, "".join(printed))
+        if clean.called:
+            self.assertEqual([call.args[0] for call in sleep.call_args_list],
+                             [receiver.CLEAN_DELAY_SECONDS] + [receiver.CLEAN_EVERY_SECONDS] * 3)
         return printed, clean.call_count
 
     def test_one_line_says_on_or_why_not(self):
@@ -993,8 +1023,13 @@ class StartUpTests(ReceiverTestCase):
                 printed, cleaned = self.lines(environment)
                 self.assertEqual(len(printed), 1)
                 self.assertIn(words, printed[0])
-                self.assertEqual(cleaned, int("is on" in printed[0]))
+                self.assertEqual(cleaned, 3 if "is on" in printed[0] else 0)
         self.assertEqual(self.lines({mt.ACCEPT_VARIABLE: " "}), ([], 0))
+
+    def test_cleaning_goes_on_after_an_error(self):
+        with patch.object(receiver, "_log_sometimes") as logged:
+            self.assertEqual(self.lines({}, [OSError("disk away"), None, None])[1], 3)
+        logged.assert_called_once()
 
 
 if __name__ == "__main__":
