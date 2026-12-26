@@ -970,8 +970,9 @@ class CleanUpTests(ReceiverTestCase):
         victim = self.old(os.path.join(self.base, "victim"))
         link = os.path.join(self.root, f".{'c' * 32}.distributed-part")
         symlink_or_skip(victim, link)
-        if os.utime in os.supports_follow_symlinks:  # otherwise the link is new, and would stay anyway
-            os.utime(link, (0, 0), follow_symlinks=False)
+        if os.utime not in os.supports_follow_symlinks:
+            self.skipTest("a link cannot be made old here, and a new one would stay anyway")
+        os.utime(link, (0, 0), follow_symlinks=False)
         receiver.clean_old_parts()
         self.assertEqual([p for p in (victim, link) if not os.path.exists(p)], [])
 
