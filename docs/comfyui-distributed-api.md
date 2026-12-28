@@ -358,7 +358,7 @@ Callers share one probe per worker, and a result under 0.8 seconds old is reused
 | `retried` | `failed` | It was lost, and its images were rendered elsewhere; or it came back and sent them after all. |
 | `no_result` | `failed` | The run stopped waiting for its result. |
 | `worker_error` | `failed` | Its run failed. |
-| `image_size` | `failed` | Its image for an Ultimate SD Upscale has another size or batch count than the master's, so it rendered no tiles. |
+| `image_size` | `failed` | Its image for an Ultimate SD Upscale has another size or batch count than the master's, or its batch is empty, so it rendered no tiles. |
 
 - `message` — plain text of up to 300 characters. For `rejected` and `worker_error` it can include the worker's own error text, so show it as text, not markup.
 - `models`, `models_total` — only for `missing_models`: up to 50 entries, and the full count. `folder` is the model folder, or `null` unless exactly one folder on the master has the file. `on_master` says whether the master offers the value.
@@ -478,7 +478,7 @@ The panel uses these routes; scripts can call them too. Bodies are JSON.
 - `GET /distributed/tunnel/status`, `POST /distributed/tunnel/start`, `POST /distributed/tunnel/stop` — the master's Cloudflare tunnel. Start sets the master's host to the tunnel address; stop puts the previous host back.
 - `POST /distributed/serverless/test` and `POST /distributed/serverless/cancel` — `{"worker_id": "..."}`. Test checks the saved endpoint's health and API key without running inference; cancel requests cancellation of this master's jobs on that endpoint. Status and recovery routes are in [Serverless workers](serverless-workers.md#reconcile-or-acknowledge-recovery).
 - `GET /distributed/queue_status/{job_id}` — `{"exists": ..., "job_id": ...}` for an Ultimate SD Upscale tile job.
-- `POST /distributed/request_image` — how an upscale worker asks the master for its next tile: `{"worker_id": "...", "multi_job_id": "...", "image_shape"?: [batch, height, width]}`. The answer has `tile_idx`, which is `null` when there is nothing to render. If `image_shape` is not that of the master's image, `tile_idx` is `null` and `refused` says why. Without a usable `image_shape` (an older worker) the size is not checked.
+- `POST /distributed/request_image` — how an upscale worker asks the master for its next tile: `{"worker_id": "...", "multi_job_id": "...", "image_shape"?: [batch, height, width]}`. The answer has `tile_idx`, which is `null` when there is nothing to render. If `image_shape` is not that of the master's image, or is not usable (an empty batch, for example), `tile_idx` is `null` and `refused` says why. Without `image_shape` (an older worker) the size is not checked.
 
 ## Settings without a panel control
 
