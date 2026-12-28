@@ -326,12 +326,27 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
                                  ["image_size", "failed", reason])
                 self.assertEqual((await self._ask_again("w2", image_shape=[2, 256, 384]))["tile_idx"], 4)
 
-    async def test_only_a_size_that_is_known_and_different_is_refused(self):
+    async def test_a_worker_without_a_usable_image_gets_no_tile(self):
+        empty = "it has no image to upscale (an empty batch)"
+        cases = [([0, 256, 384], empty), ([0, 0, 0], empty)] + [
+            (shape, f"the size of its image to upscale is not usable: {shape!r}")
+            for shape in (None, [], "2x256x384", {"height": 1}, [1, 1], [1, 1, 1, 3], ["1", "1", "1"],
+                          [1, 1, None], [1.5, 1, 1], [True, 1, 1], [-1, 1, 1], [[1], 1, 1])]
+        self.addCleanup(usdu_routes.run_notices.reset)
+        for shape, reason in cases:
+            for expected in ((2, 256, 384), ()):
+                with self.subTest(shape=shape, expected=expected):
+                    usdu_routes.run_notices.reset()
+                    answer = await self._ask_with_size(shape, expected=expected)
+                    self.assertEqual(answer, {"tile_idx": None, "refused": reason})
+                    job = self.sized_job
+                    self.assertEqual((job.pending_tasks.qsize(), job.assigned_to_workers["w1"], list(job.worker_status)),
+                                     (1, [], ["w2"]))
+                    self.assertEqual(usdu_routes.run_notices.snapshot()["w1"]["message"], reason)
+
+    async def test_an_equal_or_unknown_size_is_not_refused(self):
         usdu_routes.run_notices.reset()
-        for shape in ([2, 256, 384], None, [], "2x256x384", {"height": 1}, [1, 1], [1, 1, 1, 3], ["1", "1", "1"],
-                      [1, 1, None], [1.5, 1, 1], [True, 1, 1], [0, 0, 0], [-1, 1, 1], [[1], 1, 1]):
-            with self.subTest(shape=shape):
-                self.assertEqual((await self._ask_with_size(shape))["tile_idx"], 4)
+        self.assertEqual((await self._ask_with_size([2, 256, 384]))["tile_idx"], 4)
         self.sized_job.pending_tasks.put_nowait(5)
         self.assertEqual((await self._ask_again())["tile_idx"], 5)  # an older worker: no such field
         self.assertEqual((await self._ask_with_size([1, 1, 1], expected=()))["tile_idx"], 4)

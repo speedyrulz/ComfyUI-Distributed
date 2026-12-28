@@ -233,13 +233,21 @@ async def submit_image_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 
-def _wrong_size(expected, shape):
+def _wrong_size(expected, data):
     """Why a worker with an image of this [batch, height, width] must not render, or None.
 
-    Older workers send no size; an unusable one counts as none.
+    Older workers send no size and are not checked. An unusable one, such as the empty
+    batch of an Image Batch Divider with too few images, is never right.
     """
-    if (not expected or not isinstance(shape, list) or len(shape) != 3
-            or not all(type(value) is int and value > 0 for value in shape) or tuple(shape) == expected):
+    if 'image_shape' not in data:
+        return None
+    shape = data['image_shape']
+    if (not isinstance(shape, list) or len(shape) != 3
+            or not all(type(value) is int and value >= 0 for value in shape)):
+        return f"the size of its image to upscale is not usable: {shape!r:.100}"
+    if 0 in shape:
+        return "it has no image to upscale (an empty batch)"
+    if not expected or tuple(shape) == expected:
         return None
     describe = "{2}x{1}, batch of {0}".format
     return f"its image to upscale is {describe(*shape)}, but the master's is {describe(*expected)}"
@@ -270,7 +278,7 @@ async def request_image_endpoint(request):
                     pending_queue = job_data.pending_images
                 elif isinstance(job_data, TileJobState):
                     pending_queue = job_data.pending_tasks
-                    refused = _wrong_size(job_data.image_shape, data.get('image_shape'))
+                    refused = _wrong_size(job_data.image_shape, data)
                     if refused:
                         log(f"USDU Dist: Worker {worker_id} gets no tiles: {refused}")
                         job_data.worker_status.pop(worker_id, None)  # nothing to wait for

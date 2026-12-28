@@ -238,6 +238,8 @@ class WorkerFailureTests(_FailureTest):
             except BaseException as exc:  # noqa: BLE001 - checked by the test
                 errors[worker_id] = exc
 
+        # An earlier run closed this job id: a worker that asks before the master opens it again would leave.
+        self.h.prompt_server.__dict__.pop("distributed_finished_tile_jobs", None)
         started = time.monotonic()
         threads = [threading.Thread(target=body, args=(name,), daemon=True) for name in ("", *workers)]
         for thread in threads:
@@ -361,6 +363,15 @@ class WorkerFailureTests(_FailureTest):
         self.job.image_shape = (1, 32, 32 * TILES)
         image = self._run_node("w1", 2, self._failing_sampler(AssertionError("rendered")), ("w1", "w2"))
         self.assertEqual(image.shape[0], 2)
+        self.assertEqual((self.rendered, self.submissions), ([], [("w1", 0, True)]))
+        self._drain()
+        self.assertEqual((self._pending(), list(self.job.worker_status)), (list(range(TILES)), ["w2"]))
+
+    def test_a_worker_with_an_empty_batch_renders_nothing_and_ends_normally(self):
+        # Image Batch Divider gives an empty batch when a worker has fewer images than parts.
+        self._open_job(1, ("w1", "w2"))
+        image = self._run_node("w1", 0, self._failing_sampler(AssertionError("rendered")), ("w1", "w2"))
+        self.assertEqual(image.shape[0], 0)
         self.assertEqual((self.rendered, self.submissions), ([], [("w1", 0, True)]))
         self._drain()
         self.assertEqual((self._pending(), list(self.job.worker_status)), (list(range(TILES)), ["w2"]))
