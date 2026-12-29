@@ -71,6 +71,11 @@ def _load_job_routes_module():
     utils_pkg.__path__ = []
     sys.modules[f"{package_name}.utils"] = utils_pkg
     _register_real_transfer_codec(package_name, utils_pkg)
+    limits_spec = importlib.util.spec_from_file_location(
+        f"{package_name}.utils.result_images", Path(__file__).resolve().parents[2] / "utils" / "result_images.py")
+    limits_module = importlib.util.module_from_spec(limits_spec)
+    limits_spec.loader.exec_module(limits_module)
+    sys.modules[limits_spec.name] = limits_module
     _register_real_media_paths(package_name, utils_pkg)
 
     # aiohttp.web stub

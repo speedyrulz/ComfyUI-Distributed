@@ -1,9 +1,7 @@
 import asyncio
-import io
 import time
 
 from aiohttp import web
-from PIL import Image
 import server
 
 from ..upscale.job_models import BaseJobState, ImageJobState, TileJobState
@@ -13,6 +11,7 @@ from ..upscale.payload_parsers import _parse_tiles_from_form
 from ..utils.config import load_config
 from ..utils.logging import debug_log, log
 from ..utils.network import handle_api_error
+from ..utils.result_images import open_result_png
 from .orchestration import run_notices
 
 
@@ -21,9 +20,9 @@ def _decode_full_image_sync(file_field):
     if not hasattr(file_field, "file"):
         raise ValueError("full_image: expected a file part")
     try:
-        with Image.open(io.BytesIO(file_field.file.read())) as img:
+        with open_result_png(file_field.file.read()) as img:
             return img.convert("RGB")
-    except (OSError, Image.DecompressionBombError) as exc:
+    except Exception as exc:
         raise ValueError(f"full_image: not a readable image ({exc})") from None
 
 

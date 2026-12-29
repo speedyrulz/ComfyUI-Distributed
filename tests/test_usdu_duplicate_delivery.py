@@ -144,6 +144,7 @@ def _build():
     stubs[f"{PKG}.upscale.payload_parsers"] = parsers_mod
 
     with patch.dict(sys.modules, stubs):
+        sys.modules[f"{PKG}.utils.result_images"] = _load("utils.result_images", "utils/result_images.py", stubs)
         job_models = _load("upscale.job_models", "upscale/job_models.py", stubs)
         sys.modules[f"{PKG}.upscale.job_models"] = job_models
         stubs[f"{PKG}.upscale"].speculative = _load("upscale.speculative", "upscale/speculative.py", stubs)

@@ -204,7 +204,7 @@ def decode_image_frame(data, expected_size=None):
     from its header, before any pixels are decoded.
     """
     try:
-        with Image.open(io.BytesIO(data)) as img:
+        with Image.open(io.BytesIO(data), formats=[f.upper() for f in IMAGE_FORMATS]) as img:
             if expected_size is not None and tuple(img.size) != tuple(expected_size):
                 raise TransferCodecError(
                     f"decoded frame is {img.size[0]}x{img.size[1]}, "

@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 try:
     from PIL import Image as PILImage
@@ -14,12 +15,17 @@ except ImportError:
 
 
 def _load_payload_parsers_module():
-    # payload_parsers.py has no relative imports; only stdlib + PIL
-    module_path = Path(__file__).resolve().parents[1] / "upscale" / "payload_parsers.py"
-    spec = importlib.util.spec_from_file_location("upscale_payload_parsers", module_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec is not None and spec.loader is not None
-    spec.loader.exec_module(module)
+    package = "dist_payload_parsers_testpkg"
+    for name in ("", ".utils", ".upscale"):
+        sys.modules[package + name] = types.ModuleType(package + name)
+        sys.modules[package + name].__path__ = []
+    for name in ("utils.result_images", "upscale.payload_parsers"):
+        module_path = Path(__file__).resolve().parents[1] / f"{name.replace('.', '/')}.py"
+        spec = importlib.util.spec_from_file_location(f"{package}.{name}", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
     return module
 
 
@@ -83,6 +89,34 @@ def _make_form(n_tiles, *, padding=None, extra_meta=None, image_color=(128, 64, 
 
 @unittest.skipUnless(PIL_AVAILABLE, "PIL not installed")
 class ParseTilesFromFormTests(unittest.TestCase):
+
+    # --- limits ---
+
+    def test_only_png_tiles_are_read(self):
+        for name in ("BMP", "TIFF", "GIF", "JPEG"):
+            with self.subTest(format=name):
+                buf = io.BytesIO()
+                PILImage.new("RGB", (8, 8)).save(buf, format=name)
+                form = _make_form(1)
+                form["tile_0"] = _MockFileField(buf.getvalue())
+                with self.assertRaisesRegex(ValueError, "Invalid image data for tile 0"):
+                    pp._parse_tiles_from_form(form)
+
+    def test_the_tiles_of_one_request_share_a_pixel_limit(self):
+        with patch.object(pp, "MAX_RESULT_PIXELS", 64 * 64 * 2):
+            self.assertEqual(len(pp._parse_tiles_from_form(_make_form(2))), 2)
+            with self.assertRaisesRegex(ValueError, "tile 2: image is too large"):
+                pp._parse_tiles_from_form(_make_form(3))
+
+    def test_a_huge_png_is_refused_from_its_header(self):
+        limits = sys.modules[f"{pp.__package__.rsplit('.', 1)[0]}.utils.result_images"]
+        data = _make_png_bytes(64, 64)
+        # Holds also when another custom node switched Pillow's own limit off.
+        with patch.object(PILImage, "MAX_IMAGE_PIXELS", None), \
+                patch("PIL.PngImagePlugin.PngImageFile.load") as load:
+            with self.assertRaisesRegex(ValueError, "too large"):
+                limits.open_result_png(data, 64 * 64 - 1)
+            load.assert_not_called()
 
     # --- happy paths ---
 

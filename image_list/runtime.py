@@ -49,6 +49,10 @@ MAX_REQUEST_BYTES = MAX_PAYLOAD_BYTES * 2 + 1024 * 1024
 # whose encoded bytes stay within MAX_PAYLOAD_BYTES. Fits 3840x2160 RGB as PNG.
 MAX_DECODED_IMAGE_BYTES = 256 * 1024 * 1024
 MAX_ITEMS = 4096
+# Items a worker holds for runs that have not started yet. A master sends one
+# item per free worker slot, so real use stays far below both limits.
+MAX_STAGED_ITEMS = 64
+MAX_STAGED_BYTES = 4 * 1024 * 1024 * 1024
 SUBMISSION_TIMEOUT_SECONDS = 190.0
 SUBMISSION_CANCEL_GRACE_SECONDS = 1.0
 CLEANUP_TIMEOUT_SECONDS = 16.0
@@ -557,9 +561,28 @@ def _sweep_worker_items() -> None:
                 del _WORKER_ITEMS[token]
 
 
+class WorkerItemsFullError(RuntimeError):
+    """Raised when this worker already holds as many unstarted items as it may."""
+
+
+def _item_bytes(item: dict[str, Any]) -> int:
+    tensors = [item.get("image"), item.get("mask"), *(item.get("values") or {}).values()]
+    return sum(t.numel() * t.element_size() for t in tensors if hasattr(t, "element_size"))
+
+
+def _check_staging_room(extra_bytes: int = 0) -> None:
+    """Call with _LOCK held. Receipts of consumed items hold no tensors and do not count."""
+    staged = [item for _, item in _WORKER_ITEMS.values() if "image" in item]
+    if len(staged) >= MAX_STAGED_ITEMS or sum(map(_item_bytes, staged)) + extra_bytes > MAX_STAGED_BYTES:
+        raise WorkerItemsFullError("This worker already holds too many image-list items that have not started")
+
+
 def store_worker_item(token: str, item: dict[str, Any], *, body_bounded: bool = False) -> str:
     if not isinstance(token, str) or len(token) < 32 or len(token) > 128:
         raise ValueError("token must be a 32-128 character capability")
+    _sweep_worker_items()
+    with _LOCK:
+        _check_staging_room()  # before the expensive decode
     clean = decode_item(item, body_bounded=body_bounded)
     # Never trust a master-supplied digest; hash the decoded worker-owned item.
     identity = item_content_identity(clean)
@@ -567,6 +590,7 @@ def store_worker_item(token: str, item: dict[str, Any], *, body_bounded: bool = 
     with _LOCK:
         if token in _WORKER_ITEMS:
             raise ValueError("duplicate item token")
+        _check_staging_room(_item_bytes(clean))
         _WORKER_ITEMS[token] = (time.monotonic() + _WORKER_ITEM_TTL_SECONDS, clean)
     return identity
 
