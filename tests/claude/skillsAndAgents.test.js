@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const url = (path) => new URL(`../../${path}`, import.meta.url);
@@ -17,5 +17,28 @@ describe("Claude skills", () => {
         const fields = frontmatter(`.claude/skills/${name}/SKILL.md`);
         expect(fields.name).toBe(name);
         expect(fields["disable-model-invocation"]).toBe("true");
+    });
+});
+
+describe("network security reviewer", () => {
+    const path = ".claude/agents/network-security-reviewer.md";
+
+    it("can only read", () => {
+        expect(frontmatter(path).tools.split(", ").sort()).toEqual(["Glob", "Grep", "Read"]);
+    });
+
+    it("points at files that exist", () => {
+        const paths = [...read(path).matchAll(/`((?:api|utils|web|workers|serverless_bridge)\/[^`]*)`/g)].map((m) => m[1]);
+        expect(paths.length).toBeGreaterThan(10);
+        for (const item of paths) {
+            const slash = item.lastIndexOf("/") + 1;
+            const [folder, name] = [item.slice(0, slash), item.slice(slash)];
+            if (name.includes("*")) {
+                const pattern = new RegExp(`^${name.replace(".", "\\.").replace("*", ".*")}$`);
+                expect(readdirSync(url(folder)).some((file) => pattern.test(file)), item).toBe(true);
+            } else {
+                expect(existsSync(url(item)), item).toBe(true);
+            }
+        }
     });
 });
