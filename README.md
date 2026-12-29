@@ -178,6 +178,7 @@ Control your distributed cluster programmatically without opening the browser.
 * **Endpoint:** `POST /distributed/queue`
 * **Functionality:** Accepts a ComfyUI API-format prompt, dispatches it to the requested reachable workers, and returns the master `prompt_id`.
 * **Documentation:** [See API Examples & Scripts](/docs/comfyui-distributed-api.md)
+* **Other node packs:** they can [ask which workers are enabled here](/docs/comfyui-distributed-api.md#for-other-node-packs). [H3 Music Video](https://github.com/speedyrulz/ComfyUI-H3-Motion-Context) shares its shots between them.
 
 > **⚠️ Security Warning:** Do not expose your ComfyUI port to the public internet. If you need remote access, run ComfyUI behind a secure proxy (like Cloudflare or a VPN).
 

@@ -24,6 +24,9 @@ def initialize():
 
     ensure_distributed_state(server.PromptServer.instance)
     ensure_tile_jobs_initialized()
+    # Other node packs ask which workers are enabled without importing this one.
+    from ..api.participants import distributed_participants
+    server.PromptServer.instance.distributed_participants = distributed_participants
     from ..image_list import runtime as image_list_runtime
     from ..image_list.lifecycle import install_lifecycle
     install_lifecycle(server.PromptServer.instance, image_list_runtime)
