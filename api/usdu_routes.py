@@ -233,24 +233,27 @@ async def submit_image_endpoint(request):
         return await handle_api_error(request, e, 500)
 
 
-def _wrong_size(expected, data):
-    """Why a worker with an image of this [batch, height, width] must not render, or None.
+def _image_shape_mismatch(master_shape, data):
+    """Describe how a worker's [batch, height, width] differs from the master's, or return None.
 
-    Older workers send no size and are not checked. An unusable one, such as the empty
-    batch of an Image Batch Divider with too few images, is never right.
+    Older workers send no ``image_shape`` and are not checked. An unusable one, such as
+    the empty batch of an Image Batch Divider with too few frames, never matches.
     """
     if 'image_shape' not in data:
         return None
-    shape = data['image_shape']
-    if (not isinstance(shape, list) or len(shape) != 3
-            or not all(type(value) is int and value >= 0 for value in shape)):
-        return f"the size of its image to upscale is not usable: {shape!r:.100}"
-    if 0 in shape:
-        return "it has no image to upscale (an empty batch)"
-    if not expected or tuple(shape) == expected:
+    worker_shape = data['image_shape']
+    if (not isinstance(worker_shape, list) or len(worker_shape) != 3
+            or not all(type(value) is int and value > 0 for value in worker_shape)):
+        hint = " (an empty batch)" if isinstance(worker_shape, list) and worker_shape[:1] == [0] else ""
+        return f"its image shape (batch, height, width) is not usable: {worker_shape!r:.100}{hint}"
+    if not master_shape or tuple(worker_shape) == master_shape:
         return None
-    describe = "{2}x{1}, batch of {0}".format
-    return f"its image to upscale is {describe(*shape)}, but the master's is {describe(*expected)}"
+    batch, height, width = worker_shape
+    master_batch, master_height, master_width = master_shape
+    return (
+        f"its image is {width}x{height} (batch {batch}), "
+        f"but the master's is {master_width}x{master_height} (batch {master_batch})"
+    )
 
 
 @server.PromptServer.instance.routes.post("/distributed/request_image")
@@ -278,12 +281,21 @@ async def request_image_endpoint(request):
                     pending_queue = job_data.pending_images
                 elif isinstance(job_data, TileJobState):
                     pending_queue = job_data.pending_tasks
-                    refused = _wrong_size(job_data.image_shape, data)
+                    # Tile ids and positions only match when both images have the same shape.
+                    # A list input reuses the job id for every item, so a worker can ask for its next
+                    # item while this one is still open. Once its shape differed it is not on this
+                    # item any more: it gets no tiles until the master opens the job again.
+                    mismatch = _image_shape_mismatch(job_data.image_shape, data)
+                    if mismatch:
+                        job_data.refused_workers.setdefault(worker_id, mismatch)
+                    refused = job_data.refused_workers.get(worker_id)
                     if refused:
-                        log(f"USDU Dist: Worker {worker_id} gets no tiles: {refused}")
-                        job_data.worker_status.pop(worker_id, None)  # nothing to wait for
-                        if worker_id in job_data.assigned_to_workers:  # a worker of this run
-                            run_notices.note_job(multi_job_id, worker_id, "image_size", refused)
+                        # Being one item ahead when no tile is left is not worth a message.
+                        if not pending_queue.empty():
+                            log(f"USDU Dist: Worker {worker_id} gets no tiles: {refused}")
+                            if worker_id in job_data.assigned_to_workers:  # a worker of this run
+                                run_notices.note_job(multi_job_id, worker_id, "image_size", refused)
+                        job_data.worker_status.pop(worker_id, None)
                         return web.json_response({"tile_idx": None, "refused": refused})
                 else:
                     return await handle_api_error(request, "Invalid job configuration", 400)

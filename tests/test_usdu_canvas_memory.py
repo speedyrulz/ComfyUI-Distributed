@@ -215,8 +215,8 @@ class CanvasTests(unittest.TestCase):
                 def _poll_job_ready(self, *_args, **_kwargs):
                     return True
 
-                async def _request_tile_from_master(self, *_args):
-                    return (work.pop(0), 0, True) if work else (None, 0, True)
+                async def _request_tile_from_master(self, *_args, **_kwargs):
+                    return (work.pop(0), 0, True, False) if work else (None, 0, True, False)
 
                 async def _send_heartbeat_to_master(self, *_args):
                     pass

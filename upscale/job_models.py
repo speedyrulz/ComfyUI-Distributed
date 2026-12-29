@@ -21,6 +21,8 @@ class TileJobState(BaseJobState):
     batch_size: int = 0
     num_tiles_per_image: int = 0
     batched_static: bool = False
+    image_shape: tuple = ()  # (batch, height, width) of the master's image
+    refused_workers: dict = field(default_factory=dict)  # worker id -> why it gets no tiles
     created_at: float = field(default_factory=time.monotonic)
     # Speculative re-runs (see upscale/speculative.py): who was given each task, when each
     # participant last asked for one, how long its tasks took, and which were copied.
@@ -30,7 +32,6 @@ class TileJobState(BaseJobState):
     speculated: set = field(default_factory=set)
     # Task -> the participant that rendered it first, for the panel; without those queued again.
     rendered_by: dict = field(default_factory=dict)
-    image_shape: tuple = ()  # batch, height, width of the master's image
 
 
 @dataclass
