@@ -480,6 +480,41 @@ The panel uses these routes; scripts can call them too. Bodies are JSON.
 - `GET /distributed/queue_status/{job_id}` — `{"exists": ..., "job_id": ...}` for an Ultimate SD Upscale tile job.
 - `POST /distributed/request_image` — how an upscale worker asks the master for its next tile: `{"worker_id": "...", "multi_job_id": "...", "image_shape"?: [batch, height, width]}`. The answer has `tile_idx`, which is `null` when there is nothing to render. If `image_shape` is not that of the master's image, or is not usable (an empty batch, for example), `tile_idx` is `null` and `refused` says why. Without `image_shape` (an older worker) the size is not checked.
 
+## For other node packs
+
+A node pack in the same ComfyUI process can ask which workers are enabled in the panel, without importing this pack. It works on the master and on a worker, from any thread, and reads the saved config on each call.
+
+```python
+from server import PromptServer
+
+ask = getattr(PromptServer.instance, "distributed_participants", None)
+answer = ask() if ask else None  # None: ComfyUI-Distributed is not loaded
+if answer is not None and answer["api"] == 1:
+    ...
+```
+
+```json
+{
+  "api": 1,
+  "master": true,
+  "workers": [
+    {"id": "1", "name": "Second GPU", "type": "local", "url": "http://localhost:8189"}
+  ],
+  "problems": [
+    {"name": "Cloud box", "text": "no host is set for this cloud worker"}
+  ]
+}
+```
+
+- `master` is `false` when the master is set to orchestrator only (`master_delegate_only`). Distributed itself still runs on the master when no worker is enabled, so decide what your pack does when `workers` is empty.
+- `workers` holds the enabled workers. Serverless workers are never listed. `type` is `local`, `remote` or `cloud`; an entry saved without one is `local` when its host is empty, loopback, the master's listen address or the master's saved host, and `remote` otherwise.
+- `url` has no trailing slash. It holds the user name and password if the saved host does, so do not log or show it.
+- `problems` holds enabled workers with no usable address, such as a remote worker without a host.
+- An enabled worker is not necessarily running: probe its `url` before sending it work.
+- `api` is raised when the shape changes.
+
+---
+
 ## Settings without a panel control
 
 These keys live under `settings` in `gpu_config.json`.
