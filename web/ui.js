@@ -1,3 +1,4 @@
+import { withoutLogin } from './urlUtils.js';
 import { BUTTON_STYLES, UI_STYLES, STATUS_COLORS, UI_COLORS, TIMEOUTS } from './constants.js';
 import { createButtonHelper as createButtonHelperFn, makeKeyboardActivatable } from './ui/buttonHelpers.js';
 import { showCloudflareWarning as showCloudflareWarningFn } from './ui/cloudflareWarning.js';
@@ -80,10 +81,10 @@ const cardConfigs = {
             const name = escapeWorkerInfo(data.name);
             if (isCloud) {
                 // For cloud workers, don't show port (it's always 443)
-                return `<span class="dist-worker-info__title">${name}</span><br><span class="dist-worker-info__meta">${escapeWorkerInfo(data.host)}</span>`;
+                return `<span class="dist-worker-info__title">${name}</span><br><span class="dist-worker-info__meta">${escapeWorkerInfo(withoutLogin(data.host))}</span>`;
             } else if (isRemote) {
                 const hostLabel = data.host
-                    ? `${data.host}:${data.port}`
+                    ? `${withoutLogin(data.host)}:${data.port}`
                     : `Unconfigured remote worker • Port ${data.port}`;
                 return `<span class="dist-worker-info__title">${name}</span><br><span class="dist-worker-info__meta">${escapeWorkerInfo(hostLabel)}</span>`;
             } else {

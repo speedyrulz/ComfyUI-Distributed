@@ -21,6 +21,15 @@ export function normalizeWorkerUrl(rawUrl) {
     }
 }
 
+/** An address without its "user:password@", for text people can see. */
+export function withoutLogin(address) {
+    return String(address || "").replace(/^(https?:\/\/)?.*@/i, "$1");
+}
+
+/**
+ * Split a typed address into host and port. A "user:password" typed before the
+ * host is returned separately as `login`, percent-encoded for use in a URL.
+ */
 export function parseHostInput(value) {
     if (!value) {
         return { host: "", port: null };
@@ -28,19 +37,25 @@ export function parseHostInput(value) {
 
     let cleaned = value.trim().replace(/^https?:\/\//i, "");
     cleaned = cleaned.split("/")[0];
+    const at = cleaned.lastIndexOf("@");
+    // These end the login early when a URL is parsed; URL encodes the rest.
+    const typedLogin = cleaned.slice(0, Math.max(at, 0)).replace(/[?#\\]/g, encodeURIComponent);
+    cleaned = cleaned.slice(at + 1);
+    const withLogin = (parsed, login) => (login ? { ...parsed, login } : parsed);
     // A bare IPv6 address needs brackets inside a URL.
     if (!cleaned.startsWith("[") && cleaned.split(":").length > 2) {
         cleaned = `[${cleaned}]`;
     }
     try {
-        const url = new URL(`http://${cleaned}`);
+        const url = new URL(`http://${typedLogin ? `${typedLogin}@` : ""}${cleaned}`);
         const port = url.port ? parseInt(url.port, 10) : null;
-        return {
+        const login = url.password ? `${url.username}:${url.password}` : url.username;
+        return withLogin({
             host: url.hostname || cleaned,
             port: Number.isFinite(port) ? port : null,
-        };
+        }, login);
     } catch (error) {
-        return { host: cleaned, port: null };
+        return withLogin({ host: cleaned, port: null }, typedLogin);
     }
 }
 

@@ -1,6 +1,6 @@
 import { renderSidebarContent } from './sidebarRenderer.js';
 import { generateUUID } from './constants.js';
-import { parseHostInput } from './urlUtils.js';
+import { parseHostInput, withoutLogin } from './urlUtils.js';
 import { toggleWorkerExpanded } from './workerLifecycle.js';
 
 const WORKERS_CHANGED_EVENT = "distributed:workers-changed";
@@ -222,6 +222,8 @@ export async function saveWorkerSettings(extension, workerId) {
     const parsedHost = isRemote ? parseHostInput(rawHost) : { host: window.location.hostname, port: null };
     const host = isRemote ? parsedHost.host : window.location.hostname;
     const hostTrimmed = (host || "").trim();
+    // The master sends this login to the worker, so it is saved with the host.
+    const savedHost = hostTrimmed && parsedHost.login ? `${parsedHost.login}@${hostTrimmed}` : hostTrimmed;
     let port = parseInt(document.getElementById(`port-${workerId}`).value);
     const cudaDevice = isRemote ? undefined : parseInt(document.getElementById(`cuda-${workerId}`).value);
     const extraArgs = isRemote ? undefined : document.getElementById(`args-${workerId}`).value;
@@ -301,7 +303,7 @@ export async function saveWorkerSettings(extension, workerId) {
         }
     } else {
         // For remote workers, only check conflicts with other workers on the same host
-        const sameHostConflict = extension.config.workers.some((w) => w.id !== workerId && w.port === port && w.host === hostTrimmed);
+        const sameHostConflict = extension.config.workers.some((w) => w.id !== workerId && w.port === port && withoutLogin(w.host) === hostTrimmed);
 
         if (sameHostConflict) {
             extension.app.extensionManager.toast.add({
@@ -324,7 +326,7 @@ export async function saveWorkerSettings(extension, workerId) {
         await extension.api.updateWorker(workerId, {
             name: name.trim(),
             type: workerType,
-            host: isRemote ? hostTrimmed : null,
+            host: isRemote ? savedHost : null,
             port,
             cuda_device: isRemote ? null : cudaDevice,
             extra_args: isRemote ? null : extraArgs ? extraArgs.trim() : "",
@@ -336,7 +338,7 @@ export async function saveWorkerSettings(extension, workerId) {
         worker.type = workerType;
         delete worker.media_profile;
         if (isRemote) {
-            worker.host = hostTrimmed;
+            worker.host = savedHost;
             delete worker.cuda_device;
             delete worker.extra_args;
         } else {

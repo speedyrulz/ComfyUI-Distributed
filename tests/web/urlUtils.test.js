@@ -5,6 +5,7 @@ import {
     getMasterUrl,
     normalizeWorkerUrl,
     parseHostInput,
+    withoutLogin,
 } from "../../web/urlUtils.js";
 
 
@@ -91,6 +92,32 @@ describe("parseHostInput", () => {
         expect(parseHostInput("fd00::5")).toEqual({ host: "[fd00::5]", port: null });
         expect(parseHostInput("::1")).toEqual({ host: "[::1]", port: null });
         expect(parseHostInput("[fd00::5]:9000")).toEqual({ host: "[fd00::5]", port: 9000 });
+    });
+
+    it("returns a login beside the host, not in it", () => {
+        const cases = [
+            ["vastai:pw@a-b.trycloudflare.com", "vastai:pw", "a-b.trycloudflare.com", null],
+            ["https://vastai:pw@a-b.trycloudflare.com/", "vastai:pw", "a-b.trycloudflare.com", null],
+            ["user:pw@10.0.0.2:9000", "user:pw", "10.0.0.2", 9000],
+            ["user:pw@fd00::5", "user:pw", "[fd00::5]", null],
+            ["token@h", "token", "h", null],
+            [":pw@h", ":pw", "h", null],
+            // Characters with a meaning in an address are encoded, once.
+            ["user:a@b:c#d?e@h:81", "user:a%40b%3Ac%23d%3Fe", "h", 81],
+            ["user:a%40b%3Ac%23d%3Fe@h:81", "user:a%40b%3Ac%23d%3Fe", "h", 81],
+        ];
+        for (const [input, login, host, port] of cases) {
+            expect(parseHostInput(input), input).toEqual({ host, port, login });
+        }
+    });
+});
+
+describe("withoutLogin", () => {
+    it("removes only the login", () => {
+        expect(withoutLogin("user:pw@h.example")).toBe("h.example");
+        expect(withoutLogin("https://user:p/w@h.example:81")).toBe("https://h.example:81");
+        expect(withoutLogin("h.example")).toBe("h.example");
+        expect(withoutLogin(null)).toBe("");
     });
 });
 

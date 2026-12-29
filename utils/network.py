@@ -92,8 +92,9 @@ def _split_host_and_port(host):
 
 def _bracket_ipv6(host):
     """Add the brackets a bare IPv6 address needs in a URL."""
-    if host.count(":") >= 2 and not host.startswith("["):
-        return f"[{host}]"
+    login, at, address = host.rpartition("@")
+    if address.count(":") >= 2 and not address.startswith("["):
+        return f"{login}{at}[{address}]"
     return host
 
 

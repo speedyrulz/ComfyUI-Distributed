@@ -355,6 +355,36 @@ describe("Runpod serverless worker panel", () => {
         expect(JSON.stringify(extension.state.updateWorker.mock.calls)).not.toContain("secret-token");
     });
 
+    it("keeps the login typed in a worker's host, on every save", async () => {
+        const worker = { id: "c1", name: "Cloud", type: "cloud", host: "", port: 443, enabled: true };
+        const extension = makeSaveExtension(worker);
+        elements.set("name-c1", { value: "Cloud" });
+        elements.set("worker-type-c1", { value: "cloud" });
+        elements.set("host-c1", { value: "https://vastai:pw123@a-b.trycloudflare.com/" });
+        elements.set("port-c1", { value: "443" });
+        for (let save = 1; save <= 2; save += 1) {
+            await saveWorkerSettings(extension, "c1");
+            expect(extension.api.updateWorker).toHaveBeenCalledTimes(save);
+            expect(extension.api.updateWorker.mock.lastCall[1].host).toBe("vastai:pw123@a-b.trycloudflare.com");
+            expect(worker.host).toBe("vastai:pw123@a-b.trycloudflare.com");
+            elements.get("host-c1").value = worker.host;
+        }
+    });
+
+    it("finds a worker on the same address whatever its login, and does not show the login", async () => {
+        const worker = { id: "c1", name: "Cloud", type: "cloud", host: "", port: 443, enabled: true };
+        const extension = makeSaveExtension(worker);
+        extension.config.workers.push({ id: "c2", type: "cloud", host: "a:one@h.example", port: 443 });
+        elements.set("name-c1", { value: "Cloud" });
+        elements.set("worker-type-c1", { value: "cloud" });
+        elements.set("host-c1", { value: "b:two@h.example" });
+        elements.set("port-c1", { value: "443" });
+        await saveWorkerSettings(extension, "c1");
+        expect(extension.api.updateWorker).not.toHaveBeenCalled();
+        expect(extension.app.extensionManager.toast.add.mock.lastCall[0].detail)
+            .toBe("Port 443 is already in use by another worker on h.example");
+    });
+
     it.each([["", 443], ["8443", 8443], ["70000", null]])("saves a cloud worker with port field '%s' as %s", async (field, saved) => {
         const worker = { id: "c1", name: "Cloud", type: "cloud", host: "x.example.com", port: 443, enabled: true };
         const extension = makeSaveExtension(worker);

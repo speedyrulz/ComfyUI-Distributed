@@ -286,4 +286,15 @@ describe("worker progress", () => {
         expect(block.getAttribute("aria-live")).toBeNull();
         expect(ui.renderEntityCard("blueprint", {}, stub).querySelector(".dist-worker-progress")).toBeNull();
     });
+
+    it.each(["cloud", "remote"])("does not show the login on a %s worker's card", (type) => {
+        const stub = { config: { workers: [], settings: {}, master: {} }, state: createStateManager(), enabledWorkers: [] };
+        const card = new DistributedUI().renderEntityCard("worker", {
+            id: "c1", name: "Cloud", type, host: "vastai:pw123@h.example", port: 443, enabled: true,
+        }, stub);
+        const texts = (node) => [node.innerHTML, node.title, node.textContent, ...(node.children || []).flatMap(texts)];
+        const shown = texts(card).join(" ");
+        expect(shown).toContain("h.example");
+        expect(shown).not.toContain("pw123");
+    });
 });

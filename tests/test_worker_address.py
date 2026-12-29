@@ -54,6 +54,7 @@ class BuildWorkerUrlTests(unittest.TestCase):
             ({"host": "https://proxy.example/worker/1"}, "https://proxy.example/worker/1"),
             ({"host": "abc-8188.proxy.runpod.net", "port": 8188}, "https://abc-8188.proxy.runpod.net:8188"),
             ({"host": "user:pass@example.com", "port": 8190}, "http://user:pass@example.com:8190"),
+            ({"host": "user:pass@[fd00::2]", "port": 8190}, "http://user:pass@[fd00::2]:8190"),
             ({"host": "https://user:pass@example.com"}, "https://user:pass@example.com"),
             ({"host": None, "port": None}, "http://127.0.0.1:8188"),
         ]
