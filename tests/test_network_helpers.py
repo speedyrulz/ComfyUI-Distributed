@@ -15,7 +15,7 @@ def _load_network_module():
     sys.modules[package_name] = package_module
 
     logging_module = types.ModuleType(f"{package_name}.logging")
-    logging_module.debug_log = lambda *_args, **_kwargs: None
+    logging_module.debug_log = logging_module.log = lambda *_args, **_kwargs: None
     sys.modules[f"{package_name}.logging"] = logging_module
 
     server_module = types.ModuleType("server")

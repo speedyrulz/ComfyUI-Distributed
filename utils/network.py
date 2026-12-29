@@ -7,10 +7,58 @@ import re
 import server
 from urllib.parse import urlsplit
 from aiohttp import web
-from .logging import debug_log
+from yarl import URL
+from .logging import debug_log, log
 
 # Shared session for connection pooling
 _client_session = None
+
+# Far above any real answer: /history and /object_info are the largest ones.
+MAX_ANSWER_BYTES = 64 * 1024 * 1024
+_reported_redirects = set()
+
+
+class _BoundedResponse(aiohttp.ClientResponse):
+    """An answer whose read(), text() and json() stop at MAX_ANSWER_BYTES."""
+
+    async def read(self):
+        if self._body is None:
+            body = bytearray()
+            async for block in self.content.iter_chunked(64 * 1024):
+                body += block
+                if len(body) > MAX_ANSWER_BYTES:
+                    self.close()
+                    raise aiohttp.ClientPayloadError(f"the answer is larger than {MAX_ANSWER_BYTES} bytes")
+            await super().read()  # nothing is left: this only releases the connection
+            self._body = bytes(body)
+        return await super().read()
+
+
+async def _refuse_redirect(_session, _context, params):
+    """Runs before a redirect is followed; raising keeps the request where it was sent.
+
+    A worker or master must not send this server to an address that nobody saved.
+    The same host answering "use https" is the one redirect that is safe and common.
+    """
+    response = params.response
+    source, target = params.url, None
+    try:
+        target = source.join(URL(response.headers.get("Location") or response.headers.get("URI") or ""))
+        upgrade = (source.scheme, source.port, target.scheme, target.port) == ("http", 80, "https", 443)
+        if upgrade and source.host == target.host:
+            return
+        # Without the path, query and login.
+        route = f"{source.origin()} redirects to {target.origin()}"
+    except ValueError:
+        route = f"{source.origin()} sent an unusable redirect"
+    response.close()
+    if route not in _reported_redirects and len(_reported_redirects) < 100:
+        _reported_redirects.add(route)
+        log(f"[Distributed] {route}. Redirects are not followed: save the final address instead.")
+    raise aiohttp.ClientResponseError(
+        response.request_info, response.history, status=response.status,
+        message="redirects are not followed; save the final address instead", headers=response.headers)
+
 
 async def get_client_session():
     """Get or create a shared aiohttp client session."""
@@ -23,7 +71,10 @@ async def get_client_session():
     if _client_session is None or _client_session.closed:
         connector = aiohttp.TCPConnector(limit=100, limit_per_host=30)
         # Don't set timeout here - set it per request
-        _client_session = aiohttp.ClientSession(connector=connector)
+        trace = aiohttp.TraceConfig()
+        trace.on_request_redirect.append(_refuse_redirect)
+        _client_session = aiohttp.ClientSession(
+            connector=connector, response_class=_BoundedResponse, trace_configs=[trace])
     return _client_session
 
 async def cleanup_client_session():
