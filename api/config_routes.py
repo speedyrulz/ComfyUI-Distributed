@@ -35,7 +35,8 @@ from ..utils.serverless_config import (
     secret_store_supported,
     validate_serverless_worker,
 )
-from .request_guard import same_origin_only
+from ..utils.remote_launch_args import option_not_allowed_remotely
+from .request_guard import REMOTE_ADMIN_VARIABLE, is_this_computer, same_origin_only
 
 
 def _positive_int(value):
@@ -161,6 +162,23 @@ _MASTER_FIELDS = [
     ("cuda_device", None, False),
     ("extra_args", None, False),
 ]
+
+
+def _remote_args_error(request, old_workers, new_workers):
+    """Message when another computer changes a worker's launch options to unsafe ones, else None."""
+    if is_this_computer(request):
+        return None
+    for worker in new_workers:
+        if not isinstance(worker, dict) or not worker.get("extra_args"):
+            continue
+        saved = _worker_by_id(old_workers, worker.get("id")) or {}
+        if worker["extra_args"] == saved.get("extra_args"):
+            continue
+        option = option_not_allowed_remotely(worker["extra_args"])
+        if option is not None:
+            return (f"Extra argument {option!r} can only be set on the computer that runs ComfyUI. To allow it from "
+                    f"other computers, start ComfyUI with the environment variable {REMOTE_ADMIN_VARIABLE}=1")
+    return None
 
 
 def _apply_field_patch(target: dict, data: dict, field_rules: list) -> None:
@@ -472,6 +490,9 @@ async def update_config_endpoint(request):
                     address_error = _bulk_address_error(old_workers, validated_root["workers"])
                     if address_error:
                         return _error_response(address_error, 400)
+                    args_error = _remote_args_error(request, old_workers, validated_root["workers"])
+                    if args_error:
+                        return _error_response(args_error, 403)
                     changed_ids = _bulk_serverless_changes(old_workers, validated_root["workers"])
                     for worker in validated_root["workers"]:
                         if isinstance(worker, dict) and worker.get("type") == "serverless" and worker.get("enabled", False):
@@ -562,6 +583,9 @@ async def _update_worker_endpoint(request, secret_changes):
             existing = _worker_by_id(workers, worker_id)
             current_type = _worker_type(existing)
             target_type = data.get("type", current_type or "local")
+            args_error = _remote_args_error(request, workers, [{**data, "id": worker_id}])
+            if args_error:
+                return _error_response(args_error, 403)
 
             if target_type == "serverless":
                 unknown = set(data) - _SERVERLESS_CONFIG_FIELDS - _SERVERLESS_LOCAL_FIELDS

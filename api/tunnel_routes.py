@@ -6,7 +6,7 @@ from ..utils.cloudflare.tunnel import TunnelManagedByMasterError
 from ..utils.config import load_config
 from ..utils.logging import debug_log, log
 from ..utils.network import handle_api_error
-from .request_guard import same_origin_only
+from .request_guard import REMOTE_ADMIN_VARIABLE, is_this_computer, same_origin_only
 
 
 @server.PromptServer.instance.routes.get("/distributed/tunnel/status")
@@ -29,6 +29,11 @@ async def tunnel_status_endpoint(request):
 @same_origin_only
 async def tunnel_start_endpoint(request):
     """Start a Cloudflare tunnel pointing at the current ComfyUI server."""
+    if not is_this_computer(request):
+        # It opens this server to the whole internet.
+        return await handle_api_error(
+            request, "Start the tunnel on the computer that runs ComfyUI, or start ComfyUI with the "
+                     f"environment variable {REMOTE_ADMIN_VARIABLE}=1", 403)
     try:
         result = await cloudflare_tunnel_manager.start_tunnel()
         config = load_config()
