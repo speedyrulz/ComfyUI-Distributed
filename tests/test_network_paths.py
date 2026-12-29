@@ -26,7 +26,7 @@ def _load():
     package = types.ModuleType(_PKG)
     package.__path__ = []
     logging_module = types.ModuleType(f"{_PKG}.logging")
-    logging_module.debug_log = lambda *_args, **_kwargs: None
+    logging_module.debug_log = logging_module.log = lambda *_args, **_kwargs: None
     server = types.ModuleType("server")
     server.PromptServer = types.SimpleNamespace(
         instance=types.SimpleNamespace(address="127.0.0.1", port=8188, loop=None)

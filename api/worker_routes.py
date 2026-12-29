@@ -903,10 +903,9 @@ async def get_remote_worker_log_endpoint(request):
             timeout=aiohttp.ClientTimeout(total=5),
         ) as resp:
             if resp.status >= 400:
-                body = await resp.text()
                 return await handle_api_error(
                     request,
-                    f"Remote worker {worker_id} returned HTTP {resp.status}: {body[:400]}",
+                    f"Remote worker {worker_id} returned HTTP {resp.status}",
                     resp.status,
                 )
 
