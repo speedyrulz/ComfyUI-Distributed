@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from .secret_fields import is_secret_field_name
+from .secret_fields import is_secret_field_name, split_host_login
 
 try:
     import fcntl
@@ -460,7 +460,15 @@ def public_config(config, store: SecretStore):
         # Without a usable store no key can be saved; say so instead of failing.
         supported = secret_store_supported()
         for worker in workers:
-            if isinstance(worker, dict) and worker.get("type") == "serverless":
+            if not isinstance(worker, dict):
+                continue
+            # The login in "user:password@host" is write-only, like an API key.
+            worker.pop("login_configured", None)
+            login, host = split_host_login(worker.get("host"))
+            if login:
+                worker["host"] = host
+                worker["login_configured"] = True
+            if worker.get("type") == "serverless":
                 worker_id = worker.get("id")
                 configured = (
                     store.has(worker_id)

@@ -70,6 +70,9 @@ export function createWorkerSettingsForm(ui, extension, worker) {
             testServerlessGroup,
         ];
 
+        const hasHost = workerType === "remote" || workerType === "cloud";
+        loginGroup.style.display = hasHost && worker.login_configured ? "flex" : "none";
+
         const hideServerless = () => serverlessGroups.forEach((group) => { group.style.display = "none"; });
 
         if (workerType === "local") {
@@ -121,6 +124,22 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     hostGroup.group.id = `host-group-${worker.id}`;
     hostGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "flex" : "none";
     form.appendChild(hostGroup.group);
+
+    // The master never sends a saved login back, so the host field cannot show it.
+    const loginGroup = document.createElement("div");
+    loginGroup.id = `clear-login-group-${worker.id}`;
+    loginGroup.style.cssText = "display: none; align-items: center; gap: 8px; font-size: 12px;";
+    loginGroup.title = "A login is saved for this host. To replace it, type user:password@ in front of the host.";
+    const clearLoginInput = document.createElement("input");
+    clearLoginInput.type = "checkbox";
+    clearLoginInput.id = `clear-login-${worker.id}`;
+    const clearLoginLabel = document.createElement("label");
+    clearLoginLabel.htmlFor = clearLoginInput.id;
+    clearLoginLabel.textContent = "Remove the saved login";
+    clearLoginLabel.style.cssText = "cursor: pointer;";
+    loginGroup.appendChild(clearLoginInput);
+    loginGroup.appendChild(clearLoginLabel);
+    form.appendChild(loginGroup);
 
     const portGroup = ui.createFormGroup("Port:", worker.port, `port-${worker.id}`, "number");
     portGroup.group.id = `port-group-${worker.id}`;
