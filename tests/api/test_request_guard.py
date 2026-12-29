@@ -238,6 +238,79 @@ class CrossSiteRuleTests(unittest.TestCase):
         self.assertEqual(asyncio.run(guarded(_Request(headers=CROSS_SITE))).status, 403)
 
 
+def _from(remote, own=None, **headers):
+    transport = types.SimpleNamespace(get_extra_info=lambda _name: (own, 8188) if own else None)
+    return types.SimpleNamespace(headers=headers, remote=remote, transport=transport, method="POST")
+
+
+class KnownHostTests(unittest.TestCase):
+    """A website can point its own name at this computer; it must not count as this server."""
+
+    def _refused(self, host, method="GET", environment=None, **headers):
+        request = types.SimpleNamespace(headers={"Host": host, **headers}, method=method, path="/distributed/config")
+        with patch.dict(os.environ, environment or {}), \
+                patch.object(config_module, "load_config", return_value={"master": {"host": "https://me.example.net"}}):
+            response = guard.cross_site_rejection(request)
+        if response is not None:
+            self.assertEqual(_body(response), {"error": guard.UNKNOWN_HOST_MESSAGE})
+        return response is not None
+
+    def test_a_browser_must_use_a_name_of_this_server(self):
+        for host in ("site.example:8188", "SITE.example.", "192.168.1.5.site.example:8188", "localhost.site.example"):
+            with self.subTest(host=host):
+                self.assertTrue(self._refused(host, **{"Sec-Fetch-Site": "same-origin"}))
+                self.assertTrue(self._refused(host, method="POST", Origin=f"http://{host}"))
+                self.assertTrue(self._refused(host))  # a plain http GET carries neither header
+
+    def test_names_of_this_server_still_work(self):
+        for host in ("localhost:8188", "127.0.0.1:8188", "[::1]:8188", "192.168.1.5:8188", "gaming-pc:8188",
+                     "gaming-pc.local:8188", "comfy.lan", "words.trycloudflare.com", "abc-8188.proxy.runpod.net",
+                     "pc.tail1234.ts.net", "me.example.net"):
+            with self.subTest(host=host):
+                self.assertFalse(self._refused(host, **{"Sec-Fetch-Site": "same-origin"}))
+                self.assertFalse(self._refused(host))
+        own = {guard.ALLOWED_HOSTS_VARIABLE: "a.example, comfy.example.org"}
+        self.assertFalse(self._refused("comfy.example.org:443", environment=own))
+
+    def test_a_master_reaches_a_worker_by_any_name(self):
+        self.assertFalse(self._refused("worker.example.org", method="POST"))
+        self.assertFalse(self._refused("worker.example.org", Upgrade="websocket"))
+        self.assertTrue(self._refused("site.example", Upgrade="websocket", Origin="http://site.example"))
+
+
+class ThisComputerTests(unittest.TestCase):
+    def test_only_direct_local_requests_count(self):
+        for request in (_from("127.0.0.1", Host="localhost:8188"), _from("::1", Host="[::1]:8188"),
+                        _from("::ffff:127.0.0.1", Host="127.0.0.1:8188"),
+                        _from("192.168.1.5", own="192.168.1.5", Host="192.168.1.5:8188")):
+            with self.subTest(remote=request.remote):
+                self.assertTrue(guard.is_this_computer(request))
+        for request in (_from("192.168.1.9", own="192.168.1.5", Host="192.168.1.5:8188"),
+                        _from("192.168.1.9", Host="localhost:8188"), _from(None, Host="localhost:8188"),
+                        _from("127.0.0.1", Host="words.trycloudflare.com"),
+                        _from("127.0.0.1", Host="localhost", **{"Cf-Connecting-Ip": "203.0.113.4"}),
+                        _from("127.0.0.1", Host="localhost", **{"X-Forwarded-For": "203.0.113.4"})):
+            with self.subTest(remote=request.remote, headers=request.headers):
+                self.assertFalse(guard.is_this_computer(request))
+                with patch.dict(os.environ, {guard.REMOTE_ADMIN_VARIABLE: "1"}):
+                    self.assertTrue(guard.is_this_computer(request))
+
+
+class RemoteLaunchOptionTests(unittest.TestCase):
+    def test_speed_and_memory_options_are_allowed(self):
+        module = __import__(f"{_PACKAGE}.utils.remote_launch_args", fromlist=["*"])
+        for text in ("", None, "--listen", "--lowvram --reserve-vram 1.5", "--preview-method=auto", "--fast fp8_matrix_mult",
+                     "--fp8_e4m3fn-text-enc --bf16-unet", "--listen 0.0.0.0,::"):
+            with self.subTest(text=text):
+                self.assertIsNone(module.option_not_allowed_remotely(text))
+        for text in ("--output-directory out", "--base-directory=x", "--base-dir x", "--extra-model-paths-config a",
+                     "--front-end-root x", "--front-end-version x", "--database-url x", "--user-directory x",
+                     "--enable-manager", "--lowvram --verb x", "--low", "stray", "'--lowvram'", "--listen a/b",
+                     "--lowvram\x1c--x", "--lowvram\n--output-directory x", ["--lowvram"]):
+            with self.subTest(text=text):
+                self.assertIsNotNone(module.option_not_allowed_remotely(text))
+
+
 class _RouteTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -296,6 +369,43 @@ class GuardedRouteTests(_RouteTestCase):
         response = await config_routes.get_config_endpoint(_Request(headers=SAME_ORIGIN))
         self.assertEqual(response.status, 200)
         self.assertEqual(_body(response)["workers"][0]["id"], "w1")
+
+    async def test_another_computer_cannot_set_unsafe_launch_options(self):
+        def request(payload, remote):
+            made = _Request(payload, {"Host": "192.168.1.5:8188"})
+            made.remote = remote
+            return made
+
+        worker = {"id": "w1", "name": "GPU 1", "port": 8189, "cuda_device": 1, "type": "local"}
+        update, bulk = config_routes.update_worker_endpoint, config_routes.update_config_endpoint
+        unsafe = "--output-directory elsewhere"
+        payloads = [(update, {"worker_id": "w1", "extra_args": unsafe}),
+                    (update, {**worker, "worker_id": "new", "extra_args": unsafe}),
+                    (bulk, {"workers": [{**worker, "extra_args": unsafe}]})]
+        for handler, payload in payloads:
+            with self.subTest(handler=handler.__name__, payload=payload):
+                response = await handler(request(payload, "192.168.1.9"))
+                self.assertEqual(response.status, 403)
+                self.assertIn("--output-directory", _body(response)["message"])
+                self.assertEqual(self.config_text(), self.original_text)
+        # The rest of the panel keeps working from there.
+        response = await update(request({"worker_id": "w1", "extra_args": "--lowvram", "name": "New"}, "192.168.1.9"))
+        self.assertEqual(response.status, 200, response.text)
+        # And an option saved on this computer survives an edit from another one.
+        response = await update(request({"worker_id": "w1", "extra_args": unsafe}, "127.0.0.1"))
+        self.assertEqual(response.status, 200, response.text)
+        response = await update(request({"worker_id": "w1", "extra_args": unsafe, "name": "Again"}, "192.168.1.9"))
+        self.assertEqual(response.status, 200, response.text)
+
+    async def test_another_computer_cannot_open_the_tunnel(self):
+        tunnel = MagicMock()
+        tunnel.start_tunnel = AsyncMock(return_value={"status": "running"})
+        with patch.object(tunnel_routes, "cloudflare_tunnel_manager", tunnel):
+            for remote, status in (("192.168.1.9", 403), ("127.0.0.1", 200)):
+                request = _Request(headers={"Host": "192.168.1.5:8188"})
+                request.remote = remote
+                self.assertEqual((await tunnel_routes.tunnel_start_endpoint(request)).status, status)
+        tunnel.start_tunnel.assert_awaited_once()
 
     async def test_cross_site_config_read_is_refused(self):
         response = await config_routes.get_config_endpoint(_Request(headers=CROSS_SITE))

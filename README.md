@@ -181,6 +181,10 @@ Control your distributed cluster programmatically without opening the browser.
 * **Other node packs:** they can [ask which workers are enabled here](/docs/comfyui-distributed-api.md#for-other-node-packs). [H3 Music Video](https://github.com/speedyrulz/ComfyUI-H3-Motion-Context) shares its shots between them.
 
 > **⚠️ Security Warning:** Do not expose your ComfyUI port to the public internet. If you need remote access, run ComfyUI behind a secure proxy (like Cloudflare or a VPN).
+>
+> Distributed adds two limits of its own, but neither is a login: anyone who can reach the port can still use ComfyUI.
+> - From another computer, the panel can set a worker's speed and memory options, but no option that picks folders or files. The Cloudflare tunnel can only be started on the computer that runs ComfyUI. To lift both limits, for example in Docker, start ComfyUI with the environment variable `COMFYUI_DISTRIBUTED_REMOTE_ADMIN=1`.
+> - The panel works under local names, IP addresses, the saved master address, and Cloudflare quick tunnel, RunPod, Tailscale and ngrok addresses. For your own domain, set `COMFYUI_DISTRIBUTED_ALLOWED_HOSTS=comfy.example.com` (separate several with commas). A worker needs it too, to show its log under such a domain.
 
 ---
 
