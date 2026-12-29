@@ -99,7 +99,8 @@ def _load_usdu_routes_module():
     sys.modules["server"] = server_module
 
     logging_module = types.ModuleType(f"{package_name}.utils.logging")
-    logging_module.debug_log = logging_module.log = lambda *_args, **_kwargs: None
+    logging_module.debug_log = lambda *_args, **_kwargs: None
+    logging_module.log = lambda *_args, **_kwargs: None
     sys.modules[f"{package_name}.utils.logging"] = logging_module
 
     network_module = types.ModuleType(f"{package_name}.utils.network")
@@ -138,6 +139,7 @@ def _load_usdu_routes_module():
         speculated: set = field(default_factory=set)
         rendered_by: dict = field(default_factory=dict)
         image_shape: tuple = ()
+        refused_workers: dict = field(default_factory=dict)
 
     @dataclass
     class ImageJobState(BaseJobState):
@@ -310,11 +312,11 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_worker_with_an_image_of_another_size_gets_no_tile(self):
         usdu_routes.run_notices.reset()
         self.addCleanup(usdu_routes.run_notices.reset)
-        for shape, size in (([2, 512, 768], "768x512, batch of 2"), ([2, 128, 192], "192x128, batch of 2"),
-                            ([2, 384, 256], "256x384, batch of 2"), ([1, 256, 384], "384x256, batch of 1")):
+        for shape, size in (([2, 512, 768], "768x512 (batch 2)"), ([2, 128, 192], "192x128 (batch 2)"),
+                            ([2, 384, 256], "256x384 (batch 2)"), ([1, 256, 384], "384x256 (batch 1)")):
             with self.subTest(shape=shape):
                 answer = await self._ask_with_size(shape)
-                reason = f"its image to upscale is {size}, but the master's is 384x256, batch of 2"
+                reason = f"its image is {size}, but the master's is 384x256 (batch 2)"
                 self.assertEqual(answer, {"tile_idx": None, "refused": reason})
                 job = self.sized_job
                 self.assertEqual((job.pending_tasks.qsize(), job.assigned_to_workers, job.last_request),
@@ -327,9 +329,9 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self._ask_again("w2", image_shape=[2, 256, 384]))["tile_idx"], 4)
 
     async def test_a_worker_without_a_usable_image_gets_no_tile(self):
-        empty = "it has no image to upscale (an empty batch)"
-        cases = [([0, 256, 384], empty), ([0, 0, 0], empty)] + [
-            (shape, f"the size of its image to upscale is not usable: {shape!r}")
+        unusable = "its image shape (batch, height, width) is not usable: "
+        cases = [(shape, f"{unusable}{shape!r} (an empty batch)") for shape in ([0, 256, 384], [0, 0, 0])] + [
+            (shape, f"{unusable}{shape!r}")
             for shape in (None, [], "2x256x384", {"height": 1}, [1, 1], [1, 1, 1, 3], ["1", "1", "1"],
                           [1, 1, None], [1.5, 1, 1], [True, 1, 1], [-1, 1, 1], [[1], 1, 1])]
         self.addCleanup(usdu_routes.run_notices.reset)
@@ -355,6 +357,13 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_refused_id_that_is_not_a_worker_of_the_job_is_not_noted(self):
         usdu_routes.run_notices.reset()
         self.assertIn("refused", await self._ask_with_size([1, 1, 1], worker_id="stranger"))
+        self.assertEqual(usdu_routes.run_notices.snapshot(), {})
+
+    async def test_a_worker_one_list_item_ahead_is_refused_but_not_noted(self):
+        usdu_routes.run_notices.reset()
+        self.addCleanup(usdu_routes.run_notices.reset)
+        await self._ask_with_size([2, 256, 384])  # takes the only tile
+        self.assertIn("refused", await self._ask_again(image_shape=[1, 256, 384]))
         self.assertEqual(usdu_routes.run_notices.snapshot(), {})
 
     async def _slow_tile_job(self, job_id="job-spec"):

@@ -152,7 +152,7 @@ def test_worker_with_an_image_of_another_size_renders_no_tiles(servers):
     notice = _worker_status(cluster)["notice"]
     assert (notice["code"], notice["level"], notice["message"]) == (
         "image_size", "failed",
-        "its image to upscale is 256x256, batch of 1, but the master's is 384x384, batch of 1")
+        "its image is 256x256 (batch 1), but the master's is 384x384 (batch 1)")
     for gate in ("size", "size-end"):
         master.open_gate(gate)
 

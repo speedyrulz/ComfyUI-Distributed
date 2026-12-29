@@ -363,7 +363,7 @@ class WorkerFailureTests(_FailureTest):
         self.job.image_shape = (1, 32, 32 * TILES)
         image = self._run_node("w1", 2, self._failing_sampler(AssertionError("rendered")), ("w1", "w2"))
         self.assertEqual(image.shape[0], 2)
-        self.assertEqual((self.rendered, self.submissions), ([], [("w1", 0, True)]))
+        self.assertEqual((self.rendered, self.submissions), ([], []))
         self._drain()
         self.assertEqual((self._pending(), list(self.job.worker_status)), (list(range(TILES)), ["w2"]))
 
@@ -372,7 +372,7 @@ class WorkerFailureTests(_FailureTest):
         self._open_job(1, ("w1", "w2"))
         image = self._run_node("w1", 0, self._failing_sampler(AssertionError("rendered")), ("w1", "w2"))
         self.assertEqual(image.shape[0], 0)
-        self.assertEqual((self.rendered, self.submissions), ([], [("w1", 0, True)]))
+        self.assertEqual((self.rendered, self.submissions), ([], []))
         self._drain()
         self.assertEqual((self._pending(), list(self.job.worker_status)), (list(range(TILES)), ["w2"]))
 
