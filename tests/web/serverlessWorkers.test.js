@@ -142,6 +142,18 @@ describe("Runpod serverless worker panel", () => {
         expect(elements.get("api-key-saved").placeholder).toMatch(/leave blank/i);
     });
 
+    it("offers to remove a saved login only for a worker that has one", () => {
+        const base = { name: "Cloud", type: "cloud", host: "h.example", port: 443 };
+        createWorkerSettingsForm(createFormUi(), {}, { ...base, id: "with", login_configured: true });
+        createWorkerSettingsForm(createFormUi(), {}, { ...base, id: "without" });
+        expect(elements.get("clear-login-group-with").style.display).toBe("flex");
+        expect(elements.get("clear-login-group-without").style.display).toBe("none");
+        const type = elements.get("worker-type-with");
+        type.value = "local";
+        type.dispatchEvent();
+        expect(elements.get("clear-login-group-with").style.display).toBe("none");
+    });
+
     it("renders explicit endpoint profiles with installation and no-auto-detection guidance", () => {
         createWorkerSettingsForm(createFormUi(), {}, {
             id: "profile", name: "Runpod", type: "serverless", media_profile: "comfy-media-v1",
@@ -355,20 +367,44 @@ describe("Runpod serverless worker panel", () => {
         expect(JSON.stringify(extension.state.updateWorker.mock.calls)).not.toContain("secret-token");
     });
 
-    it("keeps the login typed in a worker's host, on every save", async () => {
+    it("sends a typed login once and keeps it out of the panel", async () => {
         const worker = { id: "c1", name: "Cloud", type: "cloud", host: "", port: 443, enabled: true };
         const extension = makeSaveExtension(worker);
+        const clearLogin = { checked: false };
         elements.set("name-c1", { value: "Cloud" });
         elements.set("worker-type-c1", { value: "cloud" });
         elements.set("host-c1", { value: "https://vastai:pw123@a-b.trycloudflare.com/" });
         elements.set("port-c1", { value: "443" });
-        for (let save = 1; save <= 2; save += 1) {
-            await saveWorkerSettings(extension, "c1");
-            expect(extension.api.updateWorker).toHaveBeenCalledTimes(save);
-            expect(extension.api.updateWorker.mock.lastCall[1].host).toBe("vastai:pw123@a-b.trycloudflare.com");
-            expect(worker.host).toBe("vastai:pw123@a-b.trycloudflare.com");
-            elements.get("host-c1").value = worker.host;
-        }
+        elements.set("clear-login-c1", clearLogin);
+        const sent = () => extension.api.updateWorker.mock.lastCall[1];
+
+        await saveWorkerSettings(extension, "c1");
+        expect(sent().host).toBe("vastai:pw123@a-b.trycloudflare.com");
+        expect(worker).toMatchObject({ host: "a-b.trycloudflare.com", login_configured: true });
+        expect(JSON.stringify(extension.config)).not.toContain("pw123");
+
+        // Saved again without a login: the master keeps it.
+        elements.get("host-c1").value = worker.host;
+        await saveWorkerSettings(extension, "c1");
+        expect(sent()).toMatchObject({ host: "a-b.trycloudflare.com" });
+        expect(sent()).not.toHaveProperty("clear_login");
+        expect(worker.login_configured).toBe(true);
+
+        clearLogin.checked = true;
+        await saveWorkerSettings(extension, "c1");
+        expect(sent()).toMatchObject({ host: "a-b.trycloudflare.com", clear_login: true });
+        expect(worker).not.toHaveProperty("login_configured");
+    });
+
+    it("does not say a login is saved after the address changes", async () => {
+        const worker = { id: "c1", name: "Cloud", type: "cloud", host: "old.example", port: 443, enabled: true, login_configured: true };
+        const extension = makeSaveExtension(worker);
+        elements.set("name-c1", { value: "Cloud" });
+        elements.set("worker-type-c1", { value: "cloud" });
+        elements.set("host-c1", { value: "new.example" });
+        elements.set("port-c1", { value: "443" });
+        await saveWorkerSettings(extension, "c1");
+        expect(worker).not.toHaveProperty("login_configured");
     });
 
     it("finds a worker on the same address whatever its login, and does not show the login", async () => {

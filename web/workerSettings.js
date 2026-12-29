@@ -224,6 +224,11 @@ export async function saveWorkerSettings(extension, workerId) {
     const hostTrimmed = (host || "").trim();
     // The master sends this login to the worker, so it is saved with the host.
     const savedHost = hostTrimmed && parsedHost.login ? `${parsedHost.login}@${hostTrimmed}` : hostTrimmed;
+    const clearLogin = isRemote && !parsedHost.login
+        && Boolean(document.getElementById(`clear-login-${workerId}`)?.checked);
+    // Without a typed login, the master keeps the saved one for the same address.
+    const keepsLogin = Boolean(worker.login_configured) && !clearLogin
+        && parseHostInput(worker.host).host === hostTrimmed;
     let port = parseInt(document.getElementById(`port-${workerId}`).value);
     const cudaDevice = isRemote ? undefined : parseInt(document.getElementById(`cuda-${workerId}`).value);
     const extraArgs = isRemote ? undefined : document.getElementById(`args-${workerId}`).value;
@@ -327,6 +332,7 @@ export async function saveWorkerSettings(extension, workerId) {
             name: name.trim(),
             type: workerType,
             host: isRemote ? savedHost : null,
+            ...(clearLogin ? { clear_login: true } : {}),
             port,
             cuda_device: isRemote ? null : cudaDevice,
             extra_args: isRemote ? null : extraArgs ? extraArgs.trim() : "",
@@ -337,8 +343,11 @@ export async function saveWorkerSettings(extension, workerId) {
         worker.name = name.trim();
         worker.type = workerType;
         delete worker.media_profile;
+        delete worker.login_configured;
         if (isRemote) {
-            worker.host = savedHost;
+            // The login is write-only: never copy it into extension config/state.
+            worker.host = hostTrimmed;
+            if (parsedHost.login || keepsLogin) worker.login_configured = true;
             delete worker.cuda_device;
             delete worker.extra_args;
         } else {
@@ -391,6 +400,8 @@ export function cancelWorkerSettings(extension, workerId) {
         document.getElementById(`port-${workerId}`).value = worker.port;
         document.getElementById(`cuda-${workerId}`).value = worker.cuda_device || 0;
         document.getElementById(`args-${workerId}`).value = worker.extra_args || "";
+        const clearLoginInput = document.getElementById(`clear-login-${workerId}`);
+        if (clearLoginInput) clearLoginInput.checked = false;
         const endpointInput = document.getElementById(`endpoint-id-${workerId}`);
         if (endpointInput) endpointInput.value = worker.endpoint_id || "";
         const mediaProfileInput = document.getElementById(`media-profile-${workerId}`);

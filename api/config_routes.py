@@ -27,7 +27,7 @@ except ImportError:
             save_config(config)
 from ..utils.logging import debug_log, log
 from ..utils.network import build_worker_url, handle_api_error, normalize_host
-from ..utils.secret_fields import is_secret_field_name
+from ..utils.secret_fields import is_secret_field_name, keep_host_login
 from ..utils.serverless_config import (
     SecretStoreError,
     ServerlessSecretChanges,
@@ -305,6 +305,16 @@ def _worker_address_error(worker):
     return None
 
 
+def _keep_bulk_logins(old_workers, new_workers):
+    old_hosts = {str(w.get("id")): w.get("host") for w in old_workers if isinstance(w, dict)}
+    for worker in new_workers:
+        # Only GET /distributed/config adds this field; it is not a setting.
+        worker.pop("login_configured", None)
+        clear = worker.pop("clear_login", False) is True
+        if "host" in worker and not clear and worker.get("type") != "serverless":
+            worker["host"] = keep_host_login(old_hosts.get(str(worker.get("id"))), worker["host"])
+
+
 def _bulk_address_error(old_workers, new_workers):
     # Only new or changed hosts, so a config with an old bad one can still be saved back.
     old_hosts = {str(w.get("id")): w.get("host") for w in old_workers if isinstance(w, dict)}
@@ -458,6 +468,7 @@ async def update_config_endpoint(request):
                     validated_root["workers"] = _clean_bulk_type_conversions(
                         old_workers, validated_root["workers"]
                     )
+                    _keep_bulk_logins(old_workers, validated_root["workers"])
                     address_error = _bulk_address_error(old_workers, validated_root["workers"])
                     if address_error:
                         return _error_response(address_error, 400)
@@ -627,6 +638,8 @@ async def _update_worker_endpoint(request, secret_changes):
 
             elif existing is not None:
                 if "host" in data:
+                    if data.get("clear_login") is not True:
+                        data["host"] = keep_host_login(existing.get("host"), data["host"])
                     candidate = dict(existing)
                     _apply_field_patch(candidate, data, _WORKER_FIELDS)
                     address_error = _worker_address_error(candidate)

@@ -232,6 +232,6 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 5. **Choose** "Cloud".
 6. **Configure** your cloud worker:
    - **Host**: The remote worker's IP address/domain
-     - If the address asks for a login, as on vast.ai, put it in front: `user:password@address`. Write a `/` in the password as `%2F`. The worker's card hides the login, but its settings show it, and it is saved as plain text in `gpu_config.json`.
+     - If the address asks for a login, as on vast.ai, put it in front: `user:password@address`. Write a `/` in the password as `%2F`. The panel never shows a saved login. Leave it out to keep it, type a new one to replace it, or tick **Remove the saved login**. If you change the address, type the login again. It is saved as plain text in `gpu_config.json`.
    - **Port**: 443
 7. **Save** the remote worker configuration.
