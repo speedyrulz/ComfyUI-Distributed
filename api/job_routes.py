@@ -16,6 +16,7 @@ from ..utils.image import pil_to_tensor, ensure_contiguous
 from ..utils.network import handle_api_error
 from ..utils.constants import JOB_INIT_GRACE_PERIOD
 from ..utils import transfer_codec
+from ..utils.result_images import open_result_png
 from ..utils.media_paths import resolve_media_path
 try:
     from .queue_orchestration import ensure_distributed_state, orchestrate_distributed_execution
@@ -193,7 +194,7 @@ def _decode_canonical_png_tensor(image_payload):
         raise ValueError("Field 'image' decoded to empty PNG data.")
 
     try:
-        with Image.open(io.BytesIO(png_bytes)) as img:
+        with open_result_png(png_bytes) as img:
             # PNG callbacks must retain alpha just like local IMAGE tensors.
             has_alpha = "A" in img.getbands() or "transparency" in img.info
             img = img.convert("RGBA" if has_alpha else "RGB")
@@ -666,7 +667,7 @@ async def job_complete_endpoint(request):
             errors.append("is_last: expected boolean")
         if errors:
             return await handle_api_error(request, errors, 400)
-        if _job_was_cancelled(job_id.strip()):
+        if _job_was_cancelled(job_id.strip()) or not await _job_queue_ready(job_id.strip()):
             return await handle_api_error(request, "job not initialized", 404)
 
         try:

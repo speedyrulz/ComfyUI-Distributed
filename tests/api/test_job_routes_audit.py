@@ -189,6 +189,18 @@ class JobCompleteUnknownJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 404)
         decode.assert_not_called()
 
+    async def test_legacy_result_for_an_unknown_job_is_not_decoded(self):
+        request = queue_tests._FakeRequest({
+            "job_id": "no-such-job", "worker_id": "worker-1", "batch_idx": 0,
+            "image": "data:image/png;base64,AAAA", "is_last": True,
+        })
+        with patch.object(job_routes, "JOB_INIT_GRACE_PERIOD", 0.0), \
+                patch.object(job_routes, "_decode_legacy_completion_sync") as decode:
+            response = await job_routes.job_complete_endpoint(request)
+
+        self.assertEqual(response.status, 404)
+        decode.assert_not_called()
+
     async def test_job_created_during_the_grace_period_is_still_accepted(self):
         queue = asyncio.Queue()
 

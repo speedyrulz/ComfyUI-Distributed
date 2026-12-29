@@ -67,6 +67,7 @@ def _build(messages):
     stub(f"{PKG}.upscale.payload_parsers", _parse_tiles_from_form=lambda _data: [])
 
     with patch.dict(sys.modules, stubs):
+        _load("utils.result_images", "utils/result_images.py")
         _load("upscale.job_models", "upscale/job_models.py")
         stubs[f"{PKG}.upscale"].speculative = _load("upscale.speculative", "upscale/speculative.py")
         job_store = _load("upscale.job_store", "upscale/job_store.py")

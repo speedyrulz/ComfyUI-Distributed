@@ -77,6 +77,11 @@ def _load_usdu_routes_module():
     utils_pkg = types.ModuleType(f"{package_name}.utils")
     utils_pkg.__path__ = []
     sys.modules[f"{package_name}.utils"] = utils_pkg
+    limits_spec = importlib.util.spec_from_file_location(
+        f"{package_name}.utils.result_images", Path(__file__).resolve().parents[2] / "utils" / "result_images.py")
+    limits_module = importlib.util.module_from_spec(limits_spec)
+    limits_spec.loader.exec_module(limits_module)
+    sys.modules[limits_spec.name] = limits_module
 
     prompt_server_holder = {
         "value": types.SimpleNamespace(
@@ -214,10 +219,10 @@ class _UploadField:
         self.file = io.BytesIO(data)
 
 
-def _tiny_png_bytes():
+def _tiny_png_bytes(image_format="PNG"):
     image = Image.new("RGB", (1, 1), (255, 0, 0))
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
+    image.save(buf, format=image_format)
     return buf.getvalue()
 
 
@@ -501,6 +506,9 @@ class USDURoutesTests(unittest.IsolatedAsyncioTestCase):
             (usdu_routes.submit_image_endpoint,
              {"multi_job_id": "job-i", "worker_id": "w", "image_idx": "0",
               "full_image": "plain text"}, {}),
+            (usdu_routes.submit_image_endpoint,
+             {"multi_job_id": "job-i", "worker_id": "w", "image_idx": "0",
+              "full_image": _UploadField(_tiny_png_bytes("BMP"))}, {}),
         ]
         for endpoint, payload, headers in cases:
             with self.subTest(endpoint=endpoint.__name__, payload=payload, headers=headers):

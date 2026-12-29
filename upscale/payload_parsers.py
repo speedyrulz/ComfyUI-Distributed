@@ -1,7 +1,6 @@
-import io
 import json
 
-from PIL import Image
+from ..utils.result_images import MAX_RESULT_PIXELS, open_result_png
 
 
 def _parse_tiles_from_form(data):
@@ -24,6 +23,7 @@ def _parse_tiles_from_form(data):
         raise ValueError("tiles_metadata must be a list")
 
     tiles = []
+    pixels_left = MAX_RESULT_PIXELS  # for all tiles of the request together
     for i, meta in enumerate(metadata):
         file_field = data.get(f'tile_{i}')
         if file_field is None or not hasattr(file_field, 'file'):
@@ -31,7 +31,9 @@ def _parse_tiles_from_form(data):
 
         raw = file_field.file.read()
         try:
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
+            with open_result_png(raw, pixels_left) as opened:
+                img = opened.convert("RGB")
+            pixels_left -= img.width * img.height
         except Exception as e:
             raise ValueError(f"Invalid image data for tile {i}: {e}")
 

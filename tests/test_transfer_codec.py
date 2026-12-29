@@ -410,3 +410,12 @@ def test_encoding_stays_only_a_few_frames_ahead_of_the_sender(monkeypatch):
     next(chunks)
     assert len(encoded) == 2
     assert 1 + len(list(chunks)) == len(encoded) == 9
+
+
+def test_only_the_transfer_formats_are_read():
+    image = Image.new("RGB", (8, 8))
+    for name in ("BMP", "TIFF", "GIF"):
+        data = io.BytesIO()
+        image.save(data, format=name)
+        with pytest.raises(tc.TransferCodecError):
+            tc.decode_image_frame(data.getvalue(), (8, 8))
