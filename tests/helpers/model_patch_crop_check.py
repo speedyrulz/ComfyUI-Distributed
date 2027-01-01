@@ -137,6 +137,15 @@ def check_qwen_image_21_fun_control(crop):
     check_tiles_follow_their_part_of_the_control(crop, model, apply_node, torch.zeros(1, 64, 4, 4), text_dim=8)
 
 
+def sample_once(model):
+    """One short run on a 64x64 pixel Anima tile."""
+    generator = torch.Generator().manual_seed(5)
+    latent = torch.zeros(1, 16, 1, 8, 8)
+    text = [[torch.randn(1, 5, 8, generator=generator), {}]]
+    return comfy.sample.sample(model, torch.randn(latent.shape, generator=generator), 2, 1.0, "euler", "simple",
+                               text, text, latent, disable_pbar=True, seed=0)
+
+
 def check_anima_lllite(crop, cond_in_channels):
     """cond_in_channels: 3 takes the control image, 4 takes the mask as well (inpainting)."""
     model = _tiny_model(comfy.supported_models.Anima, image_model="anima", max_img_h=240, max_img_w=240,
@@ -160,6 +169,14 @@ def check_anima_lllite(crop, cond_in_channels):
             model, control_net, image[:, y1:y2, x1:x2], 10.0, 0.0, end_percent, mask=mask[:, y1:y2, x1:x2])[0]
 
     check_tiles_follow_their_part_of_the_control(crop, model, apply_node, torch.zeros(1, 16, 1, 8, 8), text_dim=8)
+
+    # A 128x64 crop that is stretched to a 64x64 tile: the control must be stretched too, not cut to the middle.
+    controlled = apply_node(model)
+    image = torch.nn.functional.interpolate(image[:, :64].movedim(-1, 1), (64, 64), mode="bicubic").movedim(1, -1)
+    mask = torch.nn.functional.interpolate(mask[:, None, :64], (64, 64), mode="nearest-exact")[:, 0]
+    expected = sample_once(apply_node(model, 0, 0, 64, 64))
+    with crop.crop_model_cond(controlled, (0, 0, 128, 64), (128, 128), (128, 128), (64, 64)) as tile_model:
+        assert torch.allclose(sample_once(tile_model), expected, atol=1e-5), "the control is not stretched like the tile"
 
 
 def main():

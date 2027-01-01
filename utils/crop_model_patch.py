@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import torch
 
 from .logging import debug_log, log
-from .usdu_utils import resize_region
+from .usdu_utils import resize_region, resize_tensor
 
 
 @contextmanager
@@ -32,7 +32,7 @@ def crop_model_cond(model, crop_regions, init_size, canvas_size, tile_size, late
             if type(patch).__name__ not in ("DiffSynthCnetPatch", "ZImageControlPatch", "AnimaLLLitePatch"):
                 continue
             try:
-                tile_patches[id(patch)] = ModelPatchCropper(patch).crop(crop_regions, canvas_size, latent_crop)
+                tile_patches[id(patch)] = ModelPatchCropper(patch).crop(crop_regions, canvas_size, tile_size, latent_crop)
             except Exception as exc:
                 _report_uncropped(patch, exc)
 
@@ -102,6 +102,7 @@ def _crop_fun_controls(patched_model, crop_regions, canvas_size):
         try:
             if hooked_blocks[key] != set(control.injection_layers):
                 raise ValueError("another node wraps or replaces its block patches")
+            # No tile size: this control stretches its inputs to the tile itself.
             tile_controls[key] = ModelPatchCropper(control).crop(crop_regions, canvas_size)
         except Exception as exc:
             _report_uncropped(control, exc)
@@ -152,8 +153,12 @@ class ModelPatchCropper:
                 f"{self.patch_class} missing required attrs: {', '.join(missing)}"
             )
 
-    def crop(self, crop_regions, canvas_size, latent_crop=False):
-        """Return a copy of the patch cropped to ``crop_regions`` (canvas pixel boxes)."""
+    def crop(self, crop_regions, canvas_size, tile_size=None, latent_crop=False):
+        """Return a copy of the patch cropped to ``crop_regions`` (canvas pixel boxes).
+
+        With ``tile_size`` (width, height), crops of another shape are stretched to it,
+        as the tile image is: ComfyUI would cut them to the tile's shape instead.
+        """
         patch = self.patch
 
         if not isinstance(crop_regions, list):
@@ -162,6 +167,19 @@ class ModelPatchCropper:
         if all(getattr(patch, name, None) is None for name in ("image", "inpaint_image", "mask")):
             raise ValueError("the patch has no control image, inpaint image or mask")
 
+        def stretch(crop, mode):
+            # crop: [..., H, W]. One that already has the tile's shape keeps its resolution.
+            height, width = crop.shape[-2:]
+            if tile_size is None or width * tile_size[1] == height * tile_size[0]:
+                return crop
+            size = (tile_size[1], tile_size[0])
+            if not crop.is_floating_point():
+                crop = crop.float()  # torch cannot resize bool or int masks
+            return resize_tensor(crop.reshape(-1, 1, height, width), size, mode).reshape(*crop.shape[:-2], *size)
+
+        # Each as ComfyUI resizes it for this patch.
+        image_mode = "bicubic" if self.patch_class == "AnimaLLLitePatch" else "area"
+
         def crop_image(image):
             if image is None:
                 return None
@@ -169,17 +187,17 @@ class ModelPatchCropper:
             for crop_region in crop_regions:
                 x1, y1, x2, y2 = resize_region(crop_region, canvas_size, (image.shape[2], image.shape[1]))
                 crops.append(image[:, y1:y2, x1:x2, :])
-            return torch.cat(crops, dim=0)
+            return stretch(torch.cat(crops, dim=0).movedim(-1, 1), image_mode).movedim(1, -1)
 
         def crop_mask(mask):
-            # Masks keep their own resolution; their last two dims are (H, W).
+            # A mask can have its own resolution; its last two dims are (H, W).
             if not isinstance(mask, torch.Tensor) or mask.ndim < 2:
                 return mask
             crops = []
             for crop_region in crop_regions:
                 x1, y1, x2, y2 = resize_region(crop_region, canvas_size, (mask.shape[-1], mask.shape[-2]))
                 crops.append(mask[..., y1:y2, x1:x2])
-            return torch.cat(crops, dim=0)
+            return stretch(torch.cat(crops, dim=0), "nearest-exact")
 
         tile_patch = copy.copy(patch)
         cropped_image = crop_image(patch.image)
@@ -190,7 +208,6 @@ class ModelPatchCropper:
         if latent_crop:
             image_size = (patch.image.shape[2], patch.image.shape[1])  # (W,H)
             tile_patch.image = cropped_image
-            tile_patch.encoded_image_size = (cropped_image.shape[1], cropped_image.shape[2])
             downscale_ratio = patch.vae.spacial_compression_encode()
             cropped_latents = []
             for crop_region in crop_regions:
@@ -198,6 +215,7 @@ class ModelPatchCropper:
                 x1, y1, x2, y2 = tuple(x // downscale_ratio for x in resized_crop)
                 cropped_latents.append(patch.encoded_image[:, :, y1:y2, x1:x2])
             tile_patch.encoded_image = torch.cat(cropped_latents, dim=0)
+            tile_patch.encoded_image_size = tuple(n * downscale_ratio for n in tile_patch.encoded_image.shape[-2:])
             return tile_patch
 
         # Re-run the patch's own constructor on the copy with the cropped inputs,

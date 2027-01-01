@@ -208,6 +208,55 @@ class ModelPatchCropTests(unittest.TestCase):
             self.assertTrue(torch.equal(block.inpaint_image, inpaint[:, :512, :512, :]))
             self.assertTrue(torch.equal(block.mask, mask[..., :512, :512]))
 
+    def test_control_is_stretched_like_the_tile(self):
+        # Canvas as wide as one 1024 px tile: the 1024x1056 crop becomes a 1056x1056 tile.
+        # ComfyUI would cut a control of another shape to 1024x1024 instead.
+        canvas, region, tile_size = (1024, 2048), (0, 992, 1024, 2048), (1056, 1056)
+        rows = torch.arange(2048.0)  # every pixel holds its canvas row
+        image = rows.view(1, -1, 1, 1).expand(1, 2048, 1024, 3)
+        mask = rows.view(1, 1, 1, -1, 1).expand(1, 1, 1, 2048, 1024)
+        small = image[:, ::2, ::2]  # a control image at half the canvas size
+        model = _Patcher({
+            "double_block": [
+                DiffSynthCnetPatch(_MODEL_PATCH, _VAE(), image, 1.0, mask),
+                ZImageControlPatch(_MODEL_PATCH, _VAE(), image, 1.0, inpaint_image=small, mask=mask),
+            ],
+            **_anima_patches(AnimaLLLitePatch(_MODEL_PATCH, image, mask[0, 0], 1.0, 1.0, 0.0)),
+        })
+        fun = QwenImage21FunControlPatch(_MODEL_PATCH, _VAE(), image, 1.0)
+        fun.register(model)
+
+        with self.module.crop_model_cond(model, region, canvas, canvas, tile_size) as tile_model:
+            diffsynth, zimage = _patches(tile_model, "double_block")
+            anima = _patches(tile_model, "post_input")[0]
+            for cropped in (diffsynth.image, zimage.image, anima.image):
+                self.assertEqual(tuple(cropped.shape), (1, 1056, 1056, 3))
+                self.assertTrue(torch.allclose(cropped[0, :, 0, 0], rows[992:]))
+            self.assertEqual(tuple(zimage.inpaint_image.shape), (1, 1056, 1056, 3))
+            self.assertTrue(torch.allclose(zimage.inpaint_image[0, :, 0, 0], rows[992:], atol=1.0))
+            for cropped in (diffsynth.mask, zimage.mask, anima.mask):
+                self.assertEqual(tuple(cropped.shape[-2:]), (1056, 1056))
+                self.assertEqual(cropped.ndim, 3 if cropped is anima.mask else 5)
+                self.assertTrue(torch.equal(cropped.reshape(-1, 1056, 1056)[0, :, 0], rows[992:]))
+            # The size ComfyUI compares with the latent, so it does not encode again.
+            self.assertEqual(diffsynth.encoded_image_size, (1056, 1056))
+            # ComfyUI stretches this control itself.
+            tile_fun = tile_model.wrappers["diffusion_model"][None][0].__self__
+            self.assertTrue(torch.equal(tile_fun.image, image[:, 992:]))
+        self.assertEqual(self.logged, [])
+
+    def test_bool_and_int_masks_are_stretched_too(self):
+        image = torch.rand(1, 128, 64, 3)
+        for dtype in (torch.bool, torch.int64):
+            mask = torch.zeros(1, 128, 64, dtype=dtype)
+            mask[:, 100:] = 1
+            model = _Patcher(_anima_patches(AnimaLLLitePatch(_MODEL_PATCH, image, mask, 1.0, 1.0, 0.0)))
+            with self.module.crop_model_cond(model, (0, 56, 64, 128), (64, 128), (64, 128), (72, 72)) as tile_model:
+                cropped = _patches(tile_model, "post_input")[0].mask
+                self.assertEqual(tuple(cropped.shape), (1, 72, 72))
+                self.assertEqual(cropped[0, :, 0].tolist(), [0.0] * 44 + [1.0] * 28)
+        self.assertEqual(self.logged, [])
+
     def test_shared_patch_and_model_are_never_changed(self):
         hint = torch.rand(1, 1024, 1024, 3)
         patches = [
