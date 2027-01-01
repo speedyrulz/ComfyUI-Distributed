@@ -3,6 +3,7 @@ import { api } from "../../scripts/api.js";
 import { DistributedUI } from './ui.js';
 
 import { createStateManager } from './stateManager.js';
+import { approvedWorkers, initialStatus } from "./workerApproval.js";
 import { createApiClient } from './apiClient.js';
 import { refreshEntityCards, renderSidebarContent, updateWorkerCard } from './sidebarRenderer.js';
 import { handleInterruptWorkers, handleClearMemory } from './workerUtils.js';
@@ -108,11 +109,11 @@ export class DistributedExtension {
     // --- State & Config Management (Single Source of Truth) ---
 
     get enabledWorkers() {
-        return this.config?.workers?.filter(w => w.enabled) || [];
+        return approvedWorkers(this.config);
     }
 
     get isEnabled() {
-        return this.enabledWorkers.length > 0;
+        return this.config?.workers?.some(w => w.enabled) ?? false;
     }
 
     isMasterParticipationEnabled() {
@@ -141,6 +142,11 @@ export class DistributedExtension {
         if (this.panelElement && !refreshEntityCards(this, { master: true })) {
             renderSidebarContent(this, this.panelElement);
         }
+    }
+
+    async refreshPermissions() {
+        await this.loadConfig();
+        if (this.panelElement) await renderSidebarContent(this, this.panelElement);
     }
 
     async loadConfig() {
@@ -226,7 +232,7 @@ export class DistributedExtension {
             // Immediately update status dot based on enabled state
             const statusDot = document.getElementById(`status-${workerId}`);
             if (statusDot) {
-                this.ui.updateStatusDot(workerId, STATUS_COLORS.DISABLED_GRAY, enabled ? "Checking…" : "Disabled", false);
+                this.ui.updateStatusDot(workerId, STATUS_COLORS.DISABLED_GRAY, initialStatus(this.config, worker), false);
             }
         }
         

@@ -41,7 +41,7 @@ class _OrchestrationCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.patch.stop)
         self.worker = {"id": "w1", "name": "Worker", "type": "local", "port": 8189, "enabled": True}
         self.settings = {"master_delegate_only": False}
-        self.q.load_config = lambda: {"workers": [self.worker], "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": [self.worker], "settings": self.settings}
         self.q.select_active_workers = AsyncMock(side_effect=lambda workers, _ws, delegate, **kw: (workers, delegate))
         self.q.select_least_busy_worker = AsyncMock()
         sys.modules[PKG + ".api.orchestration.dispatch"].AmbiguousDispatchError = lb_orchestration.AmbiguousDispatchError
@@ -252,7 +252,7 @@ class DispatchFailureNoticeTests(_OrchestrationCase):
         self.notices.reset()
         self.workers = [dict(self.worker, id=f"w{index}", name=f"Worker {index}", port=8188 + index)
                         for index in range(1, 7)]
-        self.q.load_config = lambda: {"workers": self.workers, "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": self.workers, "settings": self.settings}
         self.q.cancel_runs = AsyncMock()
         self.q.queue_prompt_payload = AsyncMock(return_value={"prompt_id": "p", "number": 1})
         self.outcomes = {

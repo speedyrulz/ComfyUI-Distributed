@@ -61,7 +61,7 @@ class QueueCase(unittest.IsolatedAsyncioTestCase):
         self.settings = {"model_preflight": "off", "websocket_orchestration": False}
         self.workers = [{"id": name, "name": name, "type": "local", "port": 8189, "enabled": True}
                         for name in ("w1", "w2")]
-        self.q.load_config = lambda: {"workers": self.workers, "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": self.workers, "settings": self.settings}
         self.q.select_active_workers = AsyncMock(side_effect=lambda workers, _ws, delegate, **kw: (workers, delegate))
         self.sent = []  # (worker id, sent with front)
 

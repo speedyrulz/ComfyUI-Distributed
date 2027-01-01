@@ -72,6 +72,8 @@ ComfyUI Distributed supports four types of workers:
 
 ## Installation
 
+> **New in 1.8:** you can keep a [list of approved workers](docs/worker-permissions.md) on the computer that runs ComfyUI. In this fork it is optional: without that file your saved workers keep working. A Serverless pool that is switched off now takes no new paid jobs, even when a request names it. Jobs already sent go on.
+
 1. **Clone this repository** into your ComfyUI custom nodes directory:
    ```bash
    git clone https://github.com/speedyrulz/ComfyUI-Distributed.git
@@ -339,7 +341,7 @@ If my custom nodes have added value to your workflow, consider fueling future de
 
 Your support helps keep this project thriving.
 
-Buy me a coffee at: https://buymeacoffee.com/robertvoy
+Buy me a coffee at: https://github.com/sponsors/robertvoy
 
 
 

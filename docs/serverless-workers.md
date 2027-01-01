@@ -23,7 +23,9 @@ A **Serverless (Runpod)** worker is a queue-based endpoint, not a permanent Comf
 
 - Anyone able to queue arbitrary workflows can run code and spend endpoint credits. Like ComfyUI itself, the panel must not be exposed to untrusted users.
 - Use HTTPS or a trusted local connection when entering keys.
-- Keys are write-only. Leave the key field blank to retain a saved key.
+- Keys are write-only. Leave the key field blank to retain a saved key. If you change the endpoint ID, enter a new key or clear the saved one.
+- A pool that is switched off takes no new paid jobs: a request that names it is refused, and waiting items are not sent. Jobs already sent go on. If you are not sure a job was sent, check its status before you send it again.
+- When [approvals are on](worker-permissions.md), the endpoint also needs an entry with `paid: true`. This is not a spending limit: anyone who can use the panel can switch an approved pool back on.
 - A saved key is required before enabling a worker.
 - To remove a key, select **Clear saved API key**. The checkbox is unavailable while the worker is enabled, so turn the worker off first.
 

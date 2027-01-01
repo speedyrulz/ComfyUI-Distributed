@@ -61,7 +61,7 @@ async def post_worker_error(master_url, job_id, worker_id, error):
     from ..utils.network import get_client_session
     import aiohttp
     try:
-        session = await get_client_session()
+        session = await get_client_session(purpose="callback")
         async with session.post(
             f"{master_url}/distributed/job_complete",
             json={"job_id": job_id, "worker_id": worker_id, "worker_error": error, "is_last": True},

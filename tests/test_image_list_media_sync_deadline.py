@@ -113,6 +113,7 @@ class ImageListMediaSyncDeadlineTest(unittest.TestCase):
         sys.modules["_image_list_boundaries.utils.logging"].debug_log = harness.logs.append
         sys.modules["_image_list_boundaries.utils.trace_logger"] = types.SimpleNamespace(
             trace_debug=lambda *args: None, trace_info=lambda *args: None)
+        sys.modules["_image_list_boundaries.utils"].__path__ = [str(ROOT / "utils")]
         sys.modules[name] = media
         spec.loader.exec_module(media)
         media.fetch_worker_path_separator = AsyncMock(return_value="/")

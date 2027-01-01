@@ -230,11 +230,11 @@ async def listen(app):
     return runner, site._server.sockets[0].getsockname()[1]
 
 
-def finish_queue_item(ps, item_id, executor):
-    ps.prompt_queue.task_done(item_id, executor.history_result,
+def finish_queue_item(ps, item_id, run):
+    ps.prompt_queue.task_done(item_id, run.history_result,
         status=execution.PromptQueue.ExecutionStatus(
-            status_str='success' if executor.success else 'error',
-            completed=executor.success, messages=executor.status_messages),
+            status_str='success' if run.success else 'error',
+            completed=run.success, messages=run.status_messages),
         process_item=lambda item: item[:5] + item[6:])
 
 
@@ -276,8 +276,8 @@ async def worker_main():
             await wake.wait()
             while (queued := ps.prompt_queue.get(timeout=0)) is not None:
                 entry, item_id = queued
-                await asyncio.to_thread(executor.execute, entry[2], entry[1], entry[3], entry[4])
-                finish_queue_item(ps, item_id, executor)
+                run = await asyncio.to_thread(executor.execute, entry[2], entry[1], entry[3], entry[4]) or executor
+                finish_queue_item(ps, item_id, run)
             wake.clear()
     app.add_routes([route for route in ps.routes if
                     (route.path in ('/queue', '/history/{prompt_id}') or
@@ -370,6 +370,15 @@ async def coordinator():
     runner, port = await listen(app)
     ps.port = port  # Match the listener used by local-worker callback resolution.
     processes, stderr_files = [], []
+    policy = importlib.import_module(module.__name__ + '.utils.worker_policy')
+    private = tempfile.TemporaryDirectory(prefix='direct-policy-')
+    owner = Path(private.name) / 'policy.json'
+    owner.touch(mode=0o600)
+    os.environ['COMFYUI_DISTRIBUTED_POLICY'] = str(owner)
+    def grant(workers):
+        owner.write_text(json.dumps({'version': 1, 'workers': [policy.profile(w) for w in workers],
+                                     'callbacks': [f'http://127.0.0.1:{port}']}))
+
     # Old worker capability refusal is read-only and precedes input evaluation.
     legacy_app = web.Application()
     legacy_requests = []
@@ -381,8 +390,10 @@ async def coordinator():
     dispatch_module = importlib.import_module(module.__name__ + '.api.orchestration.dispatch')
     try:
         try:
-            await dispatch_module.preflight_image_list_workers([
-                {'id': 'legacy', 'type': 'local', 'host': '127.0.0.1', 'port': legacy_port}])
+            old = {'id': 'legacy', 'type': 'local', 'host': '127.0.0.1', 'port': legacy_port}
+            grant([old])
+            with patch.object(config_mod, 'load_config', return_value={'workers': [old]}):
+                await dispatch_module.preflight_image_list_workers([old])
             raise AssertionError('legacy worker accepted')
         except RuntimeError as exc:
             assert 'upgrade' in str(exc), str(exc)
@@ -415,6 +426,7 @@ async def coordinator():
                                 'port': worker_port, 'enabled': True})
             config = {'workers': workers, 'settings': {'websocket_orchestration': False, 'master_delegate_only': True},
                       'master': {'host': f'http://127.0.0.1:{port}'}}
+            grant(workers)
             prompt = graph(f'http://127.0.0.1:{port}', [w['id'] for w in workers])
             valid = await execution.validate_prompt('network-acceptance', prompt, None)
             assert valid[0], valid
@@ -426,7 +438,9 @@ async def coordinator():
             prompt['2']['inputs'].pop('image_list_master_callback')
             saved_prompt = copy.deepcopy(prompt)
             outer_executions = []
+            run = None
             async def enqueue(prompt_obj, workflow, client_id, *, prepared=None, **kwargs):
+                nonlocal run
                 # Orchestration validates the master prompt before dispatching and
                 # passes that result in; queue what it prepared, as production does.
                 prepared = prepared.prompt if prepared is not None else prompt_obj
@@ -453,19 +467,18 @@ async def coordinator():
                 entry, item_id = ps.prompt_queue.get(timeout=0)
                 assert lifecycle.has_safe_execution_targets(ps, pid, prepared)
                 before_captures = len(CAPTURED)
-                await asyncio.to_thread(executor.execute, entry[2], entry[1], entry[3], entry[4])
-                finish_queue_item(ps, item_id, executor)
+                run = await asyncio.to_thread(executor.execute, entry[2], entry[1], entry[3], entry[4]) or executor
+                finish_queue_item(ps, item_id, run)
                 assert ps.prompt_queue.get_current_queue_volatile() == ([], [])
                 history = ps.prompt_queue.get_history(pid)[pid]
                 assert Counter(history['prompt'][4]) == Counter(targets)
                 assert not lifecycle.has_safe_execution_targets(ps, pid, prepared)
                 outer_executions.append({'prompt_id': pid, 'targets': targets,
                                          'captures': len(CAPTURED) - before_captures})
-                if executor.success:
+                if run.success:
                     assert len(CAPTURED) == before_captures + 1, 'post-End Capture must run exactly once'
                 return {'prompt_id': pid, 'number': number, 'node_errors': checked[3]}
             with patch.object(config_mod, 'load_config', return_value=config), \
-                 patch.object(orchestration, 'load_config', return_value=config), \
                  patch.object(orchestration, 'queue_prompt_payload', enqueue), \
                  patch.object(config_mod, 'get_worker_timeout_seconds', return_value=15):
                 queued = await asyncio.wait_for(orchestration.orchestrate_distributed_execution(
@@ -473,10 +486,10 @@ async def coordinator():
                 assert queued[0] == 'network-acceptance' and queued[2] == 2, queued
                 assert not ps.distributed_pending_jobs, 'image-list created unused Collector queues'
             assert prompt == saved_prompt, 'queue preparation changed the saved/source graph'
-            if not executor.success:
+            if not run.success:
                 for err in stderr_files:
                     err.flush(); err.seek(0); print(err.read(), file=sys.stderr)
-            assert executor.success, executor.status_messages
+            assert run.success, run.status_messages
             assert len(SOURCE_CALLS) == 1 and not BRANCH_CALLS and not UTILITY_CALLS
             assert len(CAPTURED) == 1
             check_carried_values()
@@ -523,13 +536,12 @@ async def coordinator():
                 'images': ['7', 0], 'masks': ['7', 1], 'texts': ['7', 2], 'values': ['7', 3]}}
             saved_chained = copy.deepcopy(chained)
             with patch.object(config_mod, 'load_config', return_value=config), \
-                 patch.object(orchestration, 'load_config', return_value=config), \
                  patch.object(orchestration, 'queue_prompt_payload', enqueue), \
                  patch.object(config_mod, 'get_worker_timeout_seconds', return_value=15):
                 await asyncio.wait_for(orchestration.orchestrate_distributed_execution(
                     chained, None, 'test', ['slow']), 45)
             assert chained == saved_chained
-            assert executor.success, executor.status_messages
+            assert run.success, run.status_messages
             assert len(CAPTURED) == 2 and len(CAPTURED[1][0]) == 2
             assert all(torch.equal(image, torch.zeros((1, 8, 8, 3))) for image in CAPTURED[1][0])
             assert CAPTURED[1][1:] == ([None, None], [None, None])
@@ -560,13 +572,12 @@ async def coordinator():
                         async with session.get(f"http://127.0.0.1:{worker['port']}/test-stats") as response:
                             before_worker_stats.append(await response.json())
                 with patch.object(config_mod, 'load_config', return_value=config), \
-                     patch.object(orchestration, 'load_config', return_value=config), \
-                     patch.object(orchestration, 'queue_prompt_payload', enqueue), \
+                         patch.object(orchestration, 'queue_prompt_payload', enqueue), \
                      patch.object(config_mod, 'get_worker_timeout_seconds', return_value=15):
                     queued = await asyncio.wait_for(orchestration.orchestrate_distributed_execution(
                         case_prompt, None, 'test', selected), 45)
                 assert case_prompt == saved_case and prompt == saved_prompt, (mode, 'saved/source graph changed')
-                assert executor.success, (mode, executor.status_messages)
+                assert run.success, (mode, run.status_messages)
                 assert queued[2] == len(selected)
                 assert len(SOURCE_CALLS) == before_sources + 1, 'source was reevaluated per local item'
                 local_calls = BRANCH_CALLS[before_local:]
@@ -624,12 +635,11 @@ async def coordinator():
             previous_outputs = CAPTURED[-1]
             executor = comfy_compat.results(execution.PromptExecutor(ps, cache_args={'ram': 0, 'ram_inactive': 0}, asset_manager=assets))
             with patch.object(config_mod, 'load_config', return_value=config), \
-                 patch.object(orchestration, 'load_config', return_value=config), \
                  patch.object(orchestration, 'queue_prompt_payload', enqueue), \
                  patch.object(config_mod, 'get_worker_timeout_seconds', return_value=15):
                 await asyncio.wait_for(orchestration.orchestrate_distributed_execution(
                     prompt, None, 'test', []), 45)
-            assert executor.success, executor.status_messages
+            assert run.success, run.status_messages
             assert len(SOURCE_CALLS) == before_sources + 1
             assert len(BRANCH_CALLS) == before_local
             assert len(MODEL_CALLS) == before_models
@@ -720,8 +730,8 @@ async def coordinator():
     finally:
         await runner.cleanup()
         network = importlib.import_module(module.__name__ + '.utils.network')
-        session = await network.get_client_session()
-        await session.close()
+        await network.cleanup_client_session()
+        private.cleanup()
 
 
 if __name__ == '__main__':

@@ -2,8 +2,88 @@ import { renderSidebarContent } from './sidebarRenderer.js';
 import { generateUUID } from './constants.js';
 import { parseHostInput, withoutLogin } from './urlUtils.js';
 import { toggleWorkerExpanded } from './workerLifecycle.js';
+import { enforced } from './workerApproval.js';
 
 const WORKERS_CHANGED_EVENT = "distributed:workers-changed";
+
+export const VRAM_MODES = ["default", "lowvram", "normalvram", "highvram", "novram"];
+
+const LEGACY_EXTRA_ARG_VRAM_MODES = new Map([
+    ["--lowvram", "lowvram"],
+    ["--normalvram", "normalvram"],
+    ["--highvram", "highvram"],
+    ["--novram", "novram"],
+]);
+
+/**
+ * Interpret only exact whitespace-separated legacy tokens. Anything else is
+ * reported so the UI can warn and ask before clearing it on save.
+ */
+export function parseLegacyExtraArgs(raw, settings = {}) {
+    const text = typeof raw === "string" ? raw : "";
+    const trimmed = text.trim();
+    const tokens = trimmed ? trimmed.split(/\s+/) : [];
+    const unsupported = [];
+    const vramModes = [];
+    let allowLan = false;
+    let disableSmartMemory = false;
+
+    for (const token of tokens) {
+        if (token === "--listen") {
+            allowLan = true;
+        } else if (token === "--disable-smart-memory") {
+            disableSmartMemory = true;
+        } else if (LEGACY_EXTRA_ARG_VRAM_MODES.has(token)) {
+            vramModes.push(LEGACY_EXTRA_ARG_VRAM_MODES.get(token));
+        } else {
+            unsupported.push(token);
+        }
+    }
+
+    const distinctVramModes = [...new Set(vramModes)];
+    const duplicate = new Set(tokens).size !== tokens.length;
+    const overlaps = (allowLan && settings.allow_lan !== undefined) ||
+        (disableSmartMemory && settings.disable_smart_memory !== undefined) ||
+        (vramModes.length > 0 && settings.vram_mode !== undefined);
+    const ambiguous = distinctVramModes.length > 1 || duplicate || overlaps;
+    return {
+        allow_lan: allowLan,
+        vram_mode: distinctVramModes.length === 1 ? distinctVramModes[0] : "default",
+        disable_smart_memory: disableSmartMemory,
+        tokens,
+        vram_modes: distinctVramModes,
+        unsupported,
+        ambiguous,
+        hasWarning: unsupported.length > 0 || ambiguous,
+    };
+}
+
+export function describeLegacyExtraArgsIssues(parsed) {
+    const parts = [];
+    if (parsed.unsupported.length > 0) {
+        parts.push(`unsupported extra args: ${parsed.unsupported.join(" ")}`);
+    }
+    if (parsed.ambiguous) {
+        parts.push(`duplicate or conflicting launch settings: ${parsed.tokens.join(" ")}`);
+    }
+    return parts.join("; ");
+}
+
+export function getLocalSettingsFromWorker(worker = {}) {
+    const legacy = parseLegacyExtraArgs(worker.extra_args, worker);
+    const hasVramMode = VRAM_MODES.includes(worker.vram_mode);
+    return {
+        allow_lan: worker.allow_lan !== undefined ? Boolean(worker.allow_lan) : legacy.allow_lan,
+        vram_mode: hasVramMode
+            ? worker.vram_mode
+            : (worker.vram_mode !== undefined ? "default" : legacy.vram_mode),
+        disable_smart_memory: worker.disable_smart_memory !== undefined
+            ? Boolean(worker.disable_smart_memory)
+            : legacy.disable_smart_memory,
+        legacy,
+        legacyWarning: legacy.hasWarning,
+    };
+}
 
 function emitWorkersChanged(extension) {
     if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") {
@@ -102,6 +182,16 @@ async function saveServerlessWorkerSettings(extension, worker, workerId, name) {
         showServerlessValidationError(extension, "Timeout must be an integer between 30 and 86400 seconds");
         return;
     }
+    const endpointChanged = worker.type === "serverless"
+        && Boolean(worker.endpoint_id)
+        && worker.endpoint_id !== endpointId;
+    if (endpointChanged && apiKey.length === 0 && !clearApiKey) {
+        showServerlessValidationError(
+            extension,
+            "Changing the Runpod endpoint ID requires a new API key or explicit clear of the saved key",
+        );
+        return;
+    }
 
     const updateData = {
         name: name.trim(),
@@ -139,9 +229,13 @@ async function saveServerlessWorkerSettings(extension, worker, workerId, name) {
         delete worker.port;
         delete worker.cuda_device;
         delete worker.extra_args;
+        delete worker.allow_lan;
+        delete worker.vram_mode;
+        delete worker.disable_smart_memory;
 
         extension.state.updateWorker(workerId, { enabled: worker.enabled });
         emitWorkersChanged(extension);
+        await extension.loadConfig?.();
         extension.app.extensionManager.toast.add({
             severity: "success",
             summary: "Settings saved",
@@ -231,7 +325,13 @@ export async function saveWorkerSettings(extension, workerId) {
         && parseHostInput(worker.host).host === hostTrimmed;
     let port = parseInt(document.getElementById(`port-${workerId}`).value);
     const cudaDevice = isRemote ? undefined : parseInt(document.getElementById(`cuda-${workerId}`).value);
-    const extraArgs = isRemote ? undefined : document.getElementById(`args-${workerId}`).value;
+    // Free-form arguments are kept unless approvals are on.
+    const approvalsOn = enforced(extension.config);
+    const extraArgs = isRemote || approvalsOn ? "" : document.getElementById(`args-${workerId}`).value.trim();
+    const vramModeInput = document.getElementById(`vram-mode-${workerId}`);
+    const vramMode = VRAM_MODES.includes(vramModeInput?.value) ? vramModeInput.value : "default";
+    const allowLan = Boolean(document.getElementById(`allow-lan-${workerId}`)?.checked);
+    const disableSmartMemory = Boolean(document.getElementById(`disable-smart-memory-${workerId}`)?.checked);
 
     if (isRemote && Number.isFinite(parsedHost.port)) {
         port = parsedHost.port;
@@ -327,6 +427,17 @@ export async function saveWorkerSettings(extension, workerId) {
         !worker.enabled;
     const nextEnabled = isRemote && hostTrimmed && wasUnconfiguredRemote ? true : worker.enabled;
 
+    if (!isRemote && approvalsOn) {
+        const legacy = parseLegacyExtraArgs(worker.extra_args, worker);
+        if (legacy.hasWarning) {
+            const proceed = confirm(
+                `Worker "${name.trim()}" has saved extra arguments that the typed local controls cannot keep:\n\n` +
+                `${describeLegacyExtraArgsIssues(legacy)}\n\nSaving will clear extra_args. Continue?`
+            );
+            if (!proceed) return;
+        }
+    }
+
     try {
         await extension.api.updateWorker(workerId, {
             name: name.trim(),
@@ -335,7 +446,10 @@ export async function saveWorkerSettings(extension, workerId) {
             ...(clearLogin ? { clear_login: true } : {}),
             port,
             cuda_device: isRemote ? null : cudaDevice,
-            extra_args: isRemote ? null : extraArgs ? extraArgs.trim() : "",
+            extra_args: isRemote ? null : extraArgs,
+            allow_lan: isRemote ? null : allowLan,
+            vram_mode: isRemote ? null : vramMode,
+            disable_smart_memory: isRemote ? null : disableSmartMemory,
             enabled: nextEnabled,
         });
 
@@ -350,10 +464,16 @@ export async function saveWorkerSettings(extension, workerId) {
             if (parsedHost.login || keepsLogin) worker.login_configured = true;
             delete worker.cuda_device;
             delete worker.extra_args;
+            delete worker.allow_lan;
+            delete worker.vram_mode;
+            delete worker.disable_smart_memory;
         } else {
             delete worker.host;
             worker.cuda_device = cudaDevice;
-            worker.extra_args = extraArgs ? extraArgs.trim() : "";
+            worker.extra_args = extraArgs;
+            worker.allow_lan = allowLan;
+            worker.vram_mode = vramMode;
+            worker.disable_smart_memory = disableSmartMemory;
         }
         worker.port = port;
         worker.enabled = nextEnabled;
@@ -361,6 +481,7 @@ export async function saveWorkerSettings(extension, workerId) {
         // Sync to state
         extension.state.updateWorker(workerId, { enabled: nextEnabled });
         emitWorkersChanged(extension);
+        await extension.loadConfig?.();
 
         extension.app.extensionManager.toast.add({
             severity: "success",
@@ -399,9 +520,18 @@ export function cancelWorkerSettings(extension, workerId) {
         document.getElementById(`host-${workerId}`).value = worker.host || "";
         document.getElementById(`port-${workerId}`).value = worker.port;
         document.getElementById(`cuda-${workerId}`).value = worker.cuda_device || 0;
-        document.getElementById(`args-${workerId}`).value = worker.extra_args || "";
+        const argsInput = document.getElementById(`args-${workerId}`);
+        if (argsInput) argsInput.value = worker.extra_args || "";
         const clearLoginInput = document.getElementById(`clear-login-${workerId}`);
         if (clearLoginInput) clearLoginInput.checked = false;
+        const localSettings = getLocalSettingsFromWorker(
+            enforced(extension.config) ? worker : { ...worker, extra_args: "" });
+        const allowLanInput = document.getElementById(`allow-lan-${workerId}`);
+        if (allowLanInput) allowLanInput.checked = localSettings.allow_lan;
+        const vramModeInput = document.getElementById(`vram-mode-${workerId}`);
+        if (vramModeInput) vramModeInput.value = localSettings.vram_mode;
+        const disableSmartInput = document.getElementById(`disable-smart-memory-${workerId}`);
+        if (disableSmartInput) disableSmartInput.checked = localSettings.disable_smart_memory;
         const endpointInput = document.getElementById(`endpoint-id-${workerId}`);
         if (endpointInput) endpointInput.value = worker.endpoint_id || "";
         const mediaProfileInput = document.getElementById(`media-profile-${workerId}`);
@@ -552,18 +682,23 @@ async function addWorker(extension) {
         name: `Worker ${extension.config.workers.length + 1}`,
         port: nextPort,
         type: fallbackToRemote ? "remote" : "local",
-        host: fallbackToRemote ? "" : null,
+        host: fallbackToRemote ? "" : "localhost",
         cuda_device: selectedCudaDevice,
         enabled: fallbackToRemote ? false : true, // Remote fallback starts disabled until configured
         extra_args: "",
     };
+    if (!fallbackToRemote) {
+        newWorker.allow_lan = false;
+        newWorker.vram_mode = "default";
+        newWorker.disable_smart_memory = false;
+    }
 
     // Add to config
     extension.config.workers.push(newWorker);
 
     // Save immediately
     try {
-        await extension.api.updateWorker(newId, {
+        const payload = {
             name: newWorker.name,
             port: newWorker.port,
             cuda_device: newWorker.cuda_device,
@@ -571,11 +706,18 @@ async function addWorker(extension) {
             enabled: newWorker.enabled,
             host: newWorker.host,
             type: newWorker.type,
-        });
+        };
+        if (!fallbackToRemote) {
+            payload.allow_lan = newWorker.allow_lan;
+            payload.vram_mode = newWorker.vram_mode;
+            payload.disable_smart_memory = newWorker.disable_smart_memory;
+        }
+        await extension.api.updateWorker(newId, payload);
 
         // Sync to state
         extension.state.updateWorker(newId, { enabled: newWorker.enabled });
         emitWorkersChanged(extension);
+        await extension.loadConfig?.();
 
         extension.app.extensionManager.toast.add({
             severity: fallbackToRemote ? "warn" : "success",

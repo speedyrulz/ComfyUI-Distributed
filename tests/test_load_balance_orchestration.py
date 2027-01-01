@@ -90,7 +90,7 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.patch.stop)
         self.worker = {"id": "w1", "name": "Worker", "type": "local", "port": 8189, "enabled": True}
         self.settings = {"master_delegate_only": False}
-        self.q.load_config = lambda: {"workers": [self.worker], "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": [self.worker], "settings": self.settings}
         self.q.select_active_workers = AsyncMock(side_effect=lambda workers, _ws, delegate, **kw: (workers, delegate))
         self.q.select_least_busy_worker = AsyncMock()
         sys.modules[PKG + ".api.orchestration.dispatch"].AmbiguousDispatchError = AmbiguousDispatchError
@@ -268,7 +268,7 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_dispatch_cancels_the_workers_that_accepted_the_run(self):
         self.prompt["2"]["inputs"]["load_balance"] = False
         second = {"id": "w2", "name": "Two", "type": "local", "port": 8190, "enabled": True}
-        self.q.load_config = lambda: {"workers": [self.worker, second], "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": [self.worker, second], "settings": self.settings}
 
         async def dispatch(worker, *args, **kwargs):
             if worker["id"] == "w2":
@@ -354,7 +354,7 @@ class DeferredLoadBalanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_unreachable_chosen_worker_is_dropped_and_another_is_chosen(self):
         self.settings["websocket_orchestration"] = True
         second = {"id": "w2", "name": "Two", "type": "local", "port": 8190, "enabled": True}
-        self.q.load_config = lambda: {"workers": [self.worker, second], "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": [self.worker, second], "settings": self.settings}
         ws_check = AsyncMock(side_effect=lambda worker: worker["id"] != "w1")
         sys.modules[PKG + ".api.orchestration.dispatch"].worker_ws_is_active = ws_check
         self.select_idle_worker.side_effect = lambda candidates, **kw: (
@@ -435,7 +435,7 @@ class TrackedRunTests(unittest.IsolatedAsyncioTestCase):
         self.workers = [{"id": name, "name": name, "type": "local", "port": 8189, "enabled": True}
                         for name in ("w1", "w2", "w3")]
         self.settings.update(model_preflight="off", websocket_orchestration=False)
-        self.q.load_config = lambda: {"workers": self.workers, "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": self.workers, "settings": self.settings}
         self.q.dispatch_worker_prompt.return_value = "worker-prompt"
         self.tracker = FakeTracker()
         self.q.get_tracker = lambda: self.tracker
@@ -546,7 +546,7 @@ class UnreachableWebsocketNoticeTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = DeferredLoadBalanceTests.asyncSetUp
 
     async def test_a_candidate_without_a_websocket_is_noted_offline(self):
-        self.q.load_config = lambda: {"workers": [self.worker], "settings": {
+        self.q.load_execution_config = lambda _ids: {"workers": [self.worker], "settings": {
             "master_delegate_only": False, "websocket_orchestration": True}}
 
         async def ws_check(_worker):

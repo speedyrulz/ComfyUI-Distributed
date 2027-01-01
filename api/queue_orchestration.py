@@ -8,7 +8,7 @@ import uuid
 import server
 
 from ..utils.async_helpers import prepare_prompt_payload, queue_prompt_payload, reserve_number
-from ..utils.config import load_config
+from ..utils.config import load_execution_config
 from ..utils.constants import (
     ORCHESTRATION_MEDIA_SYNC_CONCURRENCY,
     ORCHESTRATION_MEDIA_SYNC_TIMEOUT,
@@ -95,6 +95,9 @@ def _resolve_enabled_workers(config, requested_ids=None):
             continue
 
         if worker.get("type") == "serverless":
+            if worker.get("enabled") is not True:
+                from ..utils.worker_policy import WorkerPermissionError
+                raise WorkerPermissionError(f"Serverless pool {worker_id} is disabled; enable it or remove it from the selection")
             from ..utils.serverless_config import validate_serverless_worker
             pool = validate_serverless_worker(worker)
             if pool.get("media_profile") == "comfy-media-v1":
@@ -640,7 +643,7 @@ async def _orchestrate(
     notice_run = notice_run or run_notices.Run()
     front = front or FrontRequest()
 
-    config = load_config()
+    config = load_execution_config(enabled_worker_ids)
     if delegate_master is None:
         delegate_master = bool(config.get("settings", {}).get("master_delegate_only", False))
     use_websocket = bool(config.get("settings", {}).get("websocket_orchestration", False))

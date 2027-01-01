@@ -31,7 +31,7 @@ async def _send_heartbeat_to_master(multi_job_id, master_url, worker_id):
     """Send heartbeat to master from worker-side processing loops."""
     try:
         data = {'multi_job_id': multi_job_id, 'worker_id': str(worker_id)}
-        session = await get_client_session()
+        session = await get_client_session(purpose="callback")
         url = f"{master_url}/distributed/heartbeat"
         timeout = aiohttp.ClientTimeout(total=4)
         async with session.post(url, json=data, timeout=timeout) as response:

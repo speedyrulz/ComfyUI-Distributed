@@ -100,7 +100,7 @@ Queue a workflow for distributed execution.
   - Current limitation: delegate-only mode **does not support** `UltimateSDUpscaleDistributed` and will fall back to running the full prompt on master.
   - The run is refused with status `400` if a node after the Collector needs a sampler's output from before it, because the master does not sample. Send that result through a Distributed Collector, or let the master take part.
 - `enabled_worker_ids` (required, array of strings)
-  - The explicit worker IDs to consider for this run.
+  - The explicit worker IDs to consider for this run. `[]` means no workers. An unknown ID or a Serverless pool that is switched off refuses the whole request. A direct worker that is switched off can still be named. When [approvals are on](worker-permissions.md), a worker without one also refuses the whole request.
 - `workers` (optional, array of strings or objects with `id`)
   - Transitional alias for `enabled_worker_ids` used by older clients.
 - `auto_prepare` (optional, boolean)
@@ -118,7 +118,9 @@ Queue a workflow for distributed execution.
 
 ##### How to get `enabled_worker_ids`
 
-Worker IDs come from the plugin config (`GET /distributed/config`) under `workers[].id`.
+Worker IDs come from the plugin config (`GET /distributed/config`) under `workers[].id`. When `worker_policy.enforced` is `true`, the host's [list of approved workers](worker-permissions.md) is in use: `worker_policy.workers[]` then gives each ID's `approved`, `target`, `state` and `can_launch`. These are for reading only. The list is checked again on each protected action, and saving settings cannot approve a worker. When it is `false`, ignore them.
+
+Turning off a paid pool stops new submissions, including deferred items. It does not cancel submitted work. Inspect job status before retrying uncertain submissions.
 
 Example (bash + `jq`):
 
@@ -165,6 +167,7 @@ $cfg.workers | Select-Object id,name,enabled,host,port,type | Format-Table -Auto
 - `400` — the request was refused:
   - Invalid JSON, an invalid body, or a run that cannot proceed as asked (for example a missing `client_id`, or a worker missing a model when `model_preflight` is `fail`): `{"error": "..."}`.
   - The workflow failed prompt validation: `{"status": "error", "message": "...", "error": {...}, "node_errors": {...}}`. `node_errors` lists the failing nodes, as ComfyUI's `/prompt` does.
+- `403` — a selected Serverless pool is switched off, or [approvals are on](worker-permissions.md) and a selected worker is not approved. Check the settings before you send it again.
 - `500` — orchestration/dispatch failure (see server logs for details).
 
 ---
@@ -463,9 +466,9 @@ Deleting a waiting prompt on the worker's own ComfyUI page looks like a restart,
 
 The panel uses these routes; scripts can call them too. Bodies are JSON.
 
-- `GET /distributed/config` — the saved config. API keys are never returned. A `user:password@` in a worker's `host` is left out too; `login_configured: true` says that one is saved.
+- `GET /distributed/config` — the saved config. API keys are never returned. A `user:password@` in a worker's `host` is left out too; `login_configured: true` says that one is saved. `worker_policy` shows the [approvals](worker-permissions.md); it cannot be changed here.
 - `POST /distributed/config/update_setting` — `{"key": "...", "value": ...}` for one of `worker_timeout_seconds`, `debug`, `auto_launch_workers`, `stop_workers_on_master_exit`, `master_delegate_only`, `websocket_orchestration`, `retry_failed_work`, `model_preflight`, `speculative_tile_reruns`. The last two are described in [Settings without a panel control](#settings-without-a-panel-control).
-- `POST /distributed/config/update_worker` — `{"worker_id": "...", ...}` with the fields to change (`enabled`, `name`, `type`, `host`, `port`, `cuda_device`, `extra_args`); an unknown ID adds a worker. Serverless fields are described in [Serverless workers](serverless-workers.md). A `host` that cannot be used as a worker address is refused: it must give an `http(s)` host name or IP with a valid port, without `?`, `#`, backslashes, spaces or control characters. A bulk `POST /distributed/config` applies the same check to new or changed hosts. A `host` without a login keeps the saved login when the address is the same; `"clear_login": true` removes it.
+- `POST /distributed/config/update_worker` — `{"worker_id": "...", ...}` with the fields to change (`enabled`, `name`, `type`, `host`, `port`, `cuda_device`, `extra_args`, and for a local worker `allow_lan`, `vram_mode` and `disable_smart_memory`); an unknown ID adds a worker. Serverless fields are described in [Serverless workers](serverless-workers.md). A `host` that cannot be used as a worker address is refused: it must give an `http(s)` host name or IP with a valid port, without `?`, `#`, backslashes, spaces or control characters. A bulk `POST /distributed/config` applies the same check to new or changed hosts. A `host` without a login keeps the saved login when the address is the same; `"clear_login": true` removes it.
 - `POST /distributed/config/delete_worker` — `{"worker_id": "..."}`. The worker is also removed from every group.
 - `POST /distributed/config/save_group` — creates a worker group, or with `group_id` changes the fields given: `{"group_id"?, "name"?, "worker_ids"?}`. A new group needs a `name` (1 to 60 characters, unique ignoring case); without `worker_ids` it takes the workers that are enabled now, and `[]` means the master alone. At most 32 groups. Returns `{"status": "success", "group": {"id", "name", "worker_ids"}}`. Groups are stored under `worker_groups` in `gpu_config.json`.
 - `POST /distributed/config/delete_group` — `{"group_id": "..."}`.
@@ -531,7 +534,8 @@ These keys live under `settings` in `gpu_config.json`.
 
 Set these before starting ComfyUI. Defaults are in brackets.
 
-- `CLOUDFLARED_PATH` — use this `cloudflared` binary instead of the one in `bin/`, on `PATH`, or downloaded.
+- `CLOUDFLARED_PATH` — use this `cloudflared` binary instead of the checked one in `bin/`. An absolute path to a program file, not a link. `PATH` is not searched.
+- `COMFYUI_DISTRIBUTED_POLICY` — absolute path of the [list of approved workers](worker-permissions.md). Setting it turns approvals on.
 - `TUNNEL_START_TIMEOUT` — seconds to wait for the tunnel address [25].
 - `COMFYUI_ROOT` — ComfyUI folder used to launch local workers. It overrides automatic detection when it contains `main.py`.
 - `COMFYUI_HEARTBEAT_TIMEOUT` — default worker timeout in seconds when the **Worker timeout** setting is not saved [60].

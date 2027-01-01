@@ -63,6 +63,7 @@ export function createApiClient(baseUrl) {
                 const response = await fetch(`${normalizedBaseUrl}${endpoint}`, {
                     ...options,
                     headers,
+                    redirect: "error",
                 });
                 
                 if (!response.ok) {

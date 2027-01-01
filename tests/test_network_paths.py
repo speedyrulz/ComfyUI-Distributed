@@ -24,7 +24,7 @@ def _load():
         if name == _PKG or name.startswith(f"{_PKG}."):
             del sys.modules[name]
     package = types.ModuleType(_PKG)
-    package.__path__ = []
+    package.__path__ = [str(_PATH.parent)]
     logging_module = types.ModuleType(f"{_PKG}.logging")
     logging_module.debug_log = logging_module.log = lambda *_args, **_kwargs: None
     server = types.ModuleType("server")
@@ -74,7 +74,7 @@ class _RaisingSession:
 
 class _NetworkCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        network._client_session = None
+        network._sessions.clear()
         self.addAsyncCleanup(self._close_session)
         self.logs = []
         patcher = patch.object(network, "debug_log", self.logs.append)
@@ -82,10 +82,10 @@ class _NetworkCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     async def _close_session(self):
-        session = network._client_session
+        session = network._sessions.get("worker")
         if isinstance(session, aiohttp.ClientSession) and not session.closed:
             await session.close()
-        network._client_session = None
+        network._sessions.clear()
 
 
 class ProbeWorkerAgainstServerTests(_NetworkCase):
@@ -148,10 +148,10 @@ class ProbeWorkerFailureTests(_NetworkCase):
         for url in ("", "   ", "/", None):
             with self.subTest(url=url):
                 self.assertIsNone(await network.probe_worker(url))
-        self.assertIsNone(network._client_session)
+        self.assertEqual(network._sessions, {})
 
     async def test_a_timeout_returns_none(self):
-        session = network._client_session = _RaisingSession(asyncio.TimeoutError())
+        session = network._sessions["worker"] = _RaisingSession(asyncio.TimeoutError())
 
         self.assertIsNone(await network.probe_worker("http://10.0.0.5:8189", timeout=1.5))
 
@@ -166,7 +166,7 @@ class ProbeWorkerFailureTests(_NetworkCase):
             types.SimpleNamespace(host="10.0.0.5", port=8189, ssl=True),
             ConnectionRefusedError(111, "Connection refused"),
         )
-        network._client_session = _RaisingSession(error)
+        network._sessions["worker"] = _RaisingSession(error)
 
         self.assertIsNone(await network.probe_worker("http://10.0.0.5:8189"))
         self.assertTrue(any("unreachable" in line for line in self.logs), self.logs)
@@ -175,7 +175,7 @@ class ProbeWorkerFailureTests(_NetworkCase):
         for error in (aiohttp.ServerDisconnectedError(), aiohttp.ClientPayloadError("truncated"),
                       ValueError("bad URL")):
             with self.subTest(error=type(error).__name__):
-                network._client_session = _RaisingSession(error)
+                network._sessions["worker"] = _RaisingSession(error)
 
                 self.assertIsNone(await network.probe_worker("http://10.0.0.5:8189"))
 
@@ -207,7 +207,7 @@ class GetClientSessionTests(_NetworkCase):
         await network.cleanup_client_session()  # nothing left to close
 
         self.assertTrue(first.closed)
-        self.assertIsNone(network._client_session)
+        self.assertEqual(network._sessions, {})
         second = await network.get_client_session()
         self.assertIsNot(second, first)
         self.assertFalse(second.closed)
@@ -215,7 +215,7 @@ class GetClientSessionTests(_NetworkCase):
 
 class GetClientSessionWithoutLoopTests(unittest.TestCase):
     def test_calling_outside_an_event_loop_raises_and_creates_nothing(self):
-        network._client_session = None
+        network._sessions.clear()
         coroutine = network.get_client_session()
         try:
             with self.assertRaises(RuntimeError) as caught:
@@ -224,7 +224,7 @@ class GetClientSessionWithoutLoopTests(unittest.TestCase):
             coroutine.close()
 
         self.assertIn("active asyncio event loop", str(caught.exception))
-        self.assertIsNone(network._client_session)
+        self.assertEqual(network._sessions, {})
 
 
 if __name__ == "__main__":

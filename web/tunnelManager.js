@@ -1,3 +1,5 @@
+import { enforced } from "./workerApproval.js";
+
 export function updateTunnelUIElements(extension, isRunning, isStarting) {
     void isRunning;
     void isStarting;
@@ -83,7 +85,12 @@ export async function handleTunnelToggle(extension, button) {
         return;
     }
 
-    // Start tunnel
+    if (enforced(extension.config) && !extension.config.worker_policy.allow_tunnel) {
+        extension.ui.showToast(extension.app, "warn", "Needs approval",
+            "The machine owner must set allow_tunnel to true in workers.json, then refresh permissions.", 6000);
+        return;
+    }
+    if (!globalThis.confirm("Create a public URL to this ComfyUI server? Anyone with the URL may be able to use the server. Stop the tunnel when finished.")) return;
     setStatus("starting");
     if (button) {
         button.innerHTML = `<span class="tunnel-spinner"></span> Starting…`;

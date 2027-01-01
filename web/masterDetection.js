@@ -68,11 +68,15 @@ export async function detectMasterIP(extension) {
                     const worker = {
                         id: generateUUID(),
                         name: `Worker ${workerNum}`,
+                        type: "local",
                         host: isRunpod ? null : "localhost",
                         port: workerPorts[portOffset],
                         cuda_device: i,
                         enabled: true,
-                        extra_args: isRunpod ? "--listen" : "",
+                        allow_lan: isRunpod,
+                        vram_mode: "default",
+                        disable_smart_memory: false,
+                        extra_args: "",
                     };
                     newWorkers.push(worker);
                     workerNum += 1;
@@ -137,7 +141,7 @@ export async function detectMasterIP(extension) {
                 extension.app.extensionManager.toast.add({
                     severity: "info",
                     summary: "Runpod set up automatically",
-                    detail: `Master host set to ${runpodHost} with --listen flag for workers`,
+                    detail: `Master host set to ${runpodHost}. New workers allow LAN access.`,
                     life: 5000,
                 });
             }

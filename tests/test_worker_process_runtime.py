@@ -68,6 +68,7 @@ def _load_process_module(module_filename: str):
     sys.modules[f"{package_name}.utils.constants"] = constants_module
     network_module = types.ModuleType(f"{package_name}.utils.network")
     network_module.get_server_port = lambda: 8189
+    network_module.get_server_host = lambda: "127.0.0.1"
     sys.modules[f"{package_name}.utils.network"] = network_module
 
     spec = importlib.util.spec_from_file_location(
@@ -198,6 +199,49 @@ class LaunchCommandBuilderTests(unittest.TestCase):
                 with self.subTest(argv=argv):
                     cmd = self.build_command(root, runtime=Namespace(**parse(argv)))
                     parse(cmd[2:])
+
+    def test_normal_vram_uses_only_flags_supported_by_the_current_core(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").touch()
+            for settings in ({"vram_mode": "normalvram", "disable_smart_memory": True},
+                             {"extra_args": "--normalvram --disable-smart-memory"}):
+                worker = {"id": "worker-a", "port": 8190, **settings}
+                for supported in (False, True):
+                    with self.subTest(settings=settings, supported=supported):
+                        runtime = Namespace(normalvram=False) if supported else Namespace()
+                        cmd = self.build_command(root, worker, runtime)
+                        self.assertEqual(cmd.count("--normalvram"), int(supported))
+                        self.assertEqual(cmd.count("--disable-smart-memory"), 1)
+                        self.assertFalse(set(cmd) & {"--novram", "--lowvram", "--highvram"})
+
+    def test_approvals_allow_only_the_closed_set_of_launch_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").touch()
+            policy = root / "policy.json"
+            policy.touch(mode=0o600)
+            policy.write_text('{"version":1}')
+            runtime = Namespace(listen="192.0.2.1")
+            with patch.dict(os.environ, {"COMFYUI_DISTRIBUTED_POLICY": str(policy)}):
+                for extra in ["--database-url sqlite:///explicit.db", "--disable-assets", "--user-directory=profiles",
+                              "--base-directory data", "--port 8189", "--preview-method auto"]:
+                    with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "launch settings"):
+                        self.build_command(root, {"id": "worker-a", "port": 8190, "extra_args": extra})
+                cmd = self.build_command(root, {"id": "worker-a", "port": 8190, "vram_mode": "lowvram"}, runtime)
+                self.assertNotIn("--listen", cmd)
+                self.assertIn("--lowvram", cmd)
+            # Without a policy file the master's address is inherited and extra_args stay free-form.
+            cmd = self.build_command(root, {"id": "worker-a", "port": 8190, "extra_args": "--preview-method auto"}, runtime)
+            self.assertEqual(cmd[cmd.index("--listen") + 1], "192.0.2.1")
+            self.assertIn("--preview-method", cmd)
+
+    def test_extra_args_win_over_the_typed_settings(self):
+        args = launch_builder_module.worker_launch_args
+        typed = {"allow_lan": True, "vram_mode": "lowvram", "disable_smart_memory": True}
+        self.assertEqual(args(typed), ["--listen", "0.0.0.0", "--lowvram", "--disable-smart-memory"])
+        self.assertEqual(args({**typed, "extra_args": "--listen 192.0.2.1 --novram --disable-smart-memory"}),
+                         ["--listen", "192.0.2.1", "--novram", "--disable-smart-memory"])
 
     def test_database_is_unique_and_stable_by_worker_id(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -435,6 +479,25 @@ class LaunchCommandBuilderTests(unittest.TestCase):
 
 
 class ProcessLaunchPortTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        policy = Path(self.temp.name) / "policy.json"
+        policy.touch(mode=0o600)
+        policy.write_text('{"version":1,"workers":[{"id":"manual","type":"local","port":8190,'
+                          '"allow_lan":false,"launch":true,"cuda_device":0}]}')
+        env = patch.dict(os.environ, {"COMFYUI_DISTRIBUTED_POLICY": str(policy)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_unapproved_launch_stops_before_command_or_spawn(self):
+        lifecycle = _load_process_module("lifecycle.py")
+        manager = types.SimpleNamespace(find_comfy_root=lambda: self.temp.name, processes={})
+        with patch.object(lifecycle.subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(ValueError, "approval"):
+                lifecycle.ProcessLifecycle(manager).launch_worker({"id": "manual", "port": 8190, "allow_lan": True})
+            spawn.assert_not_called()
+
     def test_launch_before_master_listens_uses_configured_master_port(self):
         lifecycle_module = _load_process_module("lifecycle.py")
         cli_args = types.ModuleType("comfy.cli_args")
