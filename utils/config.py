@@ -58,7 +58,8 @@ def _get_new_file_mode():
         _new_file_mode = 0o666 & ~_read_umask()
     return _new_file_mode
 
-_SERVERLESS_OBSOLETE_WORKER_FIELDS = {"host", "port", "listen_port", "cuda_device", "extra_args"}
+_SERVERLESS_OBSOLETE_WORKER_FIELDS = {"host", "port", "listen_port", "cuda_device", "extra_args",
+                                      "allow_lan", "vram_mode", "disable_smart_memory"}
 
 
 def _contains_serverless_secret(value):
@@ -201,8 +202,10 @@ def load_config():
             mtime = os.path.getmtime(path)
         except OSError as e:
             _config_read_failed = not isinstance(e, FileNotFoundError)
-            if _config_cache is None:
+            if _config_cache is None or not _config_read_failed:
+                # A deleted config must not leave its workers in use.
                 _config_cache = get_default_config()
+                _config_mtime = None
             return _config_cache
 
         if _config_cache is None or mtime != _config_mtime:
@@ -225,6 +228,12 @@ def load_config():
         _config_read_failed = False
 
         return _config_cache
+
+
+def load_execution_config(requested_ids):
+    """Filter at both admission and deferred execution, never on ordinary reads."""
+    from .worker_policy import select
+    return select(load_config(), requested_ids)
 
 
 def _replace_with_retry(src, dst):

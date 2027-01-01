@@ -39,7 +39,7 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.modules = {}
         for suffix in ('', '.image_list', '.api', '.api.orchestration', '.utils'):
             module = types.ModuleType(name + suffix)
-            module.__path__ = []
+            module.__path__ = [str(ROOT / "utils")] if suffix == ".utils" else []
             self.modules[name + suffix] = module
         self.patch_modules = patch.dict(sys.modules, self.modules)
         self.patch_modules.start()
@@ -69,7 +69,7 @@ class RuntimeBoundaryTests(unittest.IsolatedAsyncioTestCase):
             '.api.orchestration.media_sync': types.SimpleNamespace(
                 sync_worker_media=self.sync, fetch_worker_path_separator=AsyncMock(return_value='/'),
                 convert_paths_for_platform=lambda prompt, separator: prompt),
-            '.utils.config': types.SimpleNamespace(load_config=lambda: self.config,
+            '.utils.config': types.SimpleNamespace(load_config=lambda: self.config, load_execution_config=lambda _ids: self.config,
                 get_worker_timeout_seconds=lambda: 60,
                 get_image_list_job_timeout_seconds=lambda config=None: 0),
             '.utils.network': types.SimpleNamespace(build_master_url=lambda **kwargs: 'http://public-master',

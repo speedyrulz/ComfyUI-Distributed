@@ -95,7 +95,7 @@ class ResendCase(unittest.IsolatedAsyncioTestCase):
             "w3": {"id": "w3", "name": "Three", "type": "remote", "host": "three.lan", "port": 8188, "enabled": True},
         }
         self.settings = {"model_preflight": "off", "websocket_orchestration": False}
-        self.q.load_config = lambda: {"workers": list(self.workers.values()), "settings": self.settings}
+        self.q.load_execution_config = lambda _ids: {"workers": list(self.workers.values()), "settings": self.settings}
         self.q.select_active_workers = AsyncMock(side_effect=lambda workers, _ws, delegate, **kw: (workers, delegate))
         self.q.queue_prompt_payload = AsyncMock(return_value={"prompt_id": "master-prompt", "number": 1})
         self.tracker = FakeTracker()

@@ -26,8 +26,9 @@ except ImportError:
         if json.dumps(config, sort_keys=True) != original_snapshot:
             save_config(config)
 from ..utils.logging import debug_log, log
-from ..utils.network import build_worker_url, handle_api_error, normalize_host
+from ..utils.network import handle_api_error, normalize_host, worker_address
 from ..utils.secret_fields import is_secret_field_name, keep_host_login
+from ..utils.worker_policy import enforced, launch_args, review
 from ..utils.serverless_config import (
     SecretStoreError,
     ServerlessSecretChanges,
@@ -94,7 +95,7 @@ CONFIG_SCHEMA = {
 # State the server owns (PIDs it may later kill, tunnel process and log paths).
 # GET /distributed/config returns them, so a client may echo them back in a bulk
 # save; they are ignored and the server's current values are kept.
-_SERVER_OWNED_FIELDS = frozenset({"managed_processes", "tunnel"})
+_SERVER_OWNED_FIELDS = frozenset({"managed_processes", "tunnel", "worker_policy"})
 
 
 def _schema_error(key, value):
@@ -129,6 +130,9 @@ _WORKER_FIELDS = [
     ("host", normalize_host, True),
     ("cuda_device", None, True),
     ("extra_args", None, True),
+    ("allow_lan", None, True),
+    ("vram_mode", None, True),
+    ("disable_smart_memory", None, True),
     ("type", None, False),
 ]
 
@@ -194,7 +198,8 @@ def _apply_field_patch(target: dict, data: dict, field_rules: list) -> None:
 
 
 _SECRET_FIELDS = {"api_key", "clear_api_key"}
-_SERVERLESS_LOCAL_FIELDS = {"host", "port", "listen_port", "cuda_device", "extra_args"}
+_SERVERLESS_LOCAL_FIELDS = {"host", "port", "listen_port", "cuda_device", "extra_args",
+                            "allow_lan", "disable_smart_memory", "vram_mode"}
 _SERVERLESS_ONLY_FIELDS = {
     "provider", "endpoint_id", "jobs_per_run", "concurrency", "timeout_seconds", "api_key_configured",
     "media_profile",
@@ -317,7 +322,7 @@ def _worker_address_error(worker):
     if not worker.get("host") or worker.get("type") == "serverless":
         return None
     try:
-        build_worker_url(worker)
+        worker_address(worker)
     except ValueError as exc:
         return f"Worker {worker.get('name') or worker.get('id')}: {exc}"
     return None
@@ -342,6 +347,21 @@ def _bulk_address_error(old_workers, new_workers):
             if error:
                 return error
     return None
+
+
+def _validate_tuning(old, changes):
+    # An unrelated edit must not erase or silently repair legacy settings.
+    keys = {"extra_args", "allow_lan", "vram_mode", "disable_smart_memory"}
+    if changes.get("type", old.get("type")) in ("remote", "cloud"):
+        # Remote editors explicitly clear local-only controls on conversion.
+        if enforced() and changes.get("extra_args") not in (None, "", old.get("extra_args")):
+            raise ValueError("Remote workers do not accept launch arguments")
+        return
+    if any(k in changes and (type(changes[k]) is not type(old.get(k)) or changes[k] != old.get(k)) for k in keys):
+        merged = {**old, **changes}
+        if not enforced():
+            merged.pop("extra_args", None)  # free-form then; checked when the worker is launched
+        launch_args({key: value for key, value in merged.items() if value is not None})
 
 
 def _validate_bulk_workers(workers):
@@ -391,6 +411,8 @@ def _bulk_serverless_changes(old_workers, new_workers):
                 or old.get("media_profile", "legacy-image-v1") != new.get("media_profile", "legacy-image-v1")
             ):
                 _ensure_pool_idle(worker_id)
+                if old.get("endpoint_id") != new.get("endpoint_id") and _serverless_secret_store().has(worker_id):
+                    raise ValueError("Change the endpoint with the worker editor and replace or clear its API key")
         elif new is not None and new.get("type") == "serverless":
             secret_ids.add(worker_id)
     return secret_ids
@@ -405,7 +427,7 @@ async def get_config_endpoint(request):
         # Malformed means no groups, and must not make a saved-back copy fail.
         if not _is_worker_group_list(result.get("worker_groups", [])):
             del result["worker_groups"]
-        return web.json_response(result)
+        return web.json_response(dict(result, worker_policy=review(config)))
     except Exception:
         return _error_response("Unable to read config", 500)
 
@@ -493,7 +515,13 @@ async def update_config_endpoint(request):
                     args_error = _remote_args_error(request, old_workers, validated_root["workers"])
                     if args_error:
                         return _error_response(args_error, 403)
-                    changed_ids = _bulk_serverless_changes(old_workers, validated_root["workers"])
+                    try:
+                        for worker in validated_root["workers"]:
+                            if worker.get("type") != "serverless":
+                                _validate_tuning(_worker_by_id(old_workers, worker["id"]) or {}, worker)
+                        changed_ids = _bulk_serverless_changes(old_workers, validated_root["workers"])
+                    except ValueError as exc:
+                        return _error_response(str(exc), 400)
                     for worker in validated_root["workers"]:
                         if isinstance(worker, dict) and worker.get("type") == "serverless" and worker.get("enabled", False):
                             store = store or _serverless_secret_store()
@@ -512,7 +540,8 @@ async def update_config_endpoint(request):
                 # object, so the replacement does not drop them.
                 settings = config.setdefault("settings", {})
                 settings.update(validated_settings)
-                response_config = public_config(config, store or _serverless_secret_store())
+                response_config = dict(public_config(config, store or _serverless_secret_store()),
+                                       worker_policy=review(config))
             response = web.json_response({"status": "success", "config": response_config})
             secret_changes.commit()
             return response
@@ -587,6 +616,11 @@ async def _update_worker_endpoint(request, secret_changes):
             if args_error:
                 return _error_response(args_error, 403)
 
+            if target_type != "serverless":
+                try:
+                    _validate_tuning(existing or {}, data)
+                except ValueError as exc:
+                    return _error_response(str(exc), 400)
             if target_type == "serverless":
                 unknown = set(data) - _SERVERLESS_CONFIG_FIELDS - _SERVERLESS_LOCAL_FIELDS
                 if unknown:
@@ -644,6 +678,8 @@ async def _update_worker_endpoint(request, secret_changes):
                 ):
                     _ensure_pool_idle(worker_id)
 
+                if endpoint_changed and prior_secret is not None and not (supplied_key or clear_key):
+                    return _error_response("Replace or clear the API key when changing endpoint", 400)
                 if validated.get("enabled", False) and next_secret is None:
                     return _error_response("Save an API key before enabling this worker; turn the worker off before clearing its key", 400)
 
@@ -703,6 +739,9 @@ async def _update_worker_endpoint(request, secret_changes):
                     address_error = _worker_address_error(new_worker)
                     if address_error:
                         return _error_response(address_error, 400)
+                for field in ("allow_lan", "vram_mode", "disable_smart_memory"):
+                    if field in data and data[field] is not None:
+                        new_worker[field] = data[field]
                 workers.append(new_worker)
                 result = {"status": "success"}
             else:

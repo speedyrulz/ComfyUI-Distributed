@@ -8,6 +8,7 @@ import { createLogModal } from './ui/logModal.js';
 import { launchWorker, stopWorker, updateWorkerControls, viewWorkerLog } from './workerLifecycle.js';
 import { isRemoteWorker } from './workerSettings.js';
 import { setStatusLabel } from './ui/statusLabel.js';
+import { initialStatus } from './workerApproval.js';
 
 const escapeWorkerInfo = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({
     "&": "&amp;",
@@ -64,7 +65,7 @@ const cardConfigs = {
             dynamic: true,
             // Neutral until the first check answers: red would say "offline".
             initialColor: () => STATUS_COLORS.DISABLED_GRAY,
-            initialTitle: (data) => data.enabled ? "Checking…" : "Disabled",
+            initialTitle: (data, extension) => initialStatus(extension.config, data),
             id: (data) => `status-${data.id}`
         },
         infoText: (data, extension) => {

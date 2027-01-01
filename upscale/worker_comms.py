@@ -51,7 +51,7 @@ async def _post_form_with_retry(url, build_form, description, max_retries=5):
     retry_delay = 0.5
     for attempt in range(max_retries):
         try:
-            session = await get_client_session()
+            session = await get_client_session(purpose="callback")
             async with session.post(url, data=build_form()) as response:
                 await _raise_for_status(response)
                 return
@@ -133,7 +133,7 @@ class WorkerCommsMixin:
         data.add_field('is_last', 'true')
         data.add_field('batch_size', '0')
 
-        session = await get_client_session()
+        session = await get_client_session(purpose="callback")
         url = f"{master_url}/distributed/submit_tiles"
         async with session.post(url, data=data) as response:
             await _raise_for_status(response)
@@ -162,7 +162,7 @@ class WorkerCommsMixin:
                 return None
 
             try:
-                session = await get_client_session()
+                session = await get_client_session(purpose="callback")
                 async with session.post(url, json=payload) as response:
                     if response.status == 200:
                         return await response.json()
@@ -248,7 +248,7 @@ class WorkerCommsMixin:
         data.add_field('is_last', 'true')
         # No image data - just completion signal
         
-        session = await get_client_session()
+        session = await get_client_session(purpose="callback")
         url = f"{master_url}/distributed/submit_image"
         
         async with session.post(url, data=data) as response:
@@ -258,7 +258,7 @@ class WorkerCommsMixin:
     async def _check_job_status(self, multi_job_id, master_url):
         """Check if job is ready on the master. None means the master gave no usable answer."""
         try:
-            session = await get_client_session()
+            session = await get_client_session(purpose="callback")
             url = f"{master_url}/distributed/job_status"
             async with session.get(url, params={'multi_job_id': multi_job_id}) as response:
                 if response.status == 200:

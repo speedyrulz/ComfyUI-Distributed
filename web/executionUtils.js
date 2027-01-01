@@ -3,6 +3,7 @@ import { isBlockedByCsp } from './apiClient.js';
 import { applyProbeResultToWorkerDot, findNodesByClass } from './workerUtils.js';
 import { TIMEOUTS, NODE_CLASSES, generateUUID } from './constants.js';
 import { checkAllWorkerStatuses } from './workerLifecycle.js';
+import { checkSelection, enforced } from './workerApproval.js';
 import { announceSkippedWorkers, dismissWorkerNotice } from './ui/workerNotice.js';
 
 // "Run selected output nodes" runs only the targets and what feeds them.
@@ -69,10 +70,15 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
     const traceExecutionId = `exec_${startedAt}_${generateUUID().slice(0, 6)}`;
     try {
         const hasImageList = findNodesByClass(promptWrapper.output, NODE_CLASSES.IMAGE_LIST_START).length > 0;
-        // Image-list v1 uses direct workers only; do not contact paid provider pools.
-        const enabledWorkers = hasImageList
-            ? extension.enabledWorkers.filter(worker => worker.type !== "serverless")
-            : extension.enabledWorkers;
+        // Legacy image-only pools cannot participate in an ordered Image List.
+        const enabledWorkers = extension.enabledWorkers.filter(worker => !hasImageList ||
+            worker.type !== "serverless" || worker.media_profile === "comfy-media-v1");
+        if (enforced(extension.config) && !extension.enabledWorkers.length && extension.config?.workers?.some(w => w.enabled)) {
+            throw new Error("No enabled worker has approval. Review permissions or turn workers off for master-only execution.");
+        }
+        if (enforced(extension.config) && enabledWorkers.length) {
+            checkSelection(extension.config, await extension.api.getConfig(), enabledWorkers);
+        }
         extension.log(`[exec:${traceExecutionId}] Starting distributed execution`, "debug");
         
         // Pre-flight health check on all enabled workers
@@ -82,6 +88,10 @@ export async function executeParallelDistributed(extension, promptWrapper, numbe
         
         if (hasImageList && activeWorkers.length === 0 && extension.config?.settings?.master_delegate_only) {
             throw new Error("Distributed Image List in orchestrator-only mode requires an active direct worker.");
+        }
+
+        if (enforced(extension.config) && enabledWorkers.some(w => w.type === "serverless" && !activeWorkers.includes(w))) {
+            throw new Error("A selected paid pool is unavailable. Check its status or turn it off before running.");
         }
 
         // Case: Enabled workers but all offline

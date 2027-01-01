@@ -17,7 +17,8 @@ from ..utils.network import handle_api_error
 from ..utils.constants import JOB_INIT_GRACE_PERIOD
 from ..utils import transfer_codec
 from ..utils.result_images import open_result_png
-from ..utils.media_paths import resolve_media_path
+from ..utils.media_paths import resolve_annotated_media_path
+from ..utils.worker_policy import WorkerPermissionError
 try:
     from .queue_orchestration import ensure_distributed_state, orchestrate_distributed_execution
 except ImportError:
@@ -46,7 +47,7 @@ prompt_server = server.PromptServer.instance
 #   frame) and sends one raw tensor part per frame; values are not quantized.
 
 
-_resolve_media_path = resolve_media_path
+_resolve_media_path = resolve_annotated_media_path
 
 
 def _decode_image_sync(image_path):
@@ -333,6 +334,8 @@ async def distributed_queue_endpoint(request):
                 "error": validation_error,
                 "node_errors": node_errors if isinstance(node_errors, dict) else {},
             }, status=400)
+        if isinstance(exc, WorkerPermissionError):
+            return await handle_api_error(request, exc, 403)
         if isinstance(exc, ValueError):
             return await handle_api_error(request, exc, 400)
         return await handle_api_error(request, exc, 500)

@@ -177,8 +177,12 @@ class ProcessLifecycle:
             # PromptServer assigns its port. Still reserve the configured port.
             from comfy.cli_args import args
             master_port = args.port
+        from ...utils.worker_policy import origin, require_launch
+        from ...utils.network import get_server_host
+        worker_config = dict(worker_config)
         validate_worker_port(worker_config, master_port, config.get("workers", []))
         visible_devices = cuda_visible_devices(worker_config.get("cuda_device", 0))
+        require_launch(worker_config)
 
         env = os.environ.copy()
         for name in SECRET_VARIABLES:
@@ -192,6 +196,9 @@ class ProcessLifecycle:
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         env["COMFYUI_MASTER_PID"] = str(os.getpid())
         env["COMFYUI_IS_WORKER"] = "1"
+        # Where this worker may always return its results, as build_master_callback_url writes it.
+        scheme = "https" if int(master_port) == 443 else "http"
+        env["COMFYUI_DISTRIBUTED_PARENT"] = origin(f"{scheme}://{get_server_host()}:{int(master_port)}")
 
         cmd = self._manager.build_launch_command(worker_config, comfy_root)
         cwd = comfy_root
@@ -235,6 +242,7 @@ class ProcessLifecycle:
             else:
                 monitored_cmd = cmd
 
+            require_launch(worker_config)
             if platform.system() == "Windows":
                 create_no_window = 0x08000000
                 process = subprocess.Popen(

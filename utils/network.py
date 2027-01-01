@@ -10,8 +10,10 @@ from aiohttp import web
 from yarl import URL
 from .logging import debug_log, log
 
-# Shared session for connection pooling
-_client_session = None
+from .worker_policy import enforced, require_callback, require_current, require_transport, worker_origin, worker_type
+
+# Keep callbacks, provider credentials and direct-worker traffic in separate pools.
+_sessions = {}
 
 # Far above any real answer: /history and /object_info are the largest ones.
 MAX_ANSWER_BYTES = 64 * 1024 * 1024
@@ -45,7 +47,8 @@ async def _refuse_redirect(_session, _context, params):
     try:
         target = source.join(URL(response.headers.get("Location") or response.headers.get("URI") or ""))
         upgrade = (source.scheme, source.port, target.scheme, target.port) == ("http", 80, "https", 443)
-        if upgrade and source.host == target.host:
+        # With approvals on, only the exact saved address is approved.
+        if upgrade and source.host == target.host and not enforced():
             return
         # Without the path, query and login.
         route = f"{source.origin()} redirects to {target.origin()}"
@@ -60,29 +63,52 @@ async def _refuse_redirect(_session, _context, params):
         message="redirects are not followed; save the final address instead", headers=response.headers)
 
 
-async def get_client_session():
-    """Get or create a shared aiohttp client session."""
-    global _client_session
+def _guard(purpose):
+    """Check where each request goes: the session is reused, the permission is not."""
+    trace = aiohttp.TraceConfig()
+
+    async def check(_session, _context, params):
+        url = params.url
+        address = str(url.origin())  # without the login a worker's address may hold
+        if purpose == "callback":
+            require_callback(address)
+        elif purpose == "provider":
+            if url.user is not None or address != "https://api.runpod.ai" or not url.path.startswith("/v2/"):
+                raise ValueError("Unexpected provider destination")
+        elif enforced():
+            from .config import load_config
+            require_transport(address, load_config())
+
+    trace.on_request_start.append(check)
+    trace.on_request_redirect.append(_refuse_redirect)
+    return trace
+
+
+async def get_client_session(*, purpose="worker"):
+    """Get or create the shared session for "worker", "callback" (to the master) or "provider" requests."""
     try:
         asyncio.get_running_loop()
     except RuntimeError as exc:
         raise RuntimeError("get_client_session() requires an active asyncio event loop.") from exc
 
-    if _client_session is None or _client_session.closed:
+    session = _sessions.get(purpose)
+    if session is None or session.closed:
         connector = aiohttp.TCPConnector(limit=100, limit_per_host=30)
         # Don't set timeout here - set it per request
-        trace = aiohttp.TraceConfig()
-        trace.on_request_redirect.append(_refuse_redirect)
-        _client_session = aiohttp.ClientSession(
-            connector=connector, response_class=_BoundedResponse, trace_configs=[trace])
-    return _client_session
+        session = aiohttp.ClientSession(
+            connector=connector, response_class=_BoundedResponse, trace_configs=[_guard(purpose)],
+            cookie_jar=aiohttp.DummyCookieJar(), trust_env=False)
+        _sessions[purpose] = session
+    return session
+
 
 async def cleanup_client_session():
-    """Clean up the shared client session."""
-    global _client_session
-    if _client_session and not _client_session.closed:
-        await _client_session.close()
-        _client_session = None
+    sessions = list(_sessions.values())
+    _sessions.clear()
+    for session in sessions:
+        if not session.closed:
+            await session.close()
+
 
 async def handle_api_error(request, error, status=500):
     """Standardized error response handler."""
@@ -194,7 +220,17 @@ def _check_worker_base(base):
 
 
 def build_worker_url(worker, endpoint=""):
-    """Construct the worker base URL with optional endpoint."""
+    """The URL of a saved worker, with optional endpoint. With approvals on, only for an approved one."""
+    if enforced() and worker.get("type") != "serverless":
+        require_current(worker)
+        if worker_type(worker) == "local":
+            # The approved address; a managed worker then never listens where the master does.
+            return worker_origin(worker) + endpoint
+    return worker_address(worker, endpoint)
+
+
+def worker_address(worker, endpoint=""):
+    """Construct the worker URL without asking whether it is approved: only to check or show it."""
     if worker.get("type") == "serverless":
         raise ValueError("Serverless workers have no ComfyUI worker URL")
     host = worker.get("host") or ""
@@ -339,4 +375,6 @@ def build_master_callback_url(worker, config=None, prompt_server_instance=None):
         host = "127.0.0.1" if worker_type == "remote" else _server_host(prompt_server_instance)
         return f"{scheme}://{host}{port_part}"
 
-    return build_master_url(config=config, prompt_server_instance=prompt_server_instance)
+    address = build_master_url(config=config, prompt_server_instance=prompt_server_instance)
+    require_callback(address, issuing=True)
+    return address

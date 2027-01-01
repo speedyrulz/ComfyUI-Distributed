@@ -3,6 +3,7 @@ import os
 import shlex
 
 from ...utils.logging import debug_log
+from ...utils.worker_policy import VRAM, enforced, launch_args
 from ...utils.process import get_python_executable
 
 
@@ -39,7 +40,8 @@ class LaunchCommandBuilder:
             return []
 
         inherited = []
-        self._extend_arg(inherited, "--listen", getattr(args, "listen", None))
+        if not enforced():  # with approvals on, allow_lan alone decides who can reach the worker
+            self._extend_arg(inherited, "--listen", getattr(args, "listen", None))
         self._extend_path_arg(inherited, "--base-directory", getattr(args, "base_directory", None))
         self._extend_path_arg(inherited, "--temp-directory", getattr(args, "temp_directory", None))
         self._extend_path_arg(inherited, "--input-directory", getattr(args, "input_directory", None))
@@ -168,28 +170,52 @@ class LaunchCommandBuilder:
             error_msg += "3. Ensure the custom node is installed in the correct location\n"
             raise RuntimeError(error_msg)
 
-        if worker_config.get("extra_args"):
-            raw_args = worker_config["extra_args"].strip()
-            if raw_args:
-                extra_args_list = _split_extra_args(raw_args)
-                # Popen gets an argument list and no shell, so shell characters
-                # are harmless; only control characters are refused.
-                for arg in extra_args_list:
-                    if any(char in arg for char in "\0\r\n"):
-                        raise ValueError(f"Invalid control character in extra_args: {arg!r}")
-                    flag = arg.split("=", 1)[0]
-                    # argparse also accepts unique abbreviations such as --por.
-                    if flag != "--port" and len(flag) >= 4 and "--port".startswith(flag):
-                        raise ValueError(
-                            "extra_args must not override the configured worker port; "
-                            "set the port in the UI/config instead"
-                        )
-                cmd.extend(extra_args_list)
+        worker_args = worker_launch_args(worker_config)
+        # Newer ComfyUI cores removed --normalvram. Their default is normal;
+        # keep passing the explicit option on older cores that still accept it.
+        if "--normalvram" in worker_args and not hasattr(current_args, "normalvram"):
+            worker_args = [arg for arg in worker_args if arg != "--normalvram"]
+        cmd.extend(worker_args)
 
         if int(self._arg_value(cmd, "--port")) != int(worker_config["port"]):
             raise ValueError("extra_args must not override the configured worker port; set the port in the UI/config instead")
         self._add_worker_database(cmd, worker_config, comfy_root)
         return cmd
+
+
+def worker_launch_args(worker_config):
+    """The worker's own ComfyUI options.
+
+    With approvals on, only the closed set that the owner can approve. Otherwise
+    the free-form extra_args, and the typed settings they do not already hold.
+    """
+    if enforced():
+        return launch_args(worker_config)
+    extra_args = _checked_extra_args((worker_config.get("extra_args") or "").strip())
+    flags = {arg.split("=", 1)[0] for arg in extra_args}
+    typed = launch_args({key: value for key, value in worker_config.items() if key != "extra_args"})
+    if "--listen" in flags and "--listen" in typed:
+        typed = typed[2:]  # with its address
+    if flags & {f"--{mode}" for mode in VRAM}:
+        typed = [arg for arg in typed if arg[2:] not in VRAM]
+    return extra_args + [arg for arg in typed if arg not in flags]
+
+
+def _checked_extra_args(raw_args):
+    extra_args = _split_extra_args(raw_args)
+    # Popen gets an argument list and no shell, so shell characters
+    # are harmless; only control characters are refused.
+    for arg in extra_args:
+        if any(char in arg for char in "\0\r\n"):
+            raise ValueError(f"Invalid control character in extra_args: {arg!r}")
+        flag = arg.split("=", 1)[0]
+        # argparse also accepts unique abbreviations such as --por.
+        if flag != "--port" and len(flag) >= 4 and "--port".startswith(flag):
+            raise ValueError(
+                "extra_args must not override the configured worker port; "
+                "set the port in the UI/config instead"
+            )
+    return extra_args
 
 
 def _split_extra_args(raw_args, windows=None):

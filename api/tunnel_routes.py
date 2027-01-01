@@ -35,6 +35,8 @@ async def tunnel_start_endpoint(request):
             request, "Start the tunnel on the computer that runs ComfyUI, or start ComfyUI with the "
                      f"environment variable {REMOTE_ADMIN_VARIABLE}=1", 403)
     try:
+        from ..utils.worker_policy import require_tunnel
+        require_tunnel()
         result = await cloudflare_tunnel_manager.start_tunnel()
         config = load_config()
         return web.json_response({
@@ -42,7 +44,7 @@ async def tunnel_start_endpoint(request):
             "tunnel": result,
             "master_host": (config.get("master") or {}).get("host")
         })
-    except TunnelManagedByMasterError as e:
+    except (TunnelManagedByMasterError, ValueError) as e:
         return await handle_api_error(request, e, 403)
     except Exception as e:
         return await handle_api_error(request, e, 500)

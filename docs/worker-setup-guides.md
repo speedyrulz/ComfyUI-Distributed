@@ -44,6 +44,18 @@ Workers do not need it. The master needs it in one case: its host is a `*.tryclo
 
 A master that still runs an older ComfyUI-Distributed calls workers from the browser, so its workers still need the flag. Keep all machines on the same version.
 
+### Approve workers on the host (optional)
+
+Your saved workers work without approval. To allow only workers that you listed on the computer that runs ComfyUI, [turn on approvals](worker-permissions.md).
+
+## Check your first run
+
+1. Enable the master and one Local, Remote or Cloud worker. Turn all other workers off.
+2. Open the [basic image workflow](../workflows/distributed-txt2img.json), pick a checkpoint available to both and leave `load_balance` off.
+3. Queue once. Look for the job in the worker's ComfyUI history and **two images** in the master preview. A local result alone doesn't prove the worker ran.
+
+If the worker finishes but nothing comes back, check the master's **Host** and, when approvals are on, the [allowed return addresses](worker-permissions.md#returning-results).
+
 ## Local workers
 
 <img align="right" width="200" src="https://github.com/user-attachments/assets/651e4912-7c23-4e32-bd88-250f5175e129" />
@@ -59,7 +71,9 @@ A master that still runs an older ComfyUI-Distributed calls workers from the bro
    - **Name**: A descriptive name for the worker (e.g., "Studio PC 1")
    - **Port**: A unique port number for this worker (e.g., 8189, 8190...).
    - **CUDA device**: The GPU index from `nvidia-smi` (e.g., 0, 1).
-   - **Extra arguments**: Optional ComfyUI arguments for this specific worker.
+   - **Allow LAN**: lets other computers reach this worker (`--listen`). Leave it off when only this master uses it.
+   - **VRAM mode** and **Disable smart memory management**: the matching ComfyUI options.
+   - **Extra arguments**: Optional ComfyUI arguments for this specific worker. They win over the settings above. Hidden when [approvals are on](worker-permissions.md).
      - The worker already gets the master's `--listen` address and folder arguments (such as `--output-directory` and `--models-directory`); an argument set here replaces the master's. Relative paths set here start from the ComfyUI folder.
 4. **Save** and  launch the local worker.
 
@@ -78,7 +92,7 @@ A master that still runs an older ComfyUI-Distributed calls workers from the bro
 2. *Optionally* add additional local workers on this machine if it has multiple GPUs:
    - Access the Distributed panel in this ComfyUI instance
    - Add workers for any additional GPUs (if they haven't been added automatically)
-   - Make sure they have `--listen` set in `Extra arguments`
+   - Turn on **Allow LAN** for each of them
    - Launch them
 3. **Open** the ComfyUI port (e.g., 8188) and any additional worker ports (e.g., 8189, 8190) in the firewall.
   
@@ -198,7 +212,7 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 **On the Main Machine:**
 1. **Launch** ComfyUI (see [when `--enable-cors-header` is still needed](#when---enable-cors-header-is-still-needed)).
 2. **Open** the Distributed panel (sidebar on the left).
-3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
+3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. On Linux (amd64, arm64) and Windows (amd64) it downloads `cloudflared` if needed; on macOS and others, install it yourself and set `CLOUDFLARED_PATH` to it. It starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
    - For your own reverse proxy or named tunnel, enter the master's host with `https://` (for example `https://comfy.example.com`); the address is kept and workers call it as written.
 > ℹ️ Cloudflare tunnels create secure connections without exposing ports directly to the internet and are required for Cloud Workers.
@@ -219,13 +233,13 @@ comfy model download --url https://huggingface.co/black-forest-labs/FLUX.1-dev/r
 	- For example: `./cloudflared tunnel --url http://localhost:8188`
 1. **Launch** ComfyUI with the `--listen` argument. ⚠️ **Required!**
 2. **Add** workers in the UI panel if the cloud machine has more than one GPU.
-   - Make sure that they also have `--listen` set in `Extra arguments`.
+   - Turn on **Allow LAN** for each of them.
    - Then launch them.
   
 **On the Main Machine:**
 1. **Launch** ComfyUI (see [when `--enable-cors-header` is still needed](#when---enable-cors-header-is-still-needed)).
 2. **Open** the Distributed panel (sidebar on the left).
-3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. It downloads `cloudflared` if needed, starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
+3. **Start** a Cloudflare tunnel: open the master's settings and click **Enable Cloudflare tunnel**. On Linux (amd64, arm64) and Windows (amd64) it downloads `cloudflared` if needed; on macOS and others, install it yourself and set `CLOUDFLARED_PATH` to it. It starts the tunnel and sets the master's host to the tunnel address; stopping the tunnel puts the old host back.
    - To run the tunnel yourself instead, download `cloudflared` from [https://github.com/cloudflare/cloudflared/releases](https://github.com/cloudflare/cloudflared/releases), run for example `cloudflared-windows-amd64.exe tunnel --url http://localhost:8188`, and set the master's host to the Cloudflare address.
    - For your own reverse proxy or named tunnel, enter the master's host with `https://` (for example `https://comfy.example.com`); the address is kept and workers call it as written.
 4. **Click** **Add worker**.

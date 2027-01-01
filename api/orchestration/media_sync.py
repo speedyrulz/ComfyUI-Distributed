@@ -9,7 +9,7 @@ import time
 import aiohttp
 
 from ...utils.logging import debug_log, log
-from ...utils.media_paths import resolve_media_path
+from ...utils.media_paths import resolve_annotated_media_path
 from ...utils.network import build_worker_url, get_client_session
 from ...utils.trace_logger import trace_debug, trace_info
 
@@ -234,7 +234,7 @@ def _resolve_media_file(filename):
     absent, so a prompt cannot make the master upload arbitrary files.
     """
     try:
-        full_path = resolve_media_path(filename)
+        full_path = resolve_annotated_media_path(filename)
     except PermissionError:
         raise FileNotFoundError(filename) from None
     if not os.path.exists(full_path):

@@ -101,6 +101,38 @@ describe('image-list queue interception', () => {
         expect(await api.queuePrompt(0, prompt)).toEqual({ prompt_id: 'distributed' });
         expect(fetch).toHaveBeenCalledWith('https://abc.trycloudflare.com/prompt', expect.anything());
     });
+    it('does not replace an unavailable paid pool with a local run', async () => {
+        vi.useFakeTimers();
+        const ext = extension([{ id: 'pool', type: 'serverless', media_profile: 'comfy-media-v1' }]);
+        ext.api.getServerlessStatus.mockResolvedValue({ ok: false });
+        ext.config.worker_policy = { enforced: true };
+        ext.config.workers = ext.enabledWorkers.map(worker => ({ ...worker, enabled: true }));
+        ext.config.worker_policy.workers = [{ id: 'pool', approved: true, target: 'ep' }];
+        ext.api.getConfig = vi.fn().mockResolvedValue(ext.config);
+        setupInterceptor(ext);
+        for (const class_type of ['DistributedCollector', 'DistributedImageListStart']) {
+            await expect(api.queuePrompt(0, { output: { '1': { class_type, inputs: {} } } })).rejects.toThrow('paid pool is unavailable');
+        }
+        expect(ext.originalQueuePrompt).not.toHaveBeenCalled();
+        expect(ext.api.queueDistributed).not.toHaveBeenCalled();
+        expect(ext.api.getServerlessStatus).toHaveBeenCalledTimes(2);
+    });
+    it('uses a typed-media pool for an image list', async () => {
+        vi.useFakeTimers();
+        const ext = extension([{ id: 'pool', type: 'serverless', media_profile: 'comfy-media-v1' }]);
+        ext.api.getServerlessStatus.mockResolvedValue({ ok: true });
+        setupInterceptor(ext);
+        await api.queuePrompt(0, prompt);
+        expect(ext.api.queueDistributed).toHaveBeenCalledWith(expect.objectContaining({ enabled_worker_ids: ['pool'] }));
+    });
+    it('stops when approvals are on and no enabled worker has one', async () => {
+        vi.useFakeTimers();
+        const ext = extension([]);
+        ext.config = { settings: {}, workers: [{ id: 'one', enabled: true }], worker_policy: { enforced: true, workers: [] } };
+        setupInterceptor(ext);
+        await expect(api.queuePrompt(0, prompt)).rejects.toThrow('No enabled worker has approval');
+        expect(ext.api.queueDistributed).not.toHaveBeenCalled();
+    });
     it('preserves ordinary prompt handling', async () => {
         const ext = extension([]);
         setupInterceptor(ext);

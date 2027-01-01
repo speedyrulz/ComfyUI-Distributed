@@ -1,3 +1,4 @@
+import { enforced, renderApproval, renderWorkerRecipient } from "../workerApproval.js";
 import { addNewWorker } from "../workerSettings.js";
 import { renderGroupsRow } from "./groupsRow.js";
 
@@ -5,6 +6,8 @@ export function renderWorkersSection(extension) {
     const workersSection = document.createElement("div");
     workersSection.style.cssText = "flex: 1; overflow-y: auto; margin-bottom: 15px;";
 
+    const approvalsOn = enforced(extension.config);
+    if (approvalsOn) workersSection.appendChild(renderApproval(extension));
     const workersList = document.createElement("div");
     const workers = extension.config?.workers || [];
 
@@ -19,6 +22,8 @@ export function renderWorkersSection(extension) {
 
     workers.forEach((worker) => {
         const workerCard = extension.ui.renderEntityCard("worker", worker, extension);
+        const recipient = renderWorkerRecipient(extension.config, worker);
+        if (recipient) workersList.appendChild(recipient);
         workersList.appendChild(workerCard);
     });
 
@@ -36,5 +41,6 @@ export function renderWorkersSection(extension) {
         workersSection.appendChild(addWorkerDiv);
     }
 
+    if (!approvalsOn) workersSection.appendChild(renderApproval(extension));
     return workersSection;
 }

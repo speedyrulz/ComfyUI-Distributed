@@ -1,5 +1,16 @@
 import { BUTTON_STYLES } from '../constants.js';
-import { cancelWorkerSettings, deleteWorker, isRemoteWorker, savedWorkerType, saveWorkerSettings, testServerlessWorker } from '../workerSettings.js';
+import { enforced } from '../workerApproval.js';
+import {
+    cancelWorkerSettings,
+    deleteWorker,
+    describeLegacyExtraArgsIssues,
+    getLocalSettingsFromWorker,
+    isRemoteWorker,
+    savedWorkerType,
+    saveWorkerSettings,
+    testServerlessWorker,
+    VRAM_MODES,
+} from '../workerSettings.js';
 
 export const IMAGES_PER_RUN_TOOLTIP =
     "Separate Runpod jobs submitted each run, all at once. Runpod's max workers decides how many GPUs actually run them.";
@@ -74,20 +85,25 @@ export function createWorkerSettingsForm(ui, extension, worker) {
         loginGroup.style.display = hasHost && worker.login_configured ? "flex" : "none";
 
         const hideServerless = () => serverlessGroups.forEach((group) => { group.style.display = "none"; });
+        const hideLocalOptions = () => {
+            localOptionGroups.forEach((group) => { group.style.display = "none"; });
+            argsWarningGroup.style.display = "none";
+        };
 
         if (workerType === "local") {
             hideServerless();
             hostGroup.group.style.display = "none";
             portGroup.group.style.display = "flex";
             cudaGroup.group.style.display = "flex";
-            argsGroup.group.style.display = "flex";
+            localOptionGroups.forEach((group) => { group.style.display = "flex"; });
+            argsWarningGroup.style.display = argsWarningText ? "flex" : "none";
             runpodText.style.display = "none";
         } else if (workerType === "remote") {
             hideServerless();
+            hideLocalOptions();
             hostGroup.group.style.display = "flex";
             portGroup.group.style.display = "flex";
             cudaGroup.group.style.display = "none";
-            argsGroup.group.style.display = "none";
             runpodText.style.display = "none";
             hostInput.placeholder = "e.g., 192.168.1.100";
             if (applyDefaults && (hostInput.value === "localhost" || hostInput.value === "127.0.0.1")) {
@@ -95,10 +111,10 @@ export function createWorkerSettingsForm(ui, extension, worker) {
             }
         } else if (workerType === "cloud") {
             hideServerless();
+            hideLocalOptions();
             hostGroup.group.style.display = "flex";
             portGroup.group.style.display = "flex";
             cudaGroup.group.style.display = "none";
-            argsGroup.group.style.display = "none";
             runpodText.style.display = "block";
             hostInput.placeholder = "e.g., your-cloud-worker.trycloudflare.com";
             if (applyDefaults) portInput.value = "443";
@@ -106,10 +122,10 @@ export function createWorkerSettingsForm(ui, extension, worker) {
                 hostInput.value = "";
             }
         } else if (workerType === "serverless") {
+            hideLocalOptions();
             hostGroup.group.style.display = "none";
             portGroup.group.style.display = "none";
             cudaGroup.group.style.display = "none";
-            argsGroup.group.style.display = "none";
             runpodText.style.display = "none";
             serverlessGroups.forEach((group) => { group.style.display = "flex"; });
         }
@@ -150,10 +166,93 @@ export function createWorkerSettingsForm(ui, extension, worker) {
     cudaGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "none" : "flex";
     form.appendChild(cudaGroup.group);
 
-    const argsGroup = ui.createFormGroup("Extra arguments:", worker.extra_args || "", `args-${worker.id}`);
-    argsGroup.group.id = `args-group-${worker.id}`;
-    argsGroup.group.style.display = (isRemoteWorker(extension, worker) || worker.type === "cloud") ? "none" : "flex";
-    form.appendChild(argsGroup.group);
+    // With approvals off, free-form arguments are allowed and stay as they are.
+    const approvalsOn = enforced(extension.config);
+    const localSettings = getLocalSettingsFromWorker(approvalsOn ? worker : { ...worker, extra_args: "" });
+    const argsWarningText = approvalsOn && localSettings.legacyWarning
+        ? `Warning: saved Extra Args include ${describeLegacyExtraArgsIssues(localSettings.legacy)}. Saving will clear them.`
+        : "";
+
+    const createCheckboxGroup = (prefix, labelText, checked) => {
+        const group = document.createElement("div");
+        group.id = `${prefix}-group-${worker.id}`;
+        group.style.cssText = "display: flex; align-items: center; gap: 8px;";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.id = `${prefix}-${worker.id}`;
+        input.checked = Boolean(checked);
+        const label = document.createElement("label");
+        label.htmlFor = input.id;
+        label.textContent = labelText;
+        label.style.cssText = "font-size: 12px; color: var(--dist-label-text, #ccc); cursor: pointer;";
+        group.appendChild(input);
+        group.appendChild(label);
+        return { group, input };
+    };
+
+    const allowLanGroup = createCheckboxGroup("allow-lan", "Allow LAN (listen on 0.0.0.0)", localSettings.allow_lan);
+    form.appendChild(allowLanGroup.group);
+
+    const vramModeGroupWrapper = document.createElement("div");
+    vramModeGroupWrapper.id = `vram-mode-group-${worker.id}`;
+    vramModeGroupWrapper.style.cssText = "display: flex; flex-direction: column; gap: 4px;";
+    const vramModeLabel = document.createElement("label");
+    vramModeLabel.htmlFor = `vram-mode-${worker.id}`;
+    vramModeLabel.textContent = "VRAM mode:";
+    vramModeLabel.style.cssText = "font-size: 12px; color: var(--dist-label-text, #ccc);";
+    const vramModeSelect = document.createElement("select");
+    vramModeSelect.id = `vram-mode-${worker.id}`;
+    vramModeSelect.style.cssText = typeSelect.style.cssText;
+    const vramModeLabels = {
+        default: "Default",
+        lowvram: "Low VRAM",
+        normalvram: "Normal VRAM",
+        highvram: "High VRAM",
+        novram: "No VRAM",
+    };
+    for (const mode of VRAM_MODES) {
+        const option = document.createElement("option");
+        option.value = mode;
+        option.textContent = vramModeLabels[mode] || mode;
+        vramModeSelect.appendChild(option);
+    }
+    vramModeSelect.value = localSettings.vram_mode;
+    vramModeGroupWrapper.appendChild(vramModeLabel);
+    vramModeGroupWrapper.appendChild(vramModeSelect);
+    form.appendChild(vramModeGroupWrapper);
+
+    const disableSmartMemoryGroup = createCheckboxGroup(
+        "disable-smart-memory",
+        "Disable smart memory management",
+        localSettings.disable_smart_memory,
+    );
+    form.appendChild(disableSmartMemoryGroup.group);
+
+    let argsGroup = null;
+    if (!approvalsOn) {
+        argsGroup = ui.createFormGroup("Extra arguments:", worker.extra_args || "", `args-${worker.id}`).group;
+        argsGroup.id = `args-group-${worker.id}`;
+        argsGroup.title = "More ComfyUI options for this worker. An option here wins over the settings above.";
+        argsGroup.style.display = "none";
+        form.appendChild(argsGroup);
+    }
+
+    const argsWarningGroup = document.createElement("div");
+    argsWarningGroup.id = `args-warning-group-${worker.id}`;
+    argsWarningGroup.style.cssText =
+        "display: none; flex-direction: column; gap: 4px; color: #e6a23c; font-size: 12px; line-height: 1.4;";
+    const argsWarning = document.createElement("div");
+    argsWarning.id = `args-warning-${worker.id}`;
+    argsWarning.textContent = argsWarningText;
+    argsWarningGroup.appendChild(argsWarning);
+    form.appendChild(argsWarningGroup);
+
+    const localOptionGroups = [
+        allowLanGroup.group,
+        vramModeGroupWrapper,
+        disableSmartMemoryGroup.group,
+        ...(argsGroup ? [argsGroup] : []),
+    ];
 
     const endpointGroup = ui.createFormGroup("Endpoint ID:", worker.endpoint_id || "", `endpoint-id-${worker.id}`, "text", "Runpod endpoint ID");
     endpointGroup.group.id = `endpoint-id-group-${worker.id}`;

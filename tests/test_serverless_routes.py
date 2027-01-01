@@ -96,7 +96,7 @@ def _load_modules():
 
     network.handle_api_error = handle_api_error
     network.normalize_host = lambda value: value
-    network.build_worker_url = lambda worker, endpoint="": endpoint
+    network.worker_address = lambda worker, endpoint="": endpoint
     sys.modules[network.__name__] = network
 
     routes = load_file(f"{package_name}.api.config_routes", repo / "api" / "config_routes.py")
@@ -151,6 +151,35 @@ class _ConfigRouteFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class ServerlessConfigRouteTests(_ConfigRouteFixture):
+    async def test_changed_endpoint_never_inherits_saved_key_even_on_bulk_save(self):
+        self.secrets.set("pool-1", "private-api-key")
+        old = dict(id="pool-1", type="serverless", endpoint_id="ep-1", enabled=False)
+        self.assertTrue(config_module.save_config({"workers": [old]}))
+        single = await config_routes.update_worker_endpoint(_FakeRequest({
+            "worker_id": "pool-1", "endpoint_id": "ep-2"}))
+        bulk = await config_routes.update_config_endpoint(_FakeRequest({
+            "workers": [dict(old, endpoint_id="ep-2")] }))
+        self.assertEqual((single.status, bulk.status), (400, 400))
+        self.assertEqual(self.read_config_file()["workers"][0]["endpoint_id"], "ep-1")
+        self.assertEqual(self.secrets.get("pool-1"), "private-api-key")
+        result = await config_routes.update_worker_endpoint(_FakeRequest({
+            "worker_id": "pool-1", "endpoint_id": "ep-2", "clear_api_key": True}))
+        self.assertEqual(result.status, 200)
+        self.assertIsNone(self.secrets.get("pool-1"))
+
+    async def test_grants_are_not_web_writable_and_legacy_tuning_is_not_an_escape(self):
+        local = dict(id="local", type="local", port=8190, cuda_device=1)
+        data = dict(workers=[local], worker_policy={"allow_tunnel": True})
+        response = await config_routes.update_config_endpoint(_FakeRequest(data))
+        self.assertEqual(response.status, 200)
+        self.assertNotIn("worker_policy", self.read_config_file())
+        # Free-form arguments are also refused from another computer, by its own check.
+        for fields, status in [(dict(extra_args="--custom"), 403), (dict(allow_lan="yes"), 400), (dict(vram_mode=1), 400)]:
+            single = await config_routes.update_worker_endpoint(_FakeRequest(dict(worker_id="local", **fields)))
+            bulk = await config_routes.update_config_endpoint(_FakeRequest(dict(workers=[dict(local, **fields)])))
+            self.assertEqual((single.status, bulk.status), (status, status))
+        self.assertEqual(self.read_config_file()["workers"], [local])
+
     async def test_get_config_redacts_keys_and_reports_only_configured_boolean(self):
         if HAS_SECRET_STORE:  # redaction is checked on every OS
             self.secrets.set("pool-1", "private-api-key")
